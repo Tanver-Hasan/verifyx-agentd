@@ -1,0 +1,287 @@
+package bridge
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/Tanver-Hasan/verifyx-agentd/internal/bridge/ldapconn"
+	"github.com/Tanver-Hasan/verifyx-agentd/internal/bridge/reqauth"
+)
+
+const (
+	routeHealth      = "/v1/health"
+	routeSearch      = "/v1/search"
+	maxResponseBytes = 4 << 20
+	shutdownTimeout  = 10 * time.Second
+)
+
+var requestIDPattern = regexp.MustCompile(`^[A-Za-z0-9._-]{8,128}$`)
+
+// Deps are the bridge's injectable dependencies. Zero values select the
+// production implementation.
+type Deps struct {
+	// Logger receives structured JSON events. Nil discards.
+	Logger *slog.Logger
+	// Version is reported by /v1/health as bridge_version.
+	Version string
+	// Directory overrides the LDAP client (tests).
+	Directory ldapconn.Directory
+	// JWKSClient overrides the HTTP client used to fetch the issuer JWKS.
+	JWKSClient *http.Client
+	// Now overrides the clock (tests).
+	Now func() time.Time
+}
+
+// Server is the directory bridge HTTP server.
+type Server struct {
+	cfg     *Config
+	log     *slog.Logger
+	version string
+	dir     ldapconn.Directory
+	auth    *reqauth.Verifier
+	allow   map[string]string
+	now     func() time.Time
+}
+
+// New builds a Server from a loaded configuration. It does not listen or
+// connect to the directory.
+func New(cfg *Config, deps Deps) (*Server, error) {
+	if cfg == nil || cfg.LDAP.baseDN == nil {
+		return nil, errors.New("bridge: configuration must come from LoadConfig or ParseConfig")
+	}
+	log := deps.Logger
+	if log == nil {
+		log = slog.New(slog.DiscardHandler)
+	}
+	log = log.With("component", "directory_bridge", "connector_id", cfg.ConnectorID)
+	now := deps.Now
+	if now == nil {
+		now = time.Now
+	}
+	auth, err := reqauth.New(reqauth.Config{
+		Issuer:      cfg.Issuer,
+		ConnectorID: cfg.ConnectorID,
+		HTTPClient:  deps.JWKSClient,
+		Now:         now,
+	})
+	if err != nil {
+		return nil, err
+	}
+	dir := deps.Directory
+	if dir == nil {
+		client, err := ldapconn.New(ldapconn.Config{
+			Address:          cfg.LDAP.address,
+			Mode:             cfg.LDAP.tlsMode,
+			ServerName:       cfg.LDAP.serverName,
+			RootCAs:          cfg.LDAP.rootCAs,
+			BindDN:           cfg.LDAP.BindDN,
+			BindPassword:     cfg.LDAP.bindPassword,
+			DialTimeout:      time.Duration(cfg.Timeouts.Dial),
+			TLSTimeout:       time.Duration(cfg.Timeouts.TLSHandshake),
+			OperationTimeout: time.Duration(cfg.Timeouts.Operation),
+			Logger:           log,
+		})
+		if err != nil {
+			return nil, err
+		}
+		dir = client
+	}
+	allow := make(map[string]string, len(cfg.LDAP.AllowedAttributes))
+	for _, a := range cfg.LDAP.AllowedAttributes {
+		allow[strings.ToLower(a)] = a
+	}
+	version := deps.Version
+	if version == "" {
+		version = "dev"
+	}
+	return &Server{cfg: cfg, log: log, version: version, dir: dir, auth: auth, allow: allow, now: now}, nil
+}
+
+// Handler returns the bridge HTTP handler.
+func (s *Server) Handler() http.Handler { return http.HandlerFunc(s.serveHTTP) }
+
+// Serve listens on the configured loopback address and serves until ctx is
+// cancelled, then shuts down gracefully.
+func (s *Server) Serve(ctx context.Context) error {
+	var lc net.ListenConfig
+	ln, err := lc.Listen(ctx, "tcp", s.cfg.Listen)
+	if err != nil {
+		return fmt.Errorf("bridge: listen: %w", err)
+	}
+	return s.ServeListener(ctx, ln)
+}
+
+// ServeListener serves on ln, which must be a loopback TCP listener.
+func (s *Server) ServeListener(ctx context.Context, ln net.Listener) error {
+	addr, ok := ln.Addr().(*net.TCPAddr)
+	if !ok || !addr.IP.IsLoopback() {
+		_ = ln.Close()
+		return errors.New("bridge: refusing to serve on a non-loopback address")
+	}
+	op := time.Duration(s.cfg.Timeouts.Operation)
+	srv := &http.Server{
+		Handler:           s.Handler(),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      2*op + time.Duration(s.cfg.Timeouts.Dial) + time.Duration(s.cfg.Timeouts.TLSHandshake) + 10*time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    16 << 10,
+		ErrorLog:          slog.NewLogLogger(s.log.Handler(), slog.LevelWarn),
+	}
+	errCh := make(chan error, 1)
+	go func() { errCh <- srv.Serve(ln) }()
+	s.log.Info("bridge_listening", "listen", addr.String(), "ldap_tls", s.cfg.LDAP.tlsMode)
+	select {
+	case err := <-errCh:
+		if errors.Is(err, http.ErrServerClosed) {
+			return nil
+		}
+		return fmt.Errorf("bridge: serve: %w", err)
+	case <-ctx.Done():
+		shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), shutdownTimeout)
+		defer cancel()
+		err := srv.Shutdown(shutdownCtx)
+		s.log.Info("bridge_stopped")
+		return err
+	}
+}
+
+type statusRecorder struct {
+	http.ResponseWriter
+	status int
+}
+
+func (r *statusRecorder) WriteHeader(code int) {
+	r.status = code
+	r.ResponseWriter.WriteHeader(code)
+}
+
+func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
+	start := s.now()
+	reqID := r.Header.Get("X-Request-Id")
+	if !requestIDPattern.MatchString(reqID) {
+		reqID = newRequestID()
+	}
+	w.Header().Set("X-Request-Id", reqID)
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+	log := s.log.With("request_id", reqID)
+
+	var handler func(context.Context, http.ResponseWriter, *slog.Logger, string, []byte)
+	switch {
+	case r.Method == http.MethodGet && r.URL.Path == routeHealth:
+		handler = s.handleHealth
+	case r.Method == http.MethodPost && r.URL.Path == routeSearch:
+		handler = s.handleSearch
+	}
+	if handler == nil {
+		writeError(rec, http.StatusNotFound, "not_found", reqID)
+	} else if verified, err := s.auth.Verify(r.Context(), r); err != nil {
+		reason := "unknown"
+		var ae *reqauth.Error
+		if errors.As(err, &ae) {
+			reason = ae.Reason
+		}
+		log.Warn("bridge_auth_denied", "reason", reason, "path", r.URL.Path)
+		writeError(rec, http.StatusUnauthorized, "unauthorized", reqID)
+	} else {
+		log = log.With("jti", verified.JTI, "kid", verified.KeyID)
+		handler(r.Context(), rec, log, reqID, verified.Body)
+	}
+	log.Info("bridge_request",
+		"method", r.Method,
+		"path", r.URL.Path,
+		"status", rec.status,
+		"duration_ms", s.now().Sub(start).Milliseconds(),
+	)
+}
+
+func newRequestID() string {
+	var b [16]byte
+	_, _ = rand.Read(b[:])
+	return hex.EncodeToString(b[:])
+}
+
+type errorBody struct {
+	Error     string `json:"error"`
+	RequestID string `json:"request_id"`
+}
+
+func writeError(w http.ResponseWriter, status int, code, reqID string) {
+	writeJSON(w, status, errorBody{Error: code, RequestID: reqID})
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	b, err := json.Marshal(v)
+	if err != nil {
+		status = http.StatusInternalServerError
+		b = []byte(`{"error":"internal_error"}`)
+	}
+	writeRaw(w, status, b)
+}
+
+func writeRaw(w http.ResponseWriter, status int, b []byte) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_, _ = w.Write(b)
+}
+
+type healthResponse struct {
+	Status        string     `json:"status"`
+	BridgeVersion string     `json:"bridge_version"`
+	LDAP          healthLDAP `json:"ldap"`
+}
+
+type healthLDAP struct {
+	Reachable  bool   `json:"reachable"`
+	TLS        string `json:"tls"`
+	ServerName string `json:"server_name"`
+}
+
+func (s *Server) handleHealth(ctx context.Context, w http.ResponseWriter, log *slog.Logger, _ string, _ []byte) {
+	resp := healthResponse{
+		Status:        "ok",
+		BridgeVersion: s.version,
+		LDAP: healthLDAP{
+			Reachable:  true,
+			TLS:        s.cfg.LDAP.tlsMode,
+			ServerName: s.cfg.LDAP.serverName,
+		},
+	}
+	if err := s.dir.Ping(ctx); err != nil {
+		log.Warn("bridge_health_degraded", "error_kind", errorKind(err))
+		resp.Status = "degraded"
+		resp.LDAP.Reachable = false
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// errorKind maps ldapconn errors to a stable log field without echoing
+// server text that might carry DNs.
+func errorKind(err error) string {
+	switch {
+	case errors.Is(err, ldapconn.ErrBindFailed):
+		return "bind_failed"
+	case errors.Is(err, ldapconn.ErrResultTooLarge):
+		return "result_too_large"
+	case errors.Is(err, ldapconn.ErrInvalidCookie):
+		return "invalid_cookie"
+	case errors.Is(err, ldapconn.ErrSearchFailed):
+		return "search_failed"
+	case errors.Is(err, ldapconn.ErrUnavailable):
+		return "unavailable"
+	default:
+		return "other"
+	}
+}

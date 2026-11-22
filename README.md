@@ -1,0 +1,130 @@
+# verifyx-agentd
+
+`verifyx-agentd` is the VerifyX connector agent. You run it inside your own network. It lets a VerifyX tenant reach private services, such as an internal API or an Active Directory domain controller, without opening any inbound firewall port.
+
+It is a small Go daemon that:
+
+- supervises [cloudflared](https://github.com/cloudflare/cloudflared) (Cloudflare's tunnel client), which dials **out** to Cloudflare;
+- enrolls with the VerifyX control plane and sends a heartbeat;
+- keeps the list of routes the control plane has declared for this connector, and empties it if that list is ever invalid or the connector is revoked;
+- optionally runs a **directory bridge** (preview): a loopback-only HTTP server that turns a narrow, authenticated API into LDAP calls against your directory over LDAPS or StartTLS.
+
+The source is public so that you can read exactly what runs in your network.
+
+## Status
+
+Pre-release. No tagged release has been published yet. Until the first release, build from source.
+
+## Install
+
+Release artifacts (from the first tagged release):
+
+| Artifact | Where |
+| --- | --- |
+| Container image (linux/amd64, linux/arm64; includes cloudflared) | `ghcr.io/tanver-hasan/verifyx-agentd:<version>` |
+| Binaries for Linux (amd64, arm64) and Windows (amd64), with `SHA256SUMS` | the [Releases](https://github.com/Tanver-Hasan/verifyx-agentd/releases) page |
+
+The standalone binaries do not include cloudflared. Install cloudflared 2025.7.0 or later and put it on `PATH`, or pass its location with `--cloudflared` or the `VERIFYX_CLOUDFLARED` environment variable.
+
+Every release is signed. See [Verify a release](#verify-a-release).
+
+### Quick start (Docker)
+
+Create a connector in the VerifyX console and reveal its tunnel token. Then:
+
+```sh
+# 1) Enroll once. State is kept in a named volume.
+docker run --rm -v verifyx-agentd-state:/state \
+  -e VERIFYX_AGENTD_STATE=/state/state.json \
+  ghcr.io/tanver-hasan/verifyx-agentd:<version> \
+  enroll --token <tunnel-token> --control-plane https://api.verify.tanver.xyz
+
+# 2) Run.
+docker run -d --name verifyx-agentd --restart unless-stopped \
+  -v verifyx-agentd-state:/state \
+  -e VERIFYX_AGENTD_STATE=/state/state.json \
+  ghcr.io/tanver-hasan/verifyx-agentd:<version> run
+```
+
+`<version>` is a release version such as `0.1.0`. `<tunnel-token>` is the token shown once in the console.
+
+## Commands
+
+| Command | What it does |
+| --- | --- |
+| `verifyx-agentd enroll --token <tunnel-token> --control-plane <url>` | Registers this host for the connector and writes the state file. Credentials are stored, never printed. |
+| `verifyx-agentd doctor` | Checks outbound connectivity (UDP and TCP 7844, QUIC) and the cloudflared version. |
+| `verifyx-agentd run` | Starts cloudflared, the heartbeat and route sync. Add `--bridge-config <file>` to enable the directory bridge. |
+| `verifyx-agentd version` | Prints the version. |
+
+Run any command with `--help` for its flags.
+
+| Environment variable | Meaning |
+| --- | --- |
+| `VERIFYX_AGENTD_STATE` | Path of the state file. It holds the tunnel token and the agent credential; keep it readable only by the account that runs the agent. |
+| `VERIFYX_CLOUDFLARED` | Path of the cloudflared binary. |
+| `VERIFYX_BRIDGE_CONFIG` | Path of the directory bridge config (same as `--bridge-config`). |
+
+## Network requirements
+
+Outbound only:
+
+- TCP and UDP 7844 to Cloudflare (the tunnel; QUIC is required);
+- HTTPS 443 to the VerifyX control plane.
+
+A proxy that inspects TLS on these connections will break the agent.
+
+## Directory bridge (preview)
+
+Off unless you pass a bridge config. When on, it:
+
+- listens on a loopback address only;
+- accepts only requests carrying a short-lived token signed by your VerifyX tenant, verified against the tenant's published keys, bound to this connector and to the exact request;
+- connects to your directory with LDAPS, or with LDAP followed immediately by StartTLS. There is no cleartext mode and no option to skip certificate checks;
+- searches only under the base DN you configure and returns only attributes on your allow-list.
+
+Use a dedicated, read-only directory account that is not an administrator. The bridge currently serves health checks and searches only.
+
+## Build from source
+
+Requires Go 1.26 or later.
+
+```sh
+git clone https://github.com/Tanver-Hasan/verifyx-agentd.git
+cd verifyx-agentd
+go test ./...
+CGO_ENABLED=0 go build -trimpath -o verifyx-agentd ./cmd/verifyx-agentd
+```
+
+Container image:
+
+```sh
+docker build -t verifyx-agentd .
+```
+
+## Verify a release
+
+Releases are signed with [cosign](https://docs.sigstore.dev/cosign/system_config/installation/) keyless signing. The signer is this repository's release workflow, so no long-lived key exists.
+
+```sh
+# Image
+cosign verify ghcr.io/tanver-hasan/verifyx-agentd:<version> \
+  --certificate-identity https://github.com/Tanver-Hasan/verifyx-agentd/.github/workflows/release.yml@refs/tags/v<version> \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+
+# Binaries: download the files and SHA256SUMS + SHA256SUMS.sigstore.json from the release
+cosign verify-blob SHA256SUMS --bundle SHA256SUMS.sigstore.json \
+  --certificate-identity https://github.com/Tanver-Hasan/verifyx-agentd/.github/workflows/release.yml@refs/tags/v<version> \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+sha256sum --check --ignore-missing SHA256SUMS
+```
+
+On Windows, compare `Get-FileHash <file> -Algorithm SHA256` with the matching line in `SHA256SUMS`.
+
+## Security
+
+See [SECURITY.md](SECURITY.md) for how to report a vulnerability.
+
+## License
+
+[Apache License 2.0](LICENSE).

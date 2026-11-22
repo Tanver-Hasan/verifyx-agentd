@@ -1,0 +1,8 @@
+/dist/
+/verifyx-agentd
+/verifyx-agentd.exe
+*.test
+*.out
+state.json
+routes.json
+.env
