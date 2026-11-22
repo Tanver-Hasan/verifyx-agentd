@@ -39,6 +39,10 @@ var explanations = map[string]Explanation{
 		Summary: "The directory bridge could not bind to or read the directory on its last health check.",
 		Action:  "Run doctor with the bridge config to check the LDAP connection, certificate and service account.",
 	},
+	ReasonClockSkew: {
+		Summary: "This host's clock differs from the VerifyX control plane's by more than two minutes, which makes signed tokens fail.",
+		Action:  "Synchronise the clock with NTP (on Windows: w32tm /resync), then wait for the next heartbeat.",
+	},
 	ReasonJWKSUnavailable: {
 		Summary: "The directory bridge could not fetch its issuer's signing keys, so it denies every request.",
 		Action:  "Allow outbound HTTPS to the tenant issuer and run doctor with the bridge config.",

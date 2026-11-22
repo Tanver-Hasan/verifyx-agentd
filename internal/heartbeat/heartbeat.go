@@ -1,4 +1,17 @@
-// Package heartbeat posts liveness to the control plane on an interval.
+// Package heartbeat posts liveness and the agent's health report to the
+// control plane on an interval.
+//
+// Wire contract (POST {controlPlane}/connectors/{id}/heartbeat, bearer agent
+// token; every field optional, unknown keys ignored by the control plane):
+//
+//	{"version": "<= 64 chars", "health": Health}
+//
+// The response is 200 {"ok": true, "health": "stored" | "rejected" | "absent"}
+// (400 only for an invalid version). "rejected" means the heartbeat counted
+// and only the health report was dropped. An older control plane answers 200
+// with an empty or different body; that is reported as "unknown", not as an
+// error. The health report is advisory: the control plane must never grant
+// access based on it.
 package heartbeat
 
 import (
@@ -14,14 +27,83 @@ import (
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/egress"
 )
 
-// Payload is the heartbeat body sent to {controlPlane}/connectors/{id}/heartbeat.
-// Its fields match the control plane's ConnectorHeartbeatBody schema; that
-// schema strips unknown keys, so a new field needs a control-plane change first.
+// Payload is the heartbeat body.
 type Payload struct {
-	Version string `json:"version,omitempty"`
-	Agents  *int   `json:"agents,omitempty"`
-	Routes  *int   `json:"routes,omitempty"`
+	Version string  `json:"version,omitempty"`
+	Health  *Health `json:"health,omitempty"`
 }
+
+// Health is the contract's health object. Build it with package
+// healthreport, which clamps every value into the contract's bounds.
+type Health struct {
+	Overall          string        `json:"overall,omitempty"`
+	Reasons          []string      `json:"reasons,omitempty"`
+	UptimeSeconds    *int64        `json:"uptime_seconds,omitempty"`
+	OS               string        `json:"os,omitempty"`
+	Arch             string        `json:"arch,omitempty"`
+	Tunnel           *TunnelHealth `json:"tunnel,omitempty"`
+	Routes           *RouteHealth  `json:"routes,omitempty"`
+	Bridge           *BridgeHealth `json:"bridge,omitempty"`
+	ClockSkewSeconds *int64        `json:"clock_skew_seconds,omitempty"`
+}
+
+// TunnelHealth is health.tunnel. Ready is omitted when unknown.
+type TunnelHealth struct {
+	Ready              *bool  `json:"ready,omitempty"`
+	Connections        int    `json:"connections"`
+	CloudflaredVersion string `json:"cloudflared_version,omitempty"`
+}
+
+// RouteHealth is health.routes.
+type RouteHealth struct {
+	Count      int  `json:"count"`
+	Agent      int  `json:"agent"`
+	FirstParty int  `json:"first_party"`
+	FailClosed bool `json:"fail_closed"`
+}
+
+// BridgeHealth is health.bridge. When Enabled is false only
+// {"enabled": false} is sent.
+type BridgeHealth struct {
+	Enabled        bool
+	LDAPReachable  *bool  // null when not checked yet
+	TLSMode        string // "ldaps", "starttls", or "" for null
+	OpenCursors    int
+	DeniedRequests int64
+}
+
+// MarshalJSON sends {"enabled": false} for a bridge that is off, and every
+// field (with explicit nulls) for one that is on.
+func (b BridgeHealth) MarshalJSON() ([]byte, error) {
+	if !b.Enabled {
+		return []byte(`{"enabled":false}`), nil
+	}
+	var tls *string
+	if b.TLSMode == "ldaps" || b.TLSMode == "starttls" {
+		tls = &b.TLSMode
+	}
+	return json.Marshal(struct {
+		Enabled        bool    `json:"enabled"`
+		LDAPReachable  *bool   `json:"ldap_reachable"`
+		TLSMode        *string `json:"tls_mode"`
+		OpenCursors    int     `json:"open_cursors"`
+		DeniedRequests int64   `json:"denied_requests"`
+	}{true, b.LDAPReachable, tls, b.OpenCursors, b.DeniedRequests})
+}
+
+// Health report results from the control plane's response.
+const (
+	ResultStored   = "stored"
+	ResultRejected = "rejected"
+	ResultAbsent   = "absent"
+	ResultUnknown  = "unknown"
+)
+
+// rejectedWarnEvery rate-limits the agentd_health_rejected warning.
+const rejectedWarnEvery = 10 * time.Minute
+
+// maxResponseBytes caps the response body read.
+const maxResponseBytes = 64 << 10
 
 // Sender posts heartbeats until ctx is cancelled. Errors are logged and retried
 // on the next tick — a missed heartbeat marks the connector degraded, never fatal.
@@ -33,13 +115,24 @@ type Sender struct {
 	interval     time.Duration
 	client       *http.Client
 	reporter     Reporter
+	now          func() time.Time
+
+	lastRejectedWarn time.Time
 }
 
-// Reporter receives the outcome of every heartbeat: errKind is "" when the
-// control plane recorded it (HTTP 200), otherwise a short code ("timeout",
-// "connect_failed", "http_status", ...); httpStatus is 0 without a response.
+// Reporter receives the outcome of every heartbeat.
 type Reporter interface {
+	// HeartbeatResult: errKind is "" when the control plane recorded the
+	// heartbeat (HTTP 200), otherwise a short code ("timeout",
+	// "connect_failed", "http_status", ...); httpStatus is 0 without a
+	// response.
 	HeartbeatResult(httpStatus int, errKind string)
+	// HealthReportResult is "stored", "rejected", "absent" or "unknown",
+	// after every recorded heartbeat.
+	HealthReportResult(result string)
+	// ClockSkew is local time minus the control plane's, measured from a
+	// recorded heartbeat's Date header.
+	ClockSkew(d time.Duration)
 }
 
 func New(controlPlane, connectorID, agentToken, version string, interval time.Duration) *Sender {
@@ -47,48 +140,50 @@ func New(controlPlane, connectorID, agentToken, version string, interval time.Du
 		controlPlane: controlPlane,
 		connectorID:  connectorID,
 		agentToken:   agentToken,
-		version:      version,
+		version:      SanitizeVersion(version),
 		interval:     interval,
 		client:       egress.Client(15 * time.Second),
+		now:          time.Now,
 	}
 }
 
 // SetReporter sets the outcome reporter. Call it before Run.
 func (s *Sender) SetReporter(r Reporter) { s.reporter = r }
 
-// Run sends one heartbeat immediately, then on every interval tick. observe is
-// called before each send for the current counts; the sender fills Version.
-//
-// The control plane writes a connector_events row for every heartbeat that
-// carries agents or routes, so each count is sent only when it differs from the
-// last value the control plane accepted (and again after a rejected send).
-func (s *Sender) Run(ctx context.Context, observe func() Payload) {
-	var last Payload
-	tick := func() {
-		current := observe()
-		payload := Payload{Version: s.version}
-		if payload.Version == "" {
-			payload.Version = "dev"
+// SanitizeVersion makes version fit the contract (printable ASCII, at most
+// 64 characters); an empty result is "dev".
+func SanitizeVersion(v string) string {
+	v = Printable(v, 64)
+	if v == "" {
+		return "dev"
+	}
+	return v
+}
+
+// Printable keeps at most max bytes of printable ASCII (0x20-0x7E),
+// replacing every other byte or rune with '?'.
+func Printable(s string, max int) string {
+	out := make([]byte, 0, min(len(s), max))
+	for _, r := range s {
+		if len(out) == max {
+			break
 		}
-		if changed(current.Agents, last.Agents) {
-			payload.Agents = current.Agents
-		}
-		if changed(current.Routes, last.Routes) {
-			payload.Routes = current.Routes
-		}
-		status, errKind := s.send(ctx, payload)
-		if s.reporter != nil && ctx.Err() == nil {
-			s.reporter.HeartbeatResult(status, errKind)
-		}
-		if errKind == "" {
-			if payload.Agents != nil {
-				last.Agents = payload.Agents
-			}
-			if payload.Routes != nil {
-				last.Routes = payload.Routes
-			}
+		if r >= 0x20 && r <= 0x7e {
+			out = append(out, byte(r))
+		} else {
+			out = append(out, '?')
 		}
 	}
+	return string(out)
+}
+
+// Run sends one heartbeat immediately, then on every interval tick. observe
+// is called before each send for the current health; the sender fills
+// Version. The control plane stores only the latest health report and
+// records an event only when it changes, so the full report goes on every
+// heartbeat.
+func (s *Sender) Run(ctx context.Context, observe func() Payload) {
+	tick := func() { s.send(ctx, observe()) }
 	tick()
 	ticker := time.NewTicker(s.interval)
 	defer ticker.Stop()
@@ -102,44 +197,100 @@ func (s *Sender) Run(ctx context.Context, observe func() Payload) {
 	}
 }
 
-func changed(current, last *int) bool {
-	if current == nil {
-		return false
+// send posts one heartbeat and reports the outcome.
+func (s *Sender) send(ctx context.Context, payload Payload) {
+	payload.Version = s.version
+	status, errKind, result, skew := s.post(ctx, payload)
+	if s.reporter == nil || ctx.Err() != nil {
+		return
 	}
-	return last == nil || *current != *last
+	s.reporter.HeartbeatResult(status, errKind)
+	if errKind != "" {
+		return
+	}
+	s.reporter.HealthReportResult(result)
+	if skew != nil {
+		s.reporter.ClockSkew(*skew)
+	}
 }
 
-// send posts one heartbeat. It returns the HTTP status (0 without a
-// response) and an error kind, "" when the control plane recorded it.
-func (s *Sender) send(ctx context.Context, payload Payload) (int, string) {
+func (s *Sender) post(ctx context.Context, payload Payload) (status int, errKind, result string, skew *time.Duration) {
 	body, err := json.Marshal(payload)
 	if err != nil {
 		slog.Error("heartbeat marshal failed", "event", "agentd_heartbeat_failed", "connector_id", s.connectorID, "error", err.Error())
-		return 0, "internal"
+		return 0, "internal", "", nil
 	}
 	url := fmt.Sprintf("%s/connectors/%s/heartbeat", trimSlash(s.controlPlane), s.connectorID)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
 		slog.Error("heartbeat request failed", "event", "agentd_heartbeat_failed", "connector_id", s.connectorID, "error", err.Error())
-		return 0, "internal"
+		return 0, "internal", "", nil
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+s.agentToken)
+	sent := s.now()
 	res, err := s.client.Do(req)
+	received := s.now()
 	if err != nil {
 		kind := egress.ErrorKind(err)
 		if ctx.Err() == nil {
 			slog.Warn("heartbeat failed", "event", "agentd_heartbeat_failed", "connector_id", s.connectorID, "error_kind", kind, "error", err.Error())
 		}
-		return 0, kind
+		return 0, kind, "", nil
 	}
 	defer res.Body.Close()
-	_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, 1<<16))
+	raw, _ := io.ReadAll(io.LimitReader(res.Body, maxResponseBytes+1))
 	if res.StatusCode != http.StatusOK {
 		slog.Warn("heartbeat rejected", "event", "agentd_heartbeat_rejected", "connector_id", s.connectorID, "status", res.StatusCode)
-		return res.StatusCode, "http_status"
+		return res.StatusCode, "http_status", "", nil
 	}
-	return res.StatusCode, ""
+	result = parseResult(raw)
+	if result == ResultRejected && (s.lastRejectedWarn.IsZero() || received.Sub(s.lastRejectedWarn) >= rejectedWarnEvery) {
+		s.lastRejectedWarn = received
+		slog.Warn("control plane rejected the health report", "event", "agentd_health_rejected", "connector_id", s.connectorID)
+	}
+	if d, ok := MeasureSkew(sent, received, res.Header.Get("Date")); ok {
+		skew = &d
+	}
+	return res.StatusCode, "", result, skew
+}
+
+// parseResult reads {"health": "..."} defensively: an oversized, empty,
+// non-JSON or differently shaped body (an older control plane) is
+// "unknown".
+func parseResult(raw []byte) string {
+	if len(raw) == 0 || len(raw) > maxResponseBytes {
+		return ResultUnknown
+	}
+	var doc struct {
+		Health any `json:"health"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return ResultUnknown
+	}
+	switch v, _ := doc.Health.(string); v {
+	case ResultStored, ResultRejected, ResultAbsent:
+		return v
+	default:
+		return ResultUnknown
+	}
+}
+
+// MeasureSkew estimates local clock minus server clock from an HTTP Date
+// header. The server stamped the response somewhere between sent and
+// received, so the midpoint is the local time to compare; Date has whole-
+// second resolution (truncated), so the server's time is taken as Date +
+// 0.5 s. A missing or unparsable header gives no measurement.
+func MeasureSkew(sent, received time.Time, date string) (time.Duration, bool) {
+	if date == "" || received.Before(sent) {
+		return 0, false
+	}
+	server, err := http.ParseTime(date)
+	if err != nil {
+		return 0, false
+	}
+	mid := sent.Add(received.Sub(sent) / 2)
+	return mid.Sub(server.Add(500 * time.Millisecond)), true
 }
 
 func trimSlash(s string) string {

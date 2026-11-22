@@ -175,3 +175,24 @@ The console runs in the same process as the directory service account and the tu
 - `internal/console/console_test.go` covers code rotation and reuse, rate limit, expiry, the session bound, Host pinning, the CSRF matrix, headers, escaping, secret absence on every GET page, action logging without inputs, filter escaping, the bundle without secrets, and well-formed pages.
 - `cmd/verifyx-agentd/console_cmd_test.go`
 - `internal/bridge/query_test.go`
+## T9. The heartbeat health report leaks data or is trusted for access
+
+**Severity:** medium · **Status:** mitigated
+
+The agent tells the control plane how it is doing every 30 seconds. A careless report could leak customer-network details: paths, host names, directory DNs, error text with URLs. A report that a control plane trusted could let a compromised or misconfigured agent claim a health it does not have and gain something by it.
+
+### Controls
+
+- The health report is built in one pure function from the status snapshot. Every value is clamped and sanitised to the contract: integers forced into range, strings cut to 32 printable ASCII characters, at most 16 reason codes matching `^[a-z0-9_]{1,64}$`, unknown values omitted. It carries only the contract's fields: overall state and reason codes, uptime, OS and architecture, tunnel readiness and connection count, cloudflared version, route counts, bridge on or off with reachability, TLS mode, open cursors and denied-request count, and clock skew. It has no paths, host names, DNs, filters, connector id (the control plane already knows it from the URL and credential), tokens or error text. (`internal/healthreport/healthreport.go`, `internal/heartbeat/heartbeat.go`)
+- `heartbeat_failing` is never reported: it can only arrive in a heartbeat that just succeeded, so the agent does not send a stale claim.
+- The response is read with a size cap and parsed defensively. An older control plane that ignores `health` is handled as `unknown`, with no error. A rejected report produces one rate-limited warning. (`internal/heartbeat/heartbeat.go`)
+- The report is advisory. The control plane must use it only for display and alerting, never to grant access, select routes or relax a check. The agent's own enforcement (route allow-list, bridge token verification) never depends on what the control plane does with it.
+
+### Gaps
+
+- The report is not signed beyond the agent credential that authenticates the heartbeat. An attacker holding that credential can send any health they like. That is acceptable only because the report grants nothing.
+
+### Tests
+
+- `internal/healthreport/healthreport_test.go`: every clamp; unknown readiness; bridge off; the `heartbeat_failing` rule; 3000 random snapshots checked against an independent re-implementation of the contract, including a key allow-list; no host, path or identifier in the body.
+- `internal/heartbeat/heartbeat_test.go`: every response shape, the rate-limited warning, the clock-skew measurement, and contract keys only.

@@ -1,134 +1,341 @@
 package heartbeat
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
+	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
+	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 )
 
-type recorder struct {
+// controlPlane is a stand-in that records bodies and answers with a
+// configurable status, body and Date header.
+type controlPlane struct {
 	mu     sync.Mutex
-	bodies []map[string]any
-	status atomic.Int32
-	done   chan struct{}
-	want   int
+	bodies [][]byte
+	status int
+	reply  string
+	date   string
+	srv    *httptest.Server
 }
 
-func newRecorder(t *testing.T, want int) (*recorder, *httptest.Server) {
+func newControlPlane(t *testing.T) *controlPlane {
 	t.Helper()
-	rec := &recorder{done: make(chan struct{}), want: want}
-	rec.status.Store(http.StatusOK)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost || r.URL.Path != "/connectors/con_1/heartbeat" {
-			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
-		}
-		if got := r.Header.Get("Authorization"); got != "Bearer agt_test" {
-			t.Errorf("authorization header = %q", got)
+	cp := &controlPlane{status: http.StatusOK, reply: `{"ok":true,"health":"stored"}`}
+	cp.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/connectors/con_1/heartbeat" || r.Header.Get("Authorization") != "Bearer agt_test" {
+			t.Errorf("unexpected request %s %s auth=%q", r.Method, r.URL.Path, r.Header.Get("Authorization"))
 		}
 		raw, _ := io.ReadAll(r.Body)
-		var body map[string]any
-		if err := json.Unmarshal(raw, &body); err != nil {
-			t.Errorf("heartbeat body is not JSON: %v", err)
+		cp.mu.Lock()
+		cp.bodies = append(cp.bodies, raw)
+		status, reply, date := cp.status, cp.reply, cp.date
+		cp.mu.Unlock()
+		switch date {
+		case "":
+		case "none":
+			w.Header()["Date"] = nil // suppress the server's own Date
+		default:
+			w.Header()["Date"] = []string{date}
 		}
-		rec.mu.Lock()
-		rec.bodies = append(rec.bodies, body)
-		n := len(rec.bodies)
-		rec.mu.Unlock()
-		w.WriteHeader(int(rec.status.Load()))
-		if n == rec.want {
-			close(rec.done)
-		}
+		w.WriteHeader(status)
+		_, _ = io.WriteString(w, reply)
 	}))
-	t.Cleanup(srv.Close)
-	return rec, srv
+	t.Cleanup(cp.srv.Close)
+	return cp
 }
 
-func runUntil(t *testing.T, rec *recorder, s *Sender, observe func() Payload) []map[string]any {
-	t.Helper()
+func (cp *controlPlane) set(status int, reply, date string) {
+	cp.mu.Lock()
+	defer cp.mu.Unlock()
+	cp.status, cp.reply, cp.date = status, reply, date
+}
+
+type outcome struct {
+	status  int
+	errKind string
+}
+
+type recorder struct {
+	mu      sync.Mutex
+	results []outcome
+	health  []string
+	skews   []time.Duration
+}
+
+func (r *recorder) HeartbeatResult(status int, errKind string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.results = append(r.results, outcome{status, errKind})
+}
+
+func (r *recorder) HealthReportResult(result string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.health = append(r.health, result)
+}
+
+func (r *recorder) ClockSkew(d time.Duration) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.skews = append(r.skews, d)
+}
+
+func newSender(url string) (*Sender, *recorder) {
+	s := New(url, "con_1", "agt_test", "1.4.0", time.Hour)
+	rec := &recorder{}
+	s.SetReporter(rec)
+	return s, rec
+}
+
+func healthPayload() Payload {
+	ready := true
+	return Payload{Health: &Health{Overall: "ok", OS: "linux", Arch: "amd64",
+		Tunnel: &TunnelHealth{Ready: &ready, Connections: 2}, Bridge: &BridgeHealth{}}}
+}
+
+func TestBodyCarriesVersionAndHealthOnEveryHeartbeat(t *testing.T) {
+	cp := newControlPlane(t)
+	s, _ := newSender(cp.srv.URL)
+	s.send(context.Background(), Payload{Version: "ignored", Health: healthPayload().Health})
+	s.send(context.Background(), Payload{Health: healthPayload().Health})
+	cp.mu.Lock()
+	defer cp.mu.Unlock()
+	if len(cp.bodies) != 2 || !bytes.Equal(cp.bodies[0], cp.bodies[1]) {
+		t.Fatalf("bodies = %s", cp.bodies)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(cp.bodies[0], &doc); err != nil {
+		t.Fatal(err)
+	}
+	// Only contract keys; no legacy agents/routes counts.
+	for k := range doc {
+		if k != "version" && k != "health" {
+			t.Fatalf("unexpected top-level key %q in %s", k, cp.bodies[0])
+		}
+	}
+	h := doc["health"].(map[string]any)
+	for k := range h {
+		if !slices.Contains([]string{"overall", "reasons", "uptime_seconds", "os", "arch", "tunnel", "routes", "bridge", "clock_skew_seconds"}, k) {
+			t.Fatalf("unexpected health key %q", k)
+		}
+	}
+	if string(cp.bodies[0]) != `{"version":"1.4.0","health":{"overall":"ok","os":"linux","arch":"amd64","tunnel":{"ready":true,"connections":2},"bridge":{"enabled":false}}}` {
+		t.Fatalf("body = %s", cp.bodies[0])
+	}
+}
+
+func TestRunSendsImmediatelyThenOnTicks(t *testing.T) {
+	cp := newControlPlane(t)
+	s := New(cp.srv.URL, "con_1", "agt_test", "", 5*time.Millisecond)
 	ctx, cancel := context.WithCancel(context.Background())
-	finished := make(chan struct{})
+	done := make(chan struct{})
 	go func() {
-		s.Run(ctx, observe)
-		close(finished)
+		s.Run(ctx, healthPayload)
+		close(done)
 	}()
-	select {
-	case <-rec.done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("timed out waiting for heartbeats")
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		cp.mu.Lock()
+		n := len(cp.bodies)
+		cp.mu.Unlock()
+		if n >= 3 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("heartbeats not sent")
+		}
+		time.Sleep(2 * time.Millisecond)
 	}
 	cancel()
-	<-finished
-	rec.mu.Lock()
-	defer rec.mu.Unlock()
-	return append([]map[string]any(nil), rec.bodies[:rec.want]...)
-}
-
-func TestHeartbeatReportsVersionAndRouteCount(t *testing.T) {
-	rec, srv := newRecorder(t, 1)
-	s := New(srv.URL, "con_1", "agt_test", "0.1.0", time.Hour)
-	bodies := runUntil(t, rec, s, func() Payload { return Payload{Routes: intPtr(3)} })
-	if bodies[0]["version"] != "0.1.0" {
-		t.Fatalf("version = %v", bodies[0]["version"])
-	}
-	if bodies[0]["routes"] != float64(3) {
-		t.Fatalf("routes = %v, want 3", bodies[0]["routes"])
-	}
-	// Only fields the control plane's ConnectorHeartbeatBody accepts.
-	for key := range bodies[0] {
-		if key != "version" && key != "routes" && key != "agents" {
-			t.Fatalf("unexpected heartbeat field %q", key)
-		}
+	<-done
+	cp.mu.Lock()
+	defer cp.mu.Unlock()
+	if !strings.Contains(string(cp.bodies[0]), `"version":"dev"`) {
+		t.Fatalf("empty version not defaulted: %s", cp.bodies[0])
 	}
 }
 
-func TestHeartbeatSendsRouteCountOnlyWhenItChanges(t *testing.T) {
-	rec, srv := newRecorder(t, 4)
-	s := New(srv.URL, "con_1", "agt_test", "0.1.0", 5*time.Millisecond)
-	var calls atomic.Int32
-	counts := []int{2, 2, 1, 1}
-	bodies := runUntil(t, rec, s, func() Payload {
-		i := int(calls.Add(1)) - 1
-		if i >= len(counts) {
-			i = len(counts) - 1
-		}
-		return Payload{Routes: intPtr(counts[i])}
-	})
-	want := []any{float64(2), nil, float64(1), nil}
-	for i, body := range bodies {
-		if body["version"] != "0.1.0" {
-			t.Fatalf("heartbeat %d: version = %v", i, body["version"])
-		}
-		if body["routes"] != want[i] {
-			t.Fatalf("heartbeat %d: routes = %v, want %v", i, body["routes"], want[i])
-		}
+func TestResponseShapes(t *testing.T) {
+	cases := []struct {
+		name   string
+		status int
+		reply  string
+		result string // "" means no health result reported
+		kind   string
+	}{
+		{"stored", 200, `{"ok":true,"health":"stored"}`, "stored", ""},
+		{"rejected", 200, `{"ok":true,"health":"rejected"}`, "rejected", ""},
+		{"absent", 200, `{"ok":true,"health":"absent"}`, "absent", ""},
+		{"older control plane: empty body", 200, ``, "unknown", ""},
+		{"older control plane: other JSON", 200, `{"ok":true}`, "unknown", ""},
+		{"non-JSON", 200, `<html>ok</html>`, "unknown", ""},
+		{"unknown value", 200, `{"health":"maybe"}`, "unknown", ""},
+		{"wrong type", 200, `{"health":42}`, "unknown", ""},
+		{"oversized", 200, `{"health":"stored","pad":"` + strings.Repeat("x", maxResponseBytes) + `"}`, "unknown", ""},
+		{"invalid version", 400, `{"error":"invalid version"}`, "", "http_status"},
+		{"server error", 503, ``, "", "http_status"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cp := newControlPlane(t)
+			cp.set(tc.status, tc.reply, "")
+			s, rec := newSender(cp.srv.URL)
+			s.send(context.Background(), healthPayload())
+			if len(rec.results) != 1 || rec.results[0] != (outcome{tc.status, tc.kind}) {
+				t.Fatalf("results = %+v", rec.results)
+			}
+			if tc.result == "" {
+				if len(rec.health) != 0 {
+					t.Fatalf("health result after a failed heartbeat: %v", rec.health)
+				}
+				return
+			}
+			if !slices.Equal(rec.health, []string{tc.result}) {
+				t.Fatalf("health = %v", rec.health)
+			}
+		})
 	}
 }
 
-func TestHeartbeatResendsRouteCountAfterRejection(t *testing.T) {
-	rec, srv := newRecorder(t, 2)
-	rec.status.Store(http.StatusServiceUnavailable)
-	s := New(srv.URL, "con_1", "agt_test", "0.1.0", 5*time.Millisecond)
-	bodies := runUntil(t, rec, s, func() Payload { return Payload{Routes: intPtr(2)} })
-	for i, body := range bodies {
-		if body["routes"] != float64(2) {
-			t.Fatalf("heartbeat %d: routes = %v; an unrecorded count must be resent", i, body["routes"])
+type lockedBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (l *lockedBuffer) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *lockedBuffer) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
+}
+
+func TestRejectedWarningIsRateLimited(t *testing.T) {
+	logs := &lockedBuffer{}
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(logs, nil)))
+	defer slog.SetDefault(prev)
+
+	cp := newControlPlane(t)
+	cp.set(200, `{"ok":true,"health":"rejected"}`, "")
+	s, _ := newSender(cp.srv.URL)
+	now := time.Date(2026, 11, 22, 12, 0, 0, 0, time.UTC)
+	s.now = func() time.Time { return now }
+	for range 3 {
+		s.send(context.Background(), healthPayload())
+		now = now.Add(time.Minute)
+	}
+	if n := strings.Count(logs.String(), `"event":"agentd_health_rejected"`); n != 1 {
+		t.Fatalf("warnings in 3 minutes = %d", n)
+	}
+	now = now.Add(rejectedWarnEvery)
+	s.send(context.Background(), healthPayload())
+	if n := strings.Count(logs.String(), `"event":"agentd_health_rejected"`); n != 2 {
+		t.Fatalf("warnings after 10 minutes = %d", n)
+	}
+	// The older-control-plane case produces no warning at all.
+	logs2 := &lockedBuffer{}
+	slog.SetDefault(slog.New(slog.NewJSONHandler(logs2, nil)))
+	cp.set(200, ``, "")
+	s.send(context.Background(), healthPayload())
+	if logs2.String() != "" {
+		t.Fatalf("older control plane produced logs: %s", logs2.String())
+	}
+}
+
+func TestClockSkewFromDateHeader(t *testing.T) {
+	cp := newControlPlane(t)
+	s, rec := newSender(cp.srv.URL)
+	local := time.Date(2026, 11, 22, 12, 0, 10, 0, time.UTC)
+	calls := 0
+	// sent 12:00:10.0, received 12:00:11.0: midpoint 12:00:10.5.
+	s.now = func() time.Time {
+		calls++
+		if calls%2 == 1 {
+			return local
+		}
+		return local.Add(time.Second)
+	}
+	// Server says 12:00:13 (truncated): taken as 12:00:13.5, so local is 3 s behind.
+	cp.set(200, `{"ok":true,"health":"stored"}`, "Sun, 22 Nov 2026 12:00:13 GMT")
+	s.send(context.Background(), healthPayload())
+	if len(rec.skews) != 1 || rec.skews[0] != -3*time.Second {
+		t.Fatalf("skews = %v", rec.skews)
+	}
+	// No or bad Date: no measurement. A failed heartbeat: no measurement.
+	for _, date := range []string{"none", "yesterday"} {
+		cp.set(200, `{}`, date)
+		s.send(context.Background(), healthPayload())
+	}
+	cp.set(503, ``, "Sun, 22 Nov 2026 12:00:13 GMT")
+	s.send(context.Background(), healthPayload())
+	if len(rec.skews) != 1 {
+		t.Fatalf("skews = %v", rec.skews)
+	}
+}
+
+func TestMeasureSkew(t *testing.T) {
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	date := base.Format(http.TimeFormat)
+	if d, ok := MeasureSkew(base.Add(100*time.Second), base.Add(102*time.Second), date); !ok || d != 100500*time.Millisecond {
+		t.Fatalf("ahead: %v %v", d, ok)
+	}
+	if _, ok := MeasureSkew(base.Add(time.Second), base, date); ok {
+		t.Fatal("received before sent accepted")
+	}
+}
+
+func TestNetworkFailureReportsKindOnly(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
+	s, rec := newSender("http://" + addr)
+	s.send(context.Background(), healthPayload())
+	if len(rec.results) != 1 || rec.results[0] != (outcome{0, "connect_failed"}) || len(rec.health) != 0 || len(rec.skews) != 0 {
+		t.Fatalf("results %+v health %v skews %v", rec.results, rec.health, rec.skews)
+	}
+}
+
+func TestSanitizeVersionAndPrintable(t *testing.T) {
+	for in, want := range map[string]string{
+		"1.4.0":                 "1.4.0",
+		"":                      "dev",
+		"1.4.0\n":               "1.4.0?",
+		"v1-ä":                  "v1-?",
+		strings.Repeat("9", 80): strings.Repeat("9", 64),
+	} {
+		if got := SanitizeVersion(in); got != want {
+			t.Errorf("SanitizeVersion(%q) = %q", in, got)
 		}
 	}
-}
-
-func TestHeartbeatDefaultsVersion(t *testing.T) {
-	rec, srv := newRecorder(t, 1)
-	s := New(srv.URL, "con_1", "agt_test", "", time.Hour)
-	bodies := runUntil(t, rec, s, func() Payload { return Payload{} })
-	if bodies[0]["version"] != "dev" {
-		t.Fatalf("version = %v, want dev", bodies[0]["version"])
+	if got := Printable("ab\x00\x7f€", 32); got != "ab???" {
+		t.Fatalf("Printable = %q", got)
 	}
 }
 
-func intPtr(n int) *int { return &n }
+func TestBridgeHealthJSON(t *testing.T) {
+	off, _ := json.Marshal(BridgeHealth{Enabled: false, OpenCursors: 9, TLSMode: "ldaps"})
+	if string(off) != `{"enabled":false}` {
+		t.Fatalf("off = %s", off)
+	}
+	on, _ := json.Marshal(BridgeHealth{Enabled: true, TLSMode: "bogus", OpenCursors: 1, DeniedRequests: 2})
+	if string(on) != `{"enabled":true,"ldap_reachable":null,"tls_mode":null,"open_cursors":1,"denied_requests":2}` {
+		t.Fatalf("on = %s", on)
+	}
+}

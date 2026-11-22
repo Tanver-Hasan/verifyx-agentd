@@ -86,7 +86,7 @@ func TestSnapshotJSONNamesAreStable(t *testing.T) {
 	want := map[string][]string{
 		"overall":       {"state", "reasons"},
 		"agent":         {"version", "os", "arch", "pid", "started_at", "uptime_seconds", "connector_id", "control_plane_host", "state_path"},
-		"control_plane": {"last_heartbeat_attempt_at", "last_heartbeat_success_at", "last_http_status", "consecutive_failures", "last_error_kind"},
+		"control_plane": {"last_heartbeat_attempt_at", "last_heartbeat_success_at", "last_http_status", "consecutive_failures", "last_error_kind", "health_report", "clock_skew_seconds"},
 		"routes":        {"count", "count_by_kind", "last_sync_attempt_at", "last_sync_success_at", "last_sync_error_kind", "fail_closed", "fail_closed_reason"},
 		"tunnel":        {"state", "restart_count", "last_exit_reason", "cloudflared_version", "metrics_address", "ready", "connections", "last_metrics_read_at", "last_metrics_error_kind"},
 		"bridge":        {"enabled", "listen", "ldap_tls_mode", "ldap_server_name", "ldap_reachable", "ldap_checked_at", "open_cursors", "jwks", "requests"},
@@ -309,4 +309,44 @@ func TestRegistryConcurrentUse(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+func TestHealthReportAndClockSkew(t *testing.T) {
+	r, _ := newTestRegistry()
+	readyTunnel(r)
+	s := r.Snapshot()
+	if s.ControlPlane.HealthReport != HealthReportUnknown || s.ControlPlane.ClockSkewSeconds != nil {
+		t.Fatalf("initial = %+v", s.ControlPlane)
+	}
+	for in, want := range map[string]string{"stored": "stored", "rejected": "rejected", "absent": "absent", "": "unknown", "weird": "unknown"} {
+		r.HealthReportResult(in)
+		if got := r.Snapshot().ControlPlane.HealthReport; got != want {
+			t.Errorf("%q -> %q, want %q", in, got, want)
+		}
+	}
+	cases := []struct {
+		skew    time.Duration
+		seconds int64
+		state   string
+	}{
+		{-3400 * time.Millisecond, -3, OverallOK},
+		{120 * time.Second, 120, OverallOK},
+		{120600 * time.Millisecond, 121, OverallDegraded},
+		{-121 * time.Second, -121, OverallDegraded},
+	}
+	for _, tc := range cases {
+		r.ClockSkew(tc.skew)
+		s := r.Snapshot()
+		if *s.ControlPlane.ClockSkewSeconds != tc.seconds || s.Overall.State != tc.state {
+			t.Errorf("skew %s: %d %+v", tc.skew, *s.ControlPlane.ClockSkewSeconds, s.Overall)
+		}
+		if tc.state == OverallDegraded && !slices.Equal(s.Overall.Reasons, []string{ReasonClockSkew}) {
+			t.Errorf("reasons = %v", s.Overall.Reasons)
+		}
+	}
+	s = r.Snapshot()
+	*s.ControlPlane.ClockSkewSeconds = 0
+	if *r.Snapshot().ControlPlane.ClockSkewSeconds == 0 {
+		t.Fatal("snapshot shares the skew pointer")
+	}
 }

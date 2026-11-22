@@ -1,7 +1,7 @@
 // Package status is the running agent's single source of truth about its own
 // health. Components report into a Registry; the Registry produces one
-// Snapshot for the status CLI, the status listener, the support bundle and
-// (later) the local admin console and the heartbeat. It also keeps a bounded
+// Snapshot for the status CLI, the status listener, the support bundle, the
+// local admin console and the heartbeat's health report. It also keeps a bounded
 // ring of recent structured log events (see EventRing and Registry.LogHandler).
 //
 // The package imports only the standard library. Components do not import
@@ -28,6 +28,10 @@
 //	control_plane.last_http_status    last HTTP status, 0 when no response
 //	control_plane.consecutive_failures
 //	control_plane.last_error_kind     short code ("timeout", "connect_failed", "http_status", ...), "" after a success
+//	control_plane.health_report       what the control plane did with the last health report:
+//	                                  "stored" | "rejected" | "absent" | "unknown" (older control plane, or none yet)
+//	control_plane.clock_skew_seconds  local clock minus the control plane's, from the last successful
+//	                                  heartbeat's Date header (round-trip midpoint); null until measured
 //	routes.count                      routes currently allowed
 //	routes.count_by_kind              {"agent": n, "first_party": n}
 //	routes.last_sync_attempt_at, routes.last_sync_success_at
@@ -69,6 +73,8 @@
 //	routes_fail_closed        routes.fail_closed
 //	ldap_unreachable          bridge.enabled and bridge.ldap_reachable is false
 //	jwks_unavailable          bridge.enabled and bridge.jwks.last_fetch_ok is false
+//	clock_skew                |control_plane.clock_skew_seconds| > MaxClockSkewSeconds (the bridge's
+//	                          token lifetime); absent until a skew has been measured
 //
 // ok otherwise. Any down reason makes the state down; reasons of both kinds
 // are listed, down reasons first.
@@ -113,11 +119,24 @@ const (
 	ReasonRoutesFailClosed       = "routes_fail_closed"
 	ReasonLDAPUnreachable        = "ldap_unreachable"
 	ReasonJWKSUnavailable        = "jwks_unavailable"
+	ReasonClockSkew              = "clock_skew"
 )
 
 // HeartbeatFailureThreshold is how many consecutive failed heartbeats (one
 // per 30 s interval) make the agent degraded.
 const HeartbeatFailureThreshold = 2
+
+// MaxClockSkewSeconds is the clock skew against the control plane above
+// which the agent is degraded: the bridge's maximum token lifetime.
+const MaxClockSkewSeconds = 120
+
+// Health report results in control_plane.health_report.
+const (
+	HealthReportStored   = "stored"
+	HealthReportRejected = "rejected"
+	HealthReportAbsent   = "absent"
+	HealthReportUnknown  = "unknown"
+)
 
 // maxDenyReasons bounds bridge.requests.denied_by_reason; further distinct
 // reasons are counted under "other".
@@ -161,6 +180,8 @@ type ControlPlane struct {
 	LastHTTPStatus      int        `json:"last_http_status"`
 	ConsecutiveFailures int        `json:"consecutive_failures"`
 	LastErrorKind       string     `json:"last_error_kind"`
+	HealthReport        string     `json:"health_report"`
+	ClockSkewSeconds    *int64     `json:"clock_skew_seconds"`
 }
 
 // Routes is the route allow-list's state.
@@ -282,6 +303,7 @@ func New(cfg Config) *Registry {
 			ControlPlaneHost: hostOnly(cfg.ControlPlane),
 			StatePath:        cfg.StatePath,
 		},
+		cp:     ControlPlane{HealthReport: HealthReportUnknown},
 		routes: Routes{CountByKind: emptyKinds()},
 		tunnel: Tunnel{State: TunnelStarting},
 		bridge: Bridge{Requests: Requests{DeniedByReason: map[string]uint64{}}},
@@ -308,6 +330,29 @@ func (r *Registry) stamp() *time.Time {
 }
 
 func boolPtr(b bool) *bool { return &b }
+
+// HealthReportResult records what the control plane did with the last
+// health report ("stored", "rejected", "absent"); anything else is
+// "unknown". It implements heartbeat.Reporter.
+func (r *Registry) HealthReportResult(result string) {
+	switch result {
+	case HealthReportStored, HealthReportRejected, HealthReportAbsent:
+	default:
+		result = HealthReportUnknown
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.cp.HealthReport = result
+}
+
+// ClockSkew records the measured skew (local minus control plane), rounded
+// to whole seconds. It implements heartbeat.Reporter.
+func (r *Registry) ClockSkew(d time.Duration) {
+	sec := int64(d.Round(time.Second) / time.Second)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.cp.ClockSkewSeconds = &sec
+}
 
 // HeartbeatResult records one heartbeat: errKind is "" for a success (HTTP
 // 200), otherwise a short code; httpStatus is 0 when there was no response.
@@ -518,6 +563,9 @@ func evaluate(s *Snapshot, heartbeatEverOK bool) Overall {
 	if cp.ConsecutiveFailures >= HeartbeatFailureThreshold || (!heartbeatEverOK && cp.ConsecutiveFailures > 0) {
 		degraded = append(degraded, ReasonHeartbeatFailing)
 	}
+	if skew := cp.ClockSkewSeconds; skew != nil && (*skew > MaxClockSkewSeconds || *skew < -MaxClockSkewSeconds) {
+		degraded = append(degraded, ReasonClockSkew)
+	}
 	if s.Routes.FailClosed {
 		degraded = append(degraded, ReasonRoutesFailClosed)
 	}
@@ -556,6 +604,10 @@ func copyBool(b *bool) *bool {
 }
 
 func copyControlPlane(c ControlPlane) ControlPlane {
+	if c.ClockSkewSeconds != nil {
+		v := *c.ClockSkewSeconds
+		c.ClockSkewSeconds = &v
+	}
 	c.LastAttemptAt = copyTime(c.LastAttemptAt)
 	c.LastSuccessAt = copyTime(c.LastSuccessAt)
 	return c

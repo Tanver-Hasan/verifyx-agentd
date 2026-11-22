@@ -27,6 +27,7 @@ import (
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/console"
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/doctor"
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/enroll"
+	"github.com/Tanver-Hasan/verifyx-agentd/internal/healthreport"
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/heartbeat"
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/status"
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/statusapi"
@@ -247,13 +248,6 @@ func cmdRun(args []string) error {
 		}
 	}()
 
-	sender := heartbeat.New(state.ControlPlane, state.ConnectorID, state.AgentToken, version, 30*time.Second)
-	sender.SetReporter(reg)
-	go sender.Run(hbCtx, func() heartbeat.Payload {
-		routes := store.Count()
-		return heartbeat.Payload{Routes: &routes}
-	})
-
 	// Directory bridge: off unless a config is given. A config that does not
 	// load, or names another connector, stops the run rather than starting
 	// without the bridge the operator asked for.
@@ -283,6 +277,15 @@ func cmdRun(args []string) error {
 		serveBridge = srv.Serve
 		slog.Info("directory bridge enabled", "event", "agentd_bridge_enabled", "connector_id", state.ConnectorID)
 	}
+
+	// Heartbeat with the health report. Started after the bridge is set up,
+	// so the first report already describes it.
+	sender := heartbeat.New(state.ControlPlane, state.ConnectorID, state.AgentToken, version, 30*time.Second)
+	sender.SetReporter(reg)
+	go sender.Run(hbCtx, func() heartbeat.Payload {
+		// The full health report, clamped to the control plane's contract.
+		return heartbeat.Payload{Health: healthreport.Build(reg.Snapshot())}
+	})
 
 	// cloudflared's version (for status) and readiness (every 15 s).
 	go func() {

@@ -8,7 +8,7 @@ import (
 func TestEveryReasonHasAnExplanation(t *testing.T) {
 	for _, code := range []string{
 		ReasonTunnelStopped, ReasonTunnelNotRunning, ReasonTunnelNotReady, ReasonTunnelReadinessUnknown,
-		ReasonHeartbeatFailing, ReasonRoutesFailClosed, ReasonLDAPUnreachable, ReasonJWKSUnavailable,
+		ReasonHeartbeatFailing, ReasonRoutesFailClosed, ReasonLDAPUnreachable, ReasonJWKSUnavailable, ReasonClockSkew,
 	} {
 		e := Explain(code)
 		if e.Summary == "" || e.Action == "" || strings.Contains(e.Summary, code) {

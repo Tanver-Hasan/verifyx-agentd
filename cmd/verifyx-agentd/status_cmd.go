@@ -149,6 +149,10 @@ func writeDependencyLines(w io.Writer, s *status.Snapshot, now time.Time) {
 		}
 		hb += ", last success " + ago(cp.LastSuccessAt, now)
 	}
+	hb += ", health report " + cp.HealthReport
+	if cp.ClockSkewSeconds != nil {
+		hb += fmt.Sprintf(", clock skew %ds", *cp.ClockSkewSeconds)
+	}
 	line("heartbeat", word(cp.LastAttemptAt != nil && cp.ConsecutiveFailures == 0), hb)
 
 	r := s.Routes

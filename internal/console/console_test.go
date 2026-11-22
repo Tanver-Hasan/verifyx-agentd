@@ -654,6 +654,14 @@ func TestOverviewExplainsReasons(t *testing.T) {
 			t.Errorf("card %s missing", card)
 		}
 	}
+	if !strings.Contains(body, "unknown (no answer yet, or an older control plane)") || !strings.Contains(body, "not measured yet") {
+		t.Fatal("control plane card misses the health report or clock skew")
+	}
+	h.reg.HealthReportResult("stored")
+	h.reg.ClockSkew(-3 * time.Second)
+	if body := h.get("/").body; !strings.Contains(body, "stored by the control plane") || !strings.Contains(body, "-3 s (this host minus the control plane)") {
+		t.Fatal("health report or skew not shown")
+	}
 	if !strings.Contains(body, "Overall: down") || !strings.Contains(body, "conn_test") {
 		t.Fatal("header misses the overall state or connector")
 	}

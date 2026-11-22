@@ -178,7 +178,7 @@ func TestStatusTextShowsEveryDependency(t *testing.T) {
 	for _, want := range []string{
 		"overall       degraded    heartbeat_failing, ldap_unreachable",
 		"tunnel        ok          running, ready, 4 connection(s), 0 restart(s), cloudflared 2026.6.0",
-		"heartbeat     attention   1 consecutive failure(s), last error connect_failed, last success never",
+		"heartbeat     attention   1 consecutive failure(s), last error connect_failed, last success never, health report unknown",
 		"routes        ok          2 route(s) (agent 1, first_party 1)",
 		"bridge        attention   127.0.0.1:7391, ldaps dc1, ldap unreachable",
 	} {
@@ -227,5 +227,18 @@ func TestDoctorTextShowsWarnSkipAndHints(t *testing.T) {
 	}
 	if err := json.Unmarshal(out.Bytes(), &doc); err != nil || doc.OK || doc.Checks[0].Status != doctor.StatusWarn || doc.Checks[0].Hint == "" {
 		t.Fatalf("json = %s", out.String())
+	}
+}
+
+func TestStatusTextShowsHealthReportAndSkew(t *testing.T) {
+	reg := status.New(status.Config{})
+	reg.HeartbeatResult(200, "")
+	reg.HealthReportResult("stored")
+	reg.ClockSkew(-3 * time.Second)
+	snap := reg.Snapshot()
+	var out bytes.Buffer
+	writeStatusText(&out, &snap, time.Now())
+	if !strings.Contains(out.String(), "health report stored, clock skew -3s") {
+		t.Fatalf("status text:\n%s", out.String())
 	}
 }

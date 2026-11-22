@@ -5,7 +5,7 @@
 It is a small Go daemon that:
 
 - supervises [cloudflared](https://github.com/cloudflare/cloudflared) (Cloudflare's tunnel client), which dials **out** to Cloudflare;
-- enrolls with the VerifyX control plane and sends a heartbeat;
+- enrolls with the VerifyX control plane and sends a heartbeat with a small health report (overall state and reason codes, tunnel readiness, route and bridge counts, uptime, OS and architecture, clock skew), so the VerifyX console can show how the connector is doing. The report carries no paths, host names, directory data or error text;
 - keeps the list of routes the control plane has declared for this connector, and empties it if that list is ever invalid or the connector is revoked;
 - optionally runs a **directory bridge** (preview): a loopback-only HTTP server that turns a narrow, authenticated API into LDAP calls against your directory over LDAPS or StartTLS.
 

@@ -162,6 +162,8 @@ func cards(s status.Snapshot) []card {
 		{"Last heartbeat sent", when(cp.LastAttemptAt)},
 		{"Last heartbeat accepted", when(cp.LastSuccessAt)},
 		{"Failures in a row", strconv.Itoa(cp.ConsecutiveFailures)},
+		{"Health report", healthReportWords[cp.HealthReport]},
+		{"Clock skew", skewWords(cp.ClockSkewSeconds)},
 	}}
 	if cp.LastErrorKind != "" {
 		hb.Rows = append(hb.Rows, row{"Last error", cp.LastErrorKind})
@@ -227,6 +229,20 @@ func cards(s status.Snapshot) []card {
 		}}
 	}
 	return []card{hb, tunnel, routes, bridgeCard, jwks}
+}
+
+var healthReportWords = map[string]string{
+	status.HealthReportStored:   "stored by the control plane",
+	status.HealthReportRejected: "rejected by the control plane (the heartbeat still counted)",
+	status.HealthReportAbsent:   "not received by the control plane",
+	status.HealthReportUnknown:  "unknown (no answer yet, or an older control plane)",
+}
+
+func skewWords(sec *int64) string {
+	if sec == nil {
+		return "not measured yet"
+	}
+	return fmt.Sprintf("%+d s (this host minus the control plane)", *sec)
 }
 
 func orDash(v string) string {
