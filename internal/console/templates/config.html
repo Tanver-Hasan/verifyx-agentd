@@ -30,5 +30,17 @@
 <tr><th scope="row">ldap.allowed_attributes</th><td>{{join .LDAP.AllowedAttributes ", "}}</td></tr>
 </tbody></table>
 </section>
+{{end}}{{with .Verify}}<section aria-labelledby="verify-h">
+<h2 id="verify-h">Sign-in with directory passwords</h2>
+<table class="kv"><tbody>
+<tr><th scope="row">login_attributes</th><td>{{if .Enabled}}{{join .LoginAttributes ", "}}{{else}}none (sign-in is off){{end}}</td></tr>
+<tr><th scope="row">user_filter</th><td><code>{{.UserFilter}}</code></td></tr>
+<tr><th scope="row">default_attributes</th><td>{{join .DefaultAttributes ", "}}</td></tr>
+<tr><th scope="row">group_name_attribute</th><td><code>{{.GroupNameAttribute}}</code></td></tr>
+<tr><th scope="row">nested_group_limit</th><td>{{.NestedGroupLimit}}</td></tr>
+<tr><th scope="row">auth</th><td>max_failures {{.MaxFailures}}, failure_window {{.FailureWindow}}, cooldown {{.Cooldown}}, max_concurrent {{.MaxConcurrent}}, rate_per_minute {{.RatePerMinute}}</td></tr>
+<tr><th scope="row">hpke.previous_key_grace</th><td>{{.PreviousKeyGrace}}</td></tr>
+</tbody></table>
+</section>
 {{end}}<p class="cli">Command line: <code>verifyx-agentd config show --bridge-config &lt;file&gt;</code></p>
 {{end}}{{end}}

@@ -85,7 +85,7 @@ func TestSnapshotJSONNamesAreStable(t *testing.T) {
 	}
 	want := map[string][]string{
 		"overall":       {"state", "reasons"},
-		"agent":         {"version", "os", "arch", "pid", "started_at", "uptime_seconds", "connector_id", "control_plane_host", "state_path"},
+		"agent":         {"version", "os", "arch", "pid", "started_at", "uptime_seconds", "connector_id", "control_plane_host", "state_path", "stuck_loops"},
 		"control_plane": {"last_heartbeat_attempt_at", "last_heartbeat_success_at", "last_http_status", "consecutive_failures", "last_error_kind", "health_report", "clock_skew_seconds"},
 		"routes":        {"count", "count_by_kind", "last_sync_attempt_at", "last_sync_success_at", "last_sync_error_kind", "fail_closed", "fail_closed_reason"},
 		"tunnel":        {"state", "restart_count", "last_exit_reason", "cloudflared_version", "metrics_address", "ready", "connections", "last_metrics_read_at", "last_metrics_error_kind"},
@@ -376,5 +376,36 @@ func TestBridgeAuthenticationsAndHPKEKey(t *testing.T) {
 	na = na.Add(time.Hour) // the snapshot holds its own copy
 	if !r.Snapshot().Bridge.HPKEKey.PreviousNotAfter.Equal(created.Add(24 * time.Hour)) {
 		t.Fatal("snapshot aliases the caller's time")
+	}
+}
+
+func TestLoopLiveness(t *testing.T) {
+	now := time.Unix(1000, 0)
+	r := New(Config{Version: "1", Now: func() time.Time { return now }})
+	if !r.Live() || len(r.Snapshot().Agent.StuckLoops) != 0 {
+		t.Fatal("no loops registered: alive")
+	}
+	r.ExpectLoop(LoopSupervisor, 15*time.Second)
+	r.ExpectLoop(LoopHeartbeat, 30*time.Second)
+	r.LoopTick("unknown") // ignored
+	now = now.Add(59 * time.Second)
+	if !r.Live() {
+		t.Fatal("stuck before 4 intervals")
+	}
+	now = now.Add(2 * time.Second) // supervisor 61 s without a tick
+	if r.Live() || strings.Join(r.StuckLoops(), ",") != LoopSupervisor {
+		t.Fatalf("stuck = %v", r.StuckLoops())
+	}
+	if got := r.Snapshot().Agent.StuckLoops; len(got) != 1 || got[0] != LoopSupervisor {
+		t.Fatalf("snapshot stuck_loops = %v", got)
+	}
+	r.LoopTick(LoopSupervisor)
+	if !r.Live() {
+		t.Fatal("tick did not revive the loop")
+	}
+	now = now.Add(2 * time.Minute)
+	r.LoopTick(LoopSupervisor)
+	if strings.Join(r.StuckLoops(), ",") != LoopHeartbeat {
+		t.Fatalf("stuck = %v", r.StuckLoops())
 	}
 }

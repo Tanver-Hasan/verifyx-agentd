@@ -164,3 +164,39 @@ func (c *Client) VerifyCredentials(ctx context.Context, in Input) (int, []byte, 
 	}
 	return resp.StatusCode, b, nil
 }
+
+// Result is the response body of a completed check (HTTP 200). A Worker
+// must show account state (locked, disabled, expired, must change) only
+// when PasswordVerified is true, and treat every other non-ok result like a
+// wrong password on the login page.
+type Result struct {
+	Result           string `json:"result"`
+	PasswordVerified bool   `json:"password_verified"`
+	User             *struct {
+		DN         string                     `json:"dn"`
+		ObjectGUID string                     `json:"object_guid"`
+		Attributes map[string]json.RawMessage `json:"attributes"`
+	} `json:"user"`
+	Groups []struct {
+		DN         string `json:"dn"`
+		ObjectGUID string `json:"object_guid"`
+		Name       string `json:"name"`
+	} `json:"groups"`
+	GroupsTruncated   bool   `json:"groups_truncated"`
+	GroupsFallback    string `json:"groups_fallback"`
+	RetryAfterSeconds int    `json:"retry_after_seconds"`
+	Directory         struct {
+		Kind string `json:"kind"`
+	} `json:"directory"`
+}
+
+// ShowAccountState reports whether the login page may tell the user about
+// the account's state (for example "your password has expired").
+func (r Result) ShowAccountState() bool { return r.PasswordVerified && r.Result != "ok" }
+
+// DecodeResult parses a 200 response body.
+func DecodeResult(body []byte) (Result, error) {
+	var r Result
+	err := json.Unmarshal(body, &r)
+	return r, err
+}

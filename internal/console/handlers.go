@@ -656,6 +656,7 @@ type configView struct {
 	Settings      Settings
 	ConsoleListen string
 	Bridge        *bridge.EffectiveConfig
+	Verify        *bridge.VerifySettings
 }
 
 func (s *Server) handleConfigPage(w http.ResponseWriter, _ *http.Request, sess *session) {
@@ -663,6 +664,8 @@ func (s *Server) handleConfigPage(w http.ResponseWriter, _ *http.Request, sess *
 	if s.deps.Directory != nil {
 		e := s.deps.Directory.Effective()
 		v.Bridge = &e
+		vs := s.deps.Directory.VerifySettings()
+		v.Verify = &vs
 	}
 	p := s.basePage(sess, "Configuration", "config")
 	p.Body = v

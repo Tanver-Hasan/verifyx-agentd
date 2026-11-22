@@ -53,6 +53,7 @@
 //	            "account_disabled" | "account_locked" | "password_expired" |
 //	            "must_change_password" | "account_expired" |
 //	            "logon_not_permitted" | "directory_unavailable" | "throttled",
+//	  "password_verified": true | false,
 //	  "user": {"dn": "...", "object_guid": "<uuid>", "attributes": {...}},  // only for "ok"
 //	  "groups": [{"dn": "...", "object_guid": "<uuid>", "name": "..."}],   // only for "ok" when groups != "none"
 //	  "groups_truncated": true,          // only when nested_group_limit was reached
@@ -65,7 +66,10 @@
 // "base64"?, "uuid": "..."?}). object_guid is objectGUID as a UUID on
 // Active Directory, entryUUID elsewhere, "" when neither is readable.
 // Group names come from group_name_attribute; a memberOf value outside the
-// base DN is returned with its DN and its first RDN's value as name.
+// base DN is returned with its DN and its first RDN's value as name. On
+// Active Directory the user's memberOf is read in full through range
+// retrieval (past MaxValRange, 1500 values), up to nested_group_limit;
+// groups_truncated is set when the limit stops it.
 //
 // Result codes. On Active Directory a refused bind's diagnostic sub-code
 // decides: 525 not_found, 52e invalid_credentials, 530 and 531
@@ -79,6 +83,17 @@
 // auth.cooldown. The precise code is returned to the Worker so it can pick
 // the right screen; the Worker must not reveal account state (locked,
 // disabled, expired, not found) to a user who has not proved the password.
+//
+// password_verified (always present) is true only when the directory's
+// answer establishes that the supplied password was correct: always for
+// "ok"; for "password_expired" and "must_change_password" when a non-AD
+// directory says so with a draft-behera password policy control
+// (passwordExpired, changeAfterReset), which that draft sends only after
+// the password validated. It is false for every Active Directory sub-code:
+// Microsoft does not document that any of them is returned only after the
+// password was checked (see mapBindResult for the sources), and for
+// not_found, ambiguous, throttled and directory_unavailable. The Worker may
+// show account state only when password_verified is true.
 //
 // Errors (non-200, body {"error": "<code>", "request_id": "..."}): 400
 // invalid_request (bad input, unknown kid, decryption failure; the specific

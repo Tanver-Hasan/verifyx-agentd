@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"sort"
@@ -32,12 +33,16 @@ func cmdStatus(args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("status", flag.ContinueOnError)
 	statePath := fs.String("state", "", "state file path (status.token is read from its directory)")
 	asJSON := fs.Bool("json", false, "print the snapshot as JSON")
+	live := fs.Bool("live", false, "liveness only: exit 0 when the agent answers and its loops are alive, 1 when a loop is stuck, 2 when it is not running")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	path, err := statePathOrDefault(*statePath)
 	if err != nil {
 		return &exitError{code: statusExitUnreachable, msg: err.Error()}
+	}
+	if *live {
+		return statusLive(filepath.Dir(path), out)
 	}
 	snap, err := fetchSnapshot(filepath.Dir(path))
 	if err != nil {
@@ -260,4 +265,34 @@ func cmdBundle(args []string) error {
 	fmt.Printf("support bundle written to %s\n", abs)
 	fmt.Println("review its contents before sharing it; it holds no tokens or passwords, but it names hosts and addresses")
 	return nil
+}
+
+// statusLive is "status --live": liveness for a process supervisor
+// (Kubernetes livenessProbe exec, systemd), separate from readiness. It
+// exits 0 when the agent answers /healthz with 200 (process up, supervisor,
+// heartbeat and route-sync loops ticking), 1 when it answers 503 (a loop is
+// stuck: restart it), 2 when no agent answers. A control-plane or directory
+// outage does not fail it, because a restart would not fix those.
+func statusLive(stateDir string, out io.Writer) error {
+	creds, err := statusapi.ReadCredentials(stateDir)
+	if err != nil {
+		return &exitError{code: statusExitUnreachable, msg: unreachableMessage(err, stateDir)}
+	}
+	c := statusapi.NewClient(creds)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	code, err := c.Live(ctx)
+	if err != nil {
+		return &exitError{code: statusExitUnreachable, msg: unreachableMessage(err, stateDir)}
+	}
+	if code == http.StatusOK {
+		fmt.Fprintln(out, "alive")
+		return nil
+	}
+	msg := "not alive: a loop is stuck"
+	if snap, err := c.Snapshot(ctx); err == nil && len(snap.Agent.StuckLoops) > 0 {
+		msg += " (" + strings.Join(snap.Agent.StuckLoops, ", ") + ")"
+	}
+	fmt.Fprintln(out, msg)
+	return &exitError{code: statusExitUnhealthy}
 }

@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -41,6 +42,7 @@ type vhOptions struct {
 	manyGroups int
 	mutate     func(m map[string]any)
 	noKeys     bool
+	farGroups  int
 }
 
 func newVerifyHarness(t *testing.T, o vhOptions) *verifyHarness {
@@ -50,6 +52,9 @@ func newVerifyHarness(t *testing.T, o vhOptions) *verifyHarness {
 		t.Fatal(err)
 	}
 	ls.ADFixture(o.manyGroups)
+	if o.farGroups > 0 {
+		ls.AddFarUser(o.farGroups)
+	}
 	ls.AD = !o.nonAD
 	if err := ls.Start("127.0.0.1:0"); err != nil {
 		t.Fatal(err)
@@ -112,8 +117,9 @@ func newVerifyHarness(t *testing.T, o vhOptions) *verifyHarness {
 }
 
 type verifyResp struct {
-	Result string `json:"result"`
-	User   *struct {
+	Result           string `json:"result"`
+	PasswordVerified *bool  `json:"password_verified"`
+	User             *struct {
 		DN         string                    `json:"dn"`
 		ObjectGUID string                    `json:"object_guid"`
 		Attributes map[string]attributeValue `json:"attributes"`
@@ -515,24 +521,44 @@ func TestVerifyLogsNoSecrets(t *testing.T) {
 
 func TestMapBindResult(t *testing.T) {
 	ad := func(sub string) error { return &ldapconn.BindError{Code: 49, Diagnostic: ldaptest.ADBindDiag(sub)} }
+	pp := func(code uint16, p string) error { return &ldapconn.BindError{Code: code, PasswordPolicy: p} }
 	cases := []struct {
-		err  error
-		kind string
-		want string
+		err      error
+		kind     string
+		want     string
+		verified bool
 	}{
-		{nil, KindActiveDirectory, ResultOK},
-		{ad("52e"), KindActiveDirectory, ResultInvalidCredentials},
-		{ad("775"), KindActiveDirectory, ResultAccountLocked},
-		{ad("775"), KindLDAP, ResultInvalidCredentials},
-		{ad("zzz"), KindActiveDirectory, ResultInvalidCredentials},
-		{&ldapconn.BindError{Code: 53}, KindLDAP, ResultLogonNotPermitted},
-		{&ldapconn.BindError{Code: 32}, KindLDAP, ResultNotFound},
-		{&ldapconn.BindError{Code: 51}, KindLDAP, ResultDirectoryDown},
-		{errors.New("network"), KindLDAP, ResultDirectoryDown},
+		{nil, KindActiveDirectory, ResultOK, true},
+		{nil, KindLDAP, ResultOK, true},
+		// Active Directory: no sub-code establishes the password (MS-APDS 3.1.5).
+		{ad("525"), KindActiveDirectory, ResultNotFound, false},
+		{ad("52e"), KindActiveDirectory, ResultInvalidCredentials, false},
+		{ad("530"), KindActiveDirectory, ResultLogonNotPermitted, false},
+		{ad("531"), KindActiveDirectory, ResultLogonNotPermitted, false},
+		{ad("532"), KindActiveDirectory, ResultPasswordExpired, false},
+		{ad("533"), KindActiveDirectory, ResultAccountDisabled, false},
+		{ad("701"), KindActiveDirectory, ResultAccountExpired, false},
+		{ad("773"), KindActiveDirectory, ResultMustChangePassword, false},
+		{ad("775"), KindActiveDirectory, ResultAccountLocked, false},
+		{ad("775"), KindLDAP, ResultInvalidCredentials, false},
+		{ad("zzz"), KindActiveDirectory, ResultInvalidCredentials, false},
+		// A password-policy control is not trusted from AD.
+		{pp(49, ldapconn.PPolicyPasswordExpired), KindActiveDirectory, ResultInvalidCredentials, false},
+		// draft-behera: passwordExpired and changeAfterReset only after validation.
+		{pp(49, ldapconn.PPolicyPasswordExpired), KindLDAP, ResultPasswordExpired, true},
+		{pp(0, ldapconn.PPolicyChangeAfterReset), KindLDAP, ResultMustChangePassword, true},
+		{pp(49, ldapconn.PPolicyChangeAfterReset), KindLDAP, ResultMustChangePassword, true},
+		{pp(49, ldapconn.PPolicyAccountLocked), KindLDAP, ResultAccountLocked, false},
+		{pp(49, ""), KindLDAP, ResultInvalidCredentials, false},
+		{&ldapconn.BindError{Code: 53}, KindLDAP, ResultLogonNotPermitted, false},
+		{&ldapconn.BindError{Code: 32}, KindLDAP, ResultNotFound, false},
+		{&ldapconn.BindError{Code: 51}, KindLDAP, ResultDirectoryDown, false},
+		{errors.New("network"), KindLDAP, ResultDirectoryDown, false},
 	}
 	for _, c := range cases {
-		if got := mapBindResult(c.err, c.kind); got != c.want {
-			t.Fatalf("%v/%s = %s, want %s", c.err, c.kind, got, c.want)
+		got, verified := mapBindResult(c.err, c.kind)
+		if got != c.want || verified != c.verified {
+			t.Fatalf("%v/%s = %s %v, want %s %v", c.err, c.kind, got, verified, c.want, c.verified)
 		}
 	}
 }
@@ -628,5 +654,114 @@ func TestThrottleConcurrentAttemptsCannotOvershoot(t *testing.T) {
 	wg.Wait()
 	if admitted > 3 {
 		t.Fatalf("%d attempts admitted with max_failures 3", admitted)
+	}
+}
+
+func wantVerified(t *testing.T, label string, r verifyResp, result string, verified bool) {
+	t.Helper()
+	if r.Result != result || r.PasswordVerified == nil || *r.PasswordVerified != verified {
+		pv := "missing"
+		if r.PasswordVerified != nil {
+			pv = map[bool]string{true: "true", false: "false"}[*r.PasswordVerified]
+		}
+		t.Fatalf("%s: result %s password_verified %s, want %s %v", label, r.Result, pv, result, verified)
+	}
+}
+
+func TestPasswordVerifiedOnEveryResultAD(t *testing.T) {
+	h := newVerifyHarness(t, vhOptions{mutate: func(m map[string]any) { m["auth"] = map[string]any{"max_failures": 2} }})
+	wantVerified(t, "ok", h.ok(testclient.Input{Login: "ada", Password: ldaptest.AdaPass, Groups: "none"}), ResultOK, true)
+	for _, st := range ldaptest.StateUsers {
+		r := h.ok(testclient.Input{Login: st.Login, Password: ldaptest.StatePass})
+		if r.PasswordVerified == nil || *r.PasswordVerified {
+			t.Fatalf("AD data %s: password_verified must be false (no primary source), got %+v", st.Sub, r)
+		}
+	}
+	wantVerified(t, "not_found", h.ok(testclient.Input{Login: "nobody", Password: "x"}), ResultNotFound, false)
+	wantVerified(t, "ambiguous", h.ok(testclient.Input{Login: "dup@corp.example", Password: ldaptest.StatePass}), ResultAmbiguous, false)
+	wantVerified(t, "wrong", h.ok(testclient.Input{Login: "ada", Password: "wrong"}), ResultInvalidCredentials, false)
+	h.ok(testclient.Input{Login: "ada", Password: "wrong"})
+	wantVerified(t, "throttled", h.ok(testclient.Input{Login: "ada", Password: ldaptest.AdaPass}), ResultThrottled, false)
+	_ = h.ldap.Close()
+	wantVerified(t, "unavailable", h.ok(testclient.Input{Login: "ada", Password: ldaptest.AdaPass}), ResultDirectoryDown, false)
+}
+
+func TestPasswordVerifiedFromPasswordPolicyControl(t *testing.T) {
+	h := newVerifyHarness(t, vhOptions{nonAD: true, mutate: func(m map[string]any) {
+		m["user_filter"] = "(objectClass=user)"
+		m["auth"] = map[string]any{"max_failures": 50}
+	}})
+	wantVerified(t, "expired, right password", h.ok(testclient.Input{Login: "ppexpired", Password: ldaptest.StatePass}), ResultPasswordExpired, true)
+	wantVerified(t, "expired, wrong password", h.ok(testclient.Input{Login: "ppexpired", Password: "wrong"}), ResultInvalidCredentials, false)
+	wantVerified(t, "reset, right password", h.ok(testclient.Input{Login: "ppreset", Password: ldaptest.StatePass}), ResultMustChangePassword, true)
+	wantVerified(t, "reset, wrong password", h.ok(testclient.Input{Login: "ppreset", Password: "wrong"}), ResultInvalidCredentials, false)
+	wantVerified(t, "locked, right password", h.ok(testclient.Input{Login: "pplocked", Password: ldaptest.StatePass}), ResultAccountLocked, false)
+	wantVerified(t, "locked, wrong password", h.ok(testclient.Input{Login: "pplocked", Password: "wrong"}), ResultAccountLocked, false)
+	wantVerified(t, "ok", h.ok(testclient.Input{Login: "ada", Password: ldaptest.AdaPass, Groups: "none"}), ResultOK, true)
+}
+
+// baseReadsOf counts searches based at dn (reads of the user entry: the
+// first read and each further memberOf range).
+func baseReadsOf(ops []ldaptest.Op, dn string) int {
+	n := 0
+	for _, op := range ops {
+		if op.Kind == "search" && strings.EqualFold(op.Base, dn) {
+			n++
+		}
+	}
+	return n
+}
+
+func TestDirectGroupsBeyondMaxValRange(t *testing.T) {
+	h := newVerifyHarness(t, vhOptions{manyGroups: 3200, farGroups: 3200,
+		mutate: func(m map[string]any) { m["nested_group_limit"] = 5000 }})
+	// Groups outside the base DN are known only from memberOf, which the
+	// directory returns 1500 values at a time.
+	r := h.ok(testclient.Input{Login: "far", Password: ldaptest.FarPass, Groups: "direct"})
+	if r.Result != ResultOK || r.Groups == nil {
+		t.Fatalf("%+v", r.Result)
+	}
+	seen := map[string]bool{}
+	for _, g := range *r.Groups {
+		seen[strings.ToLower(g.DN)] = true
+	}
+	for _, i := range []int{0, 1499, 1500, 2999, 3000, 3199} {
+		dn := strings.ToLower(fmt.Sprintf("CN=FG%d,OU=Groups,DC=partner,DC=example", i))
+		if !seen[dn] {
+			t.Fatalf("group %d missing (%d groups)", i, len(*r.Groups))
+		}
+	}
+	if len(*r.Groups) != 3201 || r.GroupsTruncated { // 3200 + Domain Users
+		t.Fatalf("%d groups, truncated %v", len(*r.Groups), r.GroupsTruncated)
+	}
+	// One read of the user entry plus two further ranges (1500-2999, 3000-*).
+	if n := baseReadsOf(h.ldap.Ops(), ldaptest.FarDN); n != 3 {
+		t.Fatalf("user entry read %d times, want 3", n)
+	}
+	// A user in 3200 groups under the base DN: every group once.
+	r = h.ok(testclient.Input{Login: "many", Password: ldaptest.ManyPass, Groups: "direct"})
+	if len(*r.Groups) != 3201 || r.GroupsTruncated {
+		t.Fatalf("many: %d groups, truncated %v", len(*r.Groups), r.GroupsTruncated)
+	}
+}
+
+func TestDirectGroupsRangedTruncation(t *testing.T) {
+	h := newVerifyHarness(t, vhOptions{farGroups: 3200, mutate: func(m map[string]any) { m["nested_group_limit"] = 1600 }})
+	r := h.ok(testclient.Input{Login: "far", Password: ldaptest.FarPass, Groups: "direct"})
+	if len(*r.Groups) != 1600 || !r.GroupsTruncated {
+		t.Fatalf("%d groups, truncated %v", len(*r.Groups), r.GroupsTruncated)
+	}
+	// It stops reading once past the limit: entry + one more range.
+	if n := baseReadsOf(h.ldap.Ops(), ldaptest.FarDN); n != 2 {
+		t.Fatalf("user entry read %d times, want 2", n)
+	}
+}
+
+func TestRangeBounds(t *testing.T) {
+	if l, hi, last := rangeBounds(";range=0-1499"); l != 0 || hi != 1499 || last {
+		t.Fatal("0-1499")
+	}
+	if l, _, last := rangeBounds(";range=3000-*"); l != 3000 || !last {
+		t.Fatal("3000-*")
 	}
 }

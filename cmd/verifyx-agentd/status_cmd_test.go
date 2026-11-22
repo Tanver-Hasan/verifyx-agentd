@@ -244,3 +244,45 @@ func TestStatusTextShowsHealthReportAndSkew(t *testing.T) {
 		t.Fatalf("status text:\n%s", out.String())
 	}
 }
+
+func TestStatusLiveExitCodes(t *testing.T) {
+	stateDir := t.TempDir()
+	statePath := filepath.Join(stateDir, "state.json")
+	var exit *exitError
+	if err := cmdStatus([]string{"--state", statePath, "--live"}, io.Discard); !errors.As(err, &exit) || exit.code != statusExitUnreachable {
+		t.Fatalf("not running: %v", err)
+	}
+	reg := status.New(status.Config{Version: "1.0.0", ConnectorID: "conn_abc", ControlPlane: "https://cp.example"})
+	reg.ExpectLoop(status.LoopHeartbeat, time.Hour)
+	ln, err := statusapi.Listen(context.Background(), "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, err := statusapi.NewServer(ln, stateDir, reg, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		_ = srv.Serve(ctx)
+		close(done)
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+	// Degraded and even down (tunnel not running) is still alive.
+	var out bytes.Buffer
+	if err := cmdStatus([]string{"--state", statePath, "--live"}, &out); err != nil || strings.TrimSpace(out.String()) != "alive" {
+		t.Fatalf("alive: %v %q", err, out.String())
+	}
+	// A stuck loop: exit 1, naming it.
+	reg.ExpectLoop(status.LoopSupervisor, time.Millisecond)
+	time.Sleep(20 * time.Millisecond)
+	out.Reset()
+	err = cmdStatus([]string{"--state", statePath, "--live"}, &out)
+	if !errors.As(err, &exit) || exit.code != statusExitUnhealthy || !strings.Contains(out.String(), "supervisor") {
+		t.Fatalf("stuck: %v %q", err, out.String())
+	}
+}

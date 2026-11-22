@@ -33,6 +33,7 @@ type passwordBody struct {
 
 type verifyResponseBody struct {
 	Result            string              `json:"result"`
+	PasswordVerified  bool                `json:"password_verified"`
 	User              *verifyUserBody     `json:"user,omitempty"`
 	Groups            *[]VerifyGroup      `json:"groups,omitempty"`
 	GroupsTruncated   bool                `json:"groups_truncated,omitempty"`
@@ -54,7 +55,7 @@ type verifyDirectoryBody struct {
 // VerifyResponseJSON renders a result in the wire form (also used by the
 // CLI's --json output).
 func VerifyResponseJSON(r *VerifyResult) ([]byte, error) {
-	out := verifyResponseBody{Result: r.Result, RetryAfterSeconds: r.RetryAfterSeconds, Directory: verifyDirectoryBody{Kind: r.DirectoryKind}}
+	out := verifyResponseBody{Result: r.Result, PasswordVerified: r.PasswordVerified, RetryAfterSeconds: r.RetryAfterSeconds, Directory: verifyDirectoryBody{Kind: r.DirectoryKind}}
 	if r.Result == ResultOK && r.User != nil {
 		out.User = &verifyUserBody{DN: r.User.DN, ObjectGUID: r.User.ObjectGUID, Attributes: r.User.Attributes}
 		if r.GroupsRequested {

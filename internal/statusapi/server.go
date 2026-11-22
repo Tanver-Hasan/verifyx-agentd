@@ -5,7 +5,10 @@
 // own listener and handler; it never serves /v1/*, and the bridge never
 // serves these paths). Any local account can connect to a loopback port, so:
 //
-//	GET /healthz  200 "ok": the process is up. No detail, no auth.
+//	GET /healthz  200 "ok" when the process is up and its loops are alive
+//	              (supervisor, heartbeat, route sync: see status.Registry.Live);
+//	              503 "unavailable" when one is stuck. No detail, no auth.
+//	              This is liveness ("restart me"), not readiness.
 //	GET /readyz   200 when overall is "ok", else 503; the body is only
 //	              {"state": ..., "reasons": [...]}. No auth.
 //	GET /status   the full status.Snapshot. Requires the bearer token.
@@ -62,6 +65,12 @@ const (
 type Source interface {
 	Snapshot() status.Snapshot
 	Events() []status.Event
+}
+
+// Liveness is implemented by a Source (*status.Registry) that tracks its
+// loops. /healthz answers 503 when Live is false.
+type Liveness interface {
+	Live() bool
 }
 
 // Credentials is the content of status.token.
@@ -181,6 +190,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch r.URL.Path {
 	case PathHealthz:
 		h.Set("Content-Type", "text/plain; charset=utf-8")
+		if l, ok := s.src.(Liveness); ok && !l.Live() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte("unavailable\n"))
+			return
+		}
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok\n"))
 	case PathReadyz:

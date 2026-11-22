@@ -363,3 +363,23 @@ func TestBridgeKeysShapeAndBound(t *testing.T) {
 		t.Fatalf("bridge_keys sent without keys: %s", cp.bodies[1])
 	}
 }
+
+func TestRunTicksEveryIteration(t *testing.T) {
+	cp := newControlPlane(t)
+	s := New(cp.srv.URL, "con_1", "agt_test", "1.4.0", 10*time.Millisecond)
+	var mu sync.Mutex
+	ticks := 0
+	s.SetTick(func() {
+		mu.Lock()
+		ticks++
+		mu.Unlock()
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	s.Run(ctx, func() Payload { return Payload{} })
+	mu.Lock()
+	defer mu.Unlock()
+	if ticks < 3 {
+		t.Fatalf("ticks = %d", ticks)
+	}
+}

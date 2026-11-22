@@ -143,6 +143,7 @@ type Sender struct {
 	interval     time.Duration
 	client       *http.Client
 	reporter     Reporter
+	onTick       func()
 	now          func() time.Time
 
 	lastRejectedWarn time.Time
@@ -174,6 +175,10 @@ func New(controlPlane, connectorID, agentToken, version string, interval time.Du
 		now:          time.Now,
 	}
 }
+
+// SetTick sets a function Run calls on every iteration of its loop
+// (liveness). Call it before Run.
+func (s *Sender) SetTick(f func()) { s.onTick = f }
 
 // SetReporter sets the outcome reporter. Call it before Run.
 func (s *Sender) SetReporter(r Reporter) { s.reporter = r }
@@ -211,7 +216,12 @@ func Printable(s string, max int) string {
 // records an event only when it changes, so the full report goes on every
 // heartbeat.
 func (s *Sender) Run(ctx context.Context, observe func() Payload) {
-	tick := func() { s.send(ctx, observe()) }
+	tick := func() {
+		if s.onTick != nil {
+			s.onTick()
+		}
+		s.send(ctx, observe())
+	}
 	tick()
 	ticker := time.NewTicker(s.interval)
 	defer ticker.Stop()

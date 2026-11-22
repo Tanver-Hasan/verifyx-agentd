@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"math/big"
 	"net"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -43,6 +44,12 @@ type Entry struct {
 	// with the right password instead of success (AD account states).
 	BindCode uint16
 	BindDiag string
+	// PPolicy makes a non-AD server answer binds with a draft-behera password
+	// policy response control the way OpenLDAP's ppolicy overlay does:
+	// "account_locked" (regardless of the password), "password_expired"
+	// (bind fails, only with the right password) or "change_after_reset"
+	// (bind succeeds, only with the right password).
+	PPolicy string
 }
 
 // Op is one recorded operation.
@@ -65,6 +72,9 @@ type Server struct {
 	AD bool
 	// BindDelay is added to every bind (timing tests).
 	BindDelay time.Duration
+	// MaxValRange is the most values of one attribute returned per read
+	// (DefaultMaxValRange when 0).
+	MaxValRange int
 
 	ln     net.Listener
 	tlsCfg *tls.Config
@@ -156,6 +166,13 @@ func (s *Server) Start(addr string) error {
 	return nil
 }
 
+func (s *Server) maxValRange() int {
+	if s.MaxValRange > 0 {
+		return s.MaxValRange
+	}
+	return DefaultMaxValRange
+}
+
 // Addr is the listening address.
 func (s *Server) Addr() string { return s.ln.Addr().String() }
 
@@ -219,7 +236,7 @@ func (s *Server) serve(c net.Conn, id int) {
 		op := p.Children[1]
 		switch op.Tag {
 		case ldap.ApplicationBindRequest:
-			code, diag, dn := s.bind(op)
+			code, diag, dn, pp := s.bind(op)
 			reqDN := ""
 			if len(op.Children) > 1 {
 				reqDN = ber.DecodeString(op.Children[1].Data.Bytes())
@@ -230,7 +247,11 @@ func (s *Server) serve(c net.Conn, id int) {
 			} else {
 				boundAs = ""
 			}
-			_, _ = conn.Write(result(msgID, ldap.ApplicationBindResponse, code, diag).Bytes())
+			resp := result(msgID, ldap.ApplicationBindResponse, code, diag)
+			if pp >= 0 {
+				resp.AppendChild(ppolicyControl(pp))
+			}
+			_, _ = conn.Write(resp.Bytes())
 		case ldap.ApplicationSearchRequest:
 			s.search(conn, msgID, p, op, id, boundAs, issued)
 		case ldap.ApplicationUnbindRequest:
@@ -248,7 +269,33 @@ func (s *Server) adDiag(sub string) string {
 	return "80090308: LdapErr: DSID-0C09044E, comment: AcceptSecurityContext error, data " + sub + ", v4563"
 }
 
-func (s *Server) bind(op *ber.Packet) (uint16, string, string) {
+func (s *Server) bind(op *ber.Packet) (uint16, string, string, int) {
+	code, diag, dn := s.bindResult(op)
+	if s.AD {
+		return code, diag, dn, -1
+	}
+	e := s.find(dn)
+	if e == nil || e.PPolicy == "" {
+		return code, diag, dn, -1
+	}
+	pw := ""
+	if len(op.Children) > 2 {
+		pw = string(op.Children[2].Data.Bytes())
+	}
+	switch {
+	case e.PPolicy == "account_locked":
+		return ldap.LDAPResultInvalidCredentials, "", dn, 1
+	case pw != e.Password:
+		return code, diag, dn, -1
+	case e.PPolicy == "password_expired":
+		return ldap.LDAPResultInvalidCredentials, "", dn, 0
+	case e.PPolicy == "change_after_reset":
+		return 0, "", dn, 2
+	}
+	return code, diag, dn, -1
+}
+
+func (s *Server) bindResult(op *ber.Packet) (uint16, string, string) {
 	if s.BindDelay > 0 {
 		time.Sleep(s.BindDelay)
 	}
@@ -329,7 +376,7 @@ func (s *Server) search(conn net.Conn, msgID int64, p, op *ber.Packet, connID in
 	}
 	for _, e := range matches[start:end] {
 		msg := envelope(msgID)
-		msg.AppendChild(encodeEntry(e, attrs))
+		msg.AppendChild(encodeEntry(e, attrs, s.maxValRange()))
 		_, _ = conn.Write(msg.Bytes())
 	}
 	done := result(msgID, ldap.ApplicationSearchResultDone, 0, "")
@@ -492,23 +539,63 @@ func result(id int64, tag ber.Tag, code uint16, diag string) *ber.Packet {
 	return msg
 }
 
-func encodeEntry(e *Entry, attrs []string) *ber.Packet {
+// DefaultMaxValRange is Active Directory's default MaxValRange: the most
+// values of one attribute returned in one read.
+const DefaultMaxValRange = 1500
+
+// rangeRequest parses "<attr>;range=<low>-<high|*>".
+func rangeRequest(a string) (base string, low, high int, ok bool) {
+	b, opt, found := strings.Cut(a, ";")
+	if !found {
+		return a, 0, -1, true
+	}
+	r, ok := strings.CutPrefix(strings.ToLower(opt), "range=")
+	if !ok {
+		return "", 0, 0, false
+	}
+	ls, hs, ok := strings.Cut(r, "-")
+	if !ok {
+		return "", 0, 0, false
+	}
+	low, err := strconv.Atoi(ls)
+	if err != nil {
+		return "", 0, 0, false
+	}
+	high = -1
+	if hs != "*" {
+		if high, err = strconv.Atoi(hs); err != nil {
+			return "", 0, 0, false
+		}
+	}
+	return b, low, high, true
+}
+
+// encodeEntry returns the requested attributes. Like Active Directory, a
+// multi-valued attribute with more than maxRange values is returned in
+// ranges: "member;range=0-1499" for a plain request, and the next range for
+// "member;range=1500-*"; the last range ends in "-*".
+func encodeEntry(e *Entry, attrs []string, maxRange int) *ber.Packet {
 	p := ber.Encode(ber.ClassApplication, ber.TypeConstructed, ldap.ApplicationSearchResultEntry, nil, "Entry")
 	p.AppendChild(ber.NewString(ber.ClassUniversal, ber.TypePrimitive, ber.TagOctetString, e.DN, "DN"))
 	list := ber.Encode(ber.ClassUniversal, ber.TypeConstructed, ber.TagSequence, nil, "Attributes")
-	want := func(name string) bool {
+	// want reports whether name is requested and the requested range.
+	want := func(name string) (bool, int, int, bool) {
 		if len(attrs) == 0 {
-			return true
+			return true, 0, -1, false
 		}
 		for _, a := range attrs {
 			if a == "1.1" {
-				return false
+				return false, 0, 0, false
 			}
-			if strings.EqualFold(a, name) || a == "*" {
-				return true
+			if a == "*" {
+				return true, 0, -1, false
+			}
+			base, low, high, ok := rangeRequest(a)
+			if ok && strings.EqualFold(base, name) {
+				return true, low, high, strings.Contains(a, ";")
 			}
 		}
-		return false
+		return false, 0, 0, false
 	}
 	names := make([]string, 0, len(e.Attrs)+1)
 	for k := range e.Attrs {
@@ -517,14 +604,31 @@ func encodeEntry(e *Entry, attrs []string) *ber.Packet {
 	names = append(names, "distinguishedName")
 	for _, name := range names {
 		vals := e.values(name)
-		if !want(name) || len(vals) == 0 {
+		ok, low, high, ranged := want(name)
+		if !ok || len(vals) == 0 {
 			continue
 		}
 		if name == "distinguishedName" && e.DN == "" {
 			continue
 		}
+		outName := name
+		if ranged || len(vals) > maxRange {
+			if low >= len(vals) {
+				continue
+			}
+			end := min(len(vals), low+maxRange)
+			if high >= 0 {
+				end = min(end, high+1)
+			}
+			if end == len(vals) {
+				outName = fmt.Sprintf("%s;range=%d-*", name, low)
+			} else {
+				outName = fmt.Sprintf("%s;range=%d-%d", name, low, end-1)
+			}
+			vals = vals[low:end]
+		}
 		a := ber.Encode(ber.ClassUniversal, ber.TypeConstructed, ber.TagSequence, nil, "Attribute")
-		a.AppendChild(ber.NewString(ber.ClassUniversal, ber.TypePrimitive, ber.TagOctetString, name, "Type"))
+		a.AppendChild(ber.NewString(ber.ClassUniversal, ber.TypePrimitive, ber.TagOctetString, outName, "Type"))
 		set := ber.Encode(ber.ClassUniversal, ber.TypeConstructed, ber.TagSet, nil, "Values")
 		for _, v := range vals {
 			set.AppendChild(ber.NewString(ber.ClassUniversal, ber.TypePrimitive, ber.TagOctetString, string(v), "Value"))
@@ -534,4 +638,17 @@ func encodeEntry(e *Entry, attrs []string) *ber.Packet {
 	}
 	p.AppendChild(list)
 	return p
+}
+
+// ppolicyControl is the controls element of a response carrying a
+// draft-behera PasswordPolicyResponseValue with only the error field.
+func ppolicyControl(errCode int) *ber.Packet {
+	value := ber.Encode(ber.ClassUniversal, ber.TypeConstructed, ber.TagSequence, nil, "PasswordPolicyResponseValue")
+	value.AppendChild(ber.NewString(ber.ClassContext, ber.TypePrimitive, 1, string([]byte{byte(errCode)}), "error"))
+	ctrl := ber.Encode(ber.ClassUniversal, ber.TypeConstructed, ber.TagSequence, nil, "Control")
+	ctrl.AppendChild(ber.NewString(ber.ClassUniversal, ber.TypePrimitive, ber.TagOctetString, ldap.ControlTypeBeheraPasswordPolicy, "OID"))
+	ctrl.AppendChild(ber.NewString(ber.ClassUniversal, ber.TypePrimitive, ber.TagOctetString, string(value.Bytes()), "Value"))
+	ctrls := ber.Encode(ber.ClassContext, ber.TypeConstructed, 0, nil, "Controls")
+	ctrls.AppendChild(ctrl)
+	return ctrls
 }

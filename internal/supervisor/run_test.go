@@ -20,6 +20,13 @@ func TestMain(m *testing.M) {
 		fakeCloudflared()
 		return
 	}
+	if os.Getenv("TUNNEL_TEST_SLEEP") == "1" {
+		time.Sleep(time.Minute)
+		return
+	}
+	if orphanHelper() {
+		return
+	}
 	os.Exit(m.Run())
 }
 
@@ -172,5 +179,29 @@ func TestBaseEnvHasNoToken(t *testing.T) {
 	env := baseEnv([]string{"PATH=/bin", "TUNNEL_TOKEN=x", "TUNNEL_LOGLEVEL=info"}, "linux")
 	if !slices.Equal(env, []string{"PATH=/bin", "TUNNEL_LOGLEVEL=info"}) {
 		t.Fatalf("env = %v", env)
+	}
+}
+
+func TestSupervisorTicksWhileWaitingAndBackingOff(t *testing.T) {
+	t.Setenv("TUNNEL_TEST_SLEEP", "1")
+	var mu sync.Mutex
+	ticks := 0
+	s, err := New(Config{Cloudflared: os.Args[0], TunnelToken: "t", OnTick: func() {
+		mu.Lock()
+		ticks++
+		mu.Unlock()
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.tickEvery = 20 * time.Millisecond
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	_ = s.Run(ctx)
+	mu.Lock()
+	defer mu.Unlock()
+	// One tick per loop start plus one per 20 ms while cloudflared runs.
+	if ticks < 5 {
+		t.Fatalf("ticks = %d", ticks)
 	}
 }

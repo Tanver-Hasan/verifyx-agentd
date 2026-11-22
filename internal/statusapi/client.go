@@ -114,3 +114,49 @@ func (c *Client) get(ctx context.Context, path string, out any) error {
 	}
 	return nil
 }
+
+// Previous-agent states from PreviousAgent.
+const (
+	PreviousNone      = "none"
+	PreviousRunning   = "running"
+	PreviousUnclean   = "unclean_stop"
+	previousProbeWait = 2 * time.Second
+)
+
+// PreviousAgent reports, before a new agent writes its own status.token,
+// what an existing one says about the last agent on this state directory:
+// "none" (no file: a clean stop, or the listener was off), "running"
+// (something answers /healthz at its address: another agent is using this
+// state directory) or "unclean_stop" (the file is left but nothing answers:
+// the agent was killed). It only reads; it stops nothing.
+func PreviousAgent(ctx context.Context, stateDir string) string {
+	creds, err := ReadCredentials(stateDir)
+	if err != nil {
+		if errors.Is(err, ErrNotRunning) {
+			return PreviousNone
+		}
+		return PreviousUnclean
+	}
+	ctx, cancel := context.WithTimeout(ctx, previousProbeWait)
+	defer cancel()
+	if _, err := NewClient(creds).Live(ctx); err != nil {
+		return PreviousUnclean
+	}
+	return PreviousRunning
+}
+
+// Live fetches /healthz and returns its HTTP status (200 alive, 503 a loop
+// is stuck). An unreachable listener is ErrNotRunning.
+func (c *Client) Live(ctx context.Context) (int, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+c.creds.Addr+PathHealthz, nil)
+	if err != nil {
+		return 0, err
+	}
+	res, err := c.http.Do(req)
+	if err != nil {
+		return 0, fmt.Errorf("%w (%s)", ErrNotRunning, c.creds.Addr)
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, 1024))
+	_ = res.Body.Close()
+	return res.StatusCode, nil
+}

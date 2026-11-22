@@ -21,9 +21,37 @@ var ErrEmptyCredentials = errors.New("ldapconn: empty DN or password")
 type BindError struct {
 	Code       uint16
 	Diagnostic string
+	// PasswordPolicy is the error of a draft-behera password policy response
+	// control the bridge interprets (PPolicyPasswordExpired,
+	// PPolicyAccountLocked, PPolicyChangeAfterReset), or "" when the server
+	// sent none or another error. A bind the
+	// server accepted with changeAfterReset is reported as a BindError with
+	// Code 0, because the account may not be used until the password is
+	// changed (draft-behera-ldap-password-policy-10 section 8.1.2.2).
+	PasswordPolicy string
 }
 
 func (e *BindError) Error() string { return fmt.Sprintf("ldapconn: bind refused (result %d)", e.Code) }
+
+// draft-behera password policy response errors the bridge interprets.
+const (
+	PPolicyPasswordExpired  = "password_expired"
+	PPolicyAccountLocked    = "account_locked"
+	PPolicyChangeAfterReset = "change_after_reset"
+)
+
+// ppolicyName maps the control's error enumeration (draft section 6.2).
+func ppolicyName(e int8) string {
+	switch e {
+	case 0:
+		return PPolicyPasswordExpired
+	case 1:
+		return PPolicyAccountLocked
+	case 2:
+		return PPolicyChangeAfterReset
+	}
+	return ""
+}
 
 // CredentialDirectory is what credential verification needs from the
 // directory client. *Client implements it.
@@ -132,9 +160,23 @@ func (c *Client) BindUser(ctx context.Context, dn string, password []byte) error
 	defer stop()
 	// go-ldap's simple bind takes the password as a string, so one
 	// immutable copy exists for the duration of this call and cannot be
-	// overwritten; it becomes unreachable when Bind returns.
-	err = conn.Bind(dn, string(password))
+	// overwritten; it becomes unreachable when the bind returns. The
+	// password policy request control is non-critical: servers without it
+	// (Active Directory) ignore it.
+	res, err := conn.SimpleBind(&ldap.SimpleBindRequest{
+		Username: dn, Password: string(password),
+		Controls: []ldap.Control{ldap.NewControlBeheraPasswordPolicy()},
+	})
+	pp := ""
+	if res != nil {
+		if c, ok := ldap.FindControl(res.Controls, ldap.ControlTypeBeheraPasswordPolicy).(*ldap.ControlBeheraPasswordPolicy); ok {
+			pp = ppolicyName(c.Error)
+		}
+	}
 	if err == nil {
+		if pp == PPolicyChangeAfterReset {
+			return &BindError{Code: 0, PasswordPolicy: pp}
+		}
 		return nil
 	}
 	var le *ldap.Error
@@ -143,7 +185,7 @@ func (c *Client) BindUser(ctx context.Context, dn string, password []byte) error
 		if le.Err != nil {
 			diag = le.Err.Error()
 		}
-		return &BindError{Code: le.ResultCode, Diagnostic: diag}
+		return &BindError{Code: le.ResultCode, Diagnostic: diag, PasswordPolicy: pp}
 	}
 	return fmt.Errorf("%w: user bind", ErrUnavailable)
 }

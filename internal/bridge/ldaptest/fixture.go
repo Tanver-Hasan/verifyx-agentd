@@ -19,6 +19,8 @@ const (
 	OutsideDN   = "CN=Partner Access,OU=Groups,DC=partner,DC=example"
 	ManyDN      = "CN=Many Groups,OU=People,DC=corp,DC=example"
 	ManyPass    = "Many-Pass-1"
+	FarDN       = "CN=Far Groups,OU=People,DC=corp,DC=example"
+	FarPass     = "Far-Pass-1"
 	// StatePass is the password of every account-state user.
 	StatePass = "State-Pass-1"
 )
@@ -60,6 +62,13 @@ type StateUser struct {
 	Login string // sAMAccountName and the left part of userPrincipalName
 	Sub   string // AD diagnostic sub-code, e.g. "775"
 }
+
+// PPolicyUser is an account whose password-policy state a non-AD server
+// reports with a draft-behera response control (ignored in AD mode).
+type PPolicyUser struct{ Login, PPolicy string }
+
+// PPolicyUsers covers every password-policy error the bridge interprets.
+var PPolicyUsers = []PPolicyUser{{"pplocked", "account_locked"}, {"ppexpired", "password_expired"}, {"ppreset", "change_after_reset"}}
 
 // StateUsers covers every AD sub-code the bridge maps.
 var StateUsers = []StateUser{
@@ -125,11 +134,31 @@ func (s *Server) ADFixture(manyGroups int) {
 		u.Password = StatePass
 		entries = append(entries, u)
 	}
+	for i, pp := range PPolicyUsers {
+		u := user(fmt.Sprintf("CN=%s,OU=People,%s", pp.Login, BaseDN), pp.Login, byte(0x90+i), uint32(1600+i))
+		u.Password = StatePass
+		u.PPolicy = pp.PPolicy
+		entries = append(entries, u)
+	}
 	many := user(ManyDN, "many", 0xe0, 1500)
 	many.Password = ManyPass
 	entries = append(entries, many)
 	for i := range manyGroups {
-		entries = append(entries, group("CN=G"+strconv.Itoa(i)+",OU=Groups,"+BaseDN, "G"+strconv.Itoa(i), 0xf0, uint32(2000+i), ManyDN))
+		dn := "CN=G" + strconv.Itoa(i) + ",OU=Groups," + BaseDN
+		entries = append(entries, group(dn, "G"+strconv.Itoa(i), 0xf0, uint32(2000+i), ManyDN))
+		many.Attrs["memberOf"] = append(many.Attrs["memberOf"], []byte(dn))
 	}
 	s.Add(entries...)
+}
+
+// AddFarUser adds a user who is a member of n groups that lie outside the
+// base DN, so they are known only from the user's memberOf (which the
+// server returns in ranges of MaxValRange values).
+func (s *Server) AddFarUser(n int) {
+	u := user(FarDN, "far", 0xe1, 1501)
+	u.Password = FarPass
+	for i := range n {
+		u.Attrs["memberOf"] = append(u.Attrs["memberOf"], []byte("CN=FG"+strconv.Itoa(i)+",OU=Groups,DC=partner,DC=example"))
+	}
+	s.Add(u)
 }

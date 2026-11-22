@@ -79,7 +79,7 @@ func TestDirectoryVerifyPromptsOnTerminal(t *testing.T) {
 	if prompted == "" {
 		t.Fatal("no prompt")
 	}
-	for _, want := range []string{"result:    ok", "directory: active_directory", "dn:        " + ldaptest.AdaDN, "All Staff", "mail: ada@corp.example"} {
+	for _, want := range []string{"result:    ok", "password verified: yes", "directory: active_directory", "dn:        " + ldaptest.AdaDN, "All Staff", "mail: ada@corp.example"} {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("missing %q in:\n%s", want, out.String())
 		}
@@ -105,6 +105,9 @@ func TestDirectoryVerifyPasswordFromStdinAndFailure(t *testing.T) {
 	err := cmdDirectory([]string{"verify", "--bridge-config", cfg, "--login", "ada", "--password-file", "-", "--json"}, &out)
 	if exitCode(err) != 1 {
 		t.Fatalf("exit = %d (%v)", exitCode(err), err)
+	}
+	if !strings.Contains(out.String(), `"password_verified":false`) {
+		t.Fatalf("json lacks password_verified: %s", out.String())
 	}
 	if !strings.Contains(out.String(), `"result":"invalid_credentials"`) {
 		t.Fatalf("out = %s", out.String())

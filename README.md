@@ -30,41 +30,53 @@ Every release is signed. See [Verify a release](#verify-a-release).
 
 ### Quick start (Docker)
 
-Create a connector in the VerifyX console and reveal its tunnel token. Then:
+Create a connector in the VerifyX console and reveal its tunnel token. Then pin the image by digest after checking its signature (see [Verify a release](#verify-a-release)):
 
 ```sh
-# 1) Enroll once. State is kept in a named volume.
-docker run --rm -v verifyx-agentd-state:/state \
-  -e VERIFYX_AGENTD_STATE=/state/state.json \
-  ghcr.io/tanver-hasan/verifyx-agentd:<version> \
-  enroll --token <tunnel-token> --control-plane https://api.verify.tanver.xyz
+# 0) Verify the release and note the digest it prints (sha256:...).
+cosign verify ghcr.io/tanver-hasan/verifyx-agentd:<version> \
+  --certificate-identity https://github.com/Tanver-Hasan/verifyx-agentd/.github/workflows/release.yml@refs/tags/v<version> \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+IMAGE=ghcr.io/tanver-hasan/verifyx-agentd@sha256:<digest>
+
+# 1) Enroll once. Paste the token on standard input (it never appears on a
+#    command line, in shell history or in the process list). State is kept
+#    in a named volume at the image's default path, /state/state.json.
+docker run --rm -i -v verifyx-agentd-state:/state "$IMAGE" \
+  enroll --token-file - --control-plane https://api.verify.tanver.xyz
 
 # 2) Run.
 docker run -d --name verifyx-agentd --restart unless-stopped \
-  -v verifyx-agentd-state:/state \
-  -e VERIFYX_AGENTD_STATE=/state/state.json \
-  ghcr.io/tanver-hasan/verifyx-agentd:<version> run
+  -v verifyx-agentd-state:/state "$IMAGE" run
+
+# 3) Check it.
+docker exec verifyx-agentd verifyx-agentd status
 ```
 
-`<version>` is a release version such as `0.1.0`. `<tunnel-token>` is the token shown once in the console.
+`<version>` is a release version such as `0.1.0`. The tunnel token is shown once in the console.
+
+**Enrollment is one-time.** The VerifyX control plane accepts a connector's tunnel token for enrollment once. To enroll again (a new host, or a lost state volume), the tenant owner opens a re-enrollment window for the connector in the VerifyX console first. This is how the VerifyX service behaves; the agent does not enforce it.
+
+For a liveness probe, use `verifyx-agentd status --live` (exit 0 alive, 1 a loop is stuck, 2 not running) or `GET /healthz`. Use `GET /readyz` or `verifyx-agentd status` for readiness: they also fail on a control-plane, tunnel or directory problem, which a restart does not fix.
 
 ## Commands
 
 | Command | What it does |
 | --- | --- |
-| `verifyx-agentd enroll --token <tunnel-token> --control-plane <url>` | Registers this host for the connector and writes the state file. Credentials are stored, never printed. |
-| `verifyx-agentd doctor [--json]` | Checks outbound connectivity (UDP and TCP 7844, QUIC), the cloudflared version, HTTPS to the control plane, clock skew, which proxy each destination uses, and, with `--bridge-config`, the bridge config, the issuer's keys, and the LDAP connection, certificate, bind and base DN. Exits 1 if any check fails. |
+| `verifyx-agentd enroll --token-file - --control-plane <url>` | Registers this host for the connector and writes the state file. Reads the tunnel token from a file, or from standard input with `-` (`--token <tunnel-token>` also works but puts the token on the command line). Credentials are stored, never printed. |
+| `verifyx-agentd doctor [--json]` | Checks outbound connectivity (UDP and TCP 7844, QUIC), the cloudflared version, HTTPS to the control plane, clock skew (and, when the agent is running, the skew it measured itself), which proxy each destination uses, and, with `--bridge-config`, the bridge config, the issuer's keys, and the LDAP connection, certificate, bind and base DN. Exits 1 if any check fails. |
 | `verifyx-agentd run` | Starts cloudflared, the heartbeat, route sync and the local status listener. Add `--bridge-config <file>` to enable the directory bridge, and `--console-listen 127.0.0.1:7394` for the local admin console. |
 | `verifyx-agentd status [--json]` | Shows the running agent's health: one line each for the tunnel, the heartbeat, the routes and the bridge, plus the overall state (`ok`, `degraded` or `down`) and the reasons. Exits 0 when `ok`, 1 when `degraded` or `down`, 2 when no running agent can be reached. |
+| `verifyx-agentd status --live` | Liveness only: exits 0 when the running agent answers and its supervisor, heartbeat and route-sync loops are ticking, 1 when one is stuck (restart the agent), 2 when no agent answers. A control-plane or directory outage does not fail it. |
 | `verifyx-agentd bundle [--output <file.zip>]` | Writes a support bundle (version, status, doctor results, recent events, the redacted bridge config, and environment facts). It contains no tokens or passwords. Review it before you share it. |
 | `verifyx-agentd console url` | Prints the local admin console's address and its current one-time sign-in code (see [Local admin console](#local-admin-console)). |
 | `verifyx-agentd routes [--json]` | Lists the route allow-list as last synced. |
 | `verifyx-agentd events [--level <level>] [--event <text>]` | Prints the running agent's recent events, newest first. |
-| `verifyx-agentd directory test --bridge-config <file> [--filter <filter>]` | Runs one LDAP search the way the bridge would (same rules, same service account) and prints the first entries. |
+| `verifyx-agentd directory test --bridge-config <file> [--filter <filter>] [--scope base|one|sub]` | Runs one LDAP search the way the bridge would (same rules, same service account) and prints the first entries. |
 | `verifyx-agentd directory lookup --bridge-config <file> --attribute <name> --value <login>` | Looks up one user by a sign-in attribute and prints the attributes the bridge would return. |
 | `verifyx-agentd directory verify --bridge-config <file> --login <name> [--password-file <file> or -]` | Checks a user's password the way a VerifyX sign-in would: finds the user, binds as them, and prints the result code, attributes and groups. **It performs a real bind, so a wrong password counts toward the account's lockout policy.** It prompts for the password without echo; when standard input is not a terminal pass `--password-file -`. Exits 0 for `ok`, 1 for any other result. |
-| `verifyx-agentd bridge key show [--json]` | Prints the bridge's password-encryption public key, key id, suite and creation time (never the private key). |
-| `verifyx-agentd bridge key rotate` | Makes a new password-encryption key. The previous key keeps working for `hpke.previous_key_grace` (24 h by default), then it is deleted. A running agent publishes the new key on its next heartbeat. |
+| `verifyx-agentd bridge key show [--json] [--state <path>]` | Prints the bridge's password-encryption public key, key id, suite and creation time (never the private key). |
+| `verifyx-agentd bridge key rotate [--state <path>]` | Makes a new password-encryption key. The previous key keeps working for `hpke.previous_key_grace` (24 h by default), then it is deleted. A running agent publishes the new key on its next heartbeat. |
 | `verifyx-agentd config show [--bridge-config <file>]` | Prints the bridge configuration in force, with the bind DN and password shown only as set or not set. |
 | `verifyx-agentd version` | Prints the version. |
 
@@ -76,8 +88,8 @@ Run any command with `--help` for its flags.
 
 | Endpoint | Auth | Answer |
 | --- | --- | --- |
-| `GET /healthz` | none | 200 while the process is up. |
-| `GET /readyz` | none | 200 when the overall state is `ok`, otherwise 503. The body holds only the state and reason codes. Use it for systemd, Docker or Kubernetes probes. |
+| `GET /healthz` | none | Liveness: 200 while the process is up and its loops tick, 503 when one is stuck. No detail in the body. |
+| `GET /readyz` | none | Readiness: 200 when the overall state is `ok`, otherwise 503. The body holds only the state and reason codes. |
 | `GET /status`, `GET /events` | token | The full snapshot and recent events. `verifyx-agentd status` reads the token from `status.token` beside the state file, so only an account that can read the state directory can query it. |
 
 The agent also gives cloudflared a loopback metrics address (a free port by default; set one with `--tunnel-metrics 127.0.0.1:<port>`) and reads cloudflared's `/ready` endpoint every 15 seconds. That is how `status` knows whether the tunnel has an edge connection.

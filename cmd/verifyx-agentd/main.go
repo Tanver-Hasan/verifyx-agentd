@@ -201,11 +201,18 @@ func cmdRun(args []string) error {
 	// it, and every event also lands (allow-listed) in the event ring.
 	slog.SetDefault(slog.New(reg.LogHandler(slog.NewJSONHandler(os.Stderr, nil))))
 
+	// Liveness: each long-running loop ticks the registry; /healthz and
+	// "status --live" fail when one stops (status.LivenessFactor intervals).
+	reg.ExpectLoop(status.LoopSupervisor, supervisor.TickInterval)
+	reg.ExpectLoop(status.LoopHeartbeat, 30*time.Second)
+	reg.ExpectLoop(status.LoopRouteSync, 30*time.Second)
+
 	sup, err := supervisor.New(supervisor.Config{
 		Cloudflared: *cloudflared,
 		TunnelToken: state.TunnelToken,
 		MetricsAddr: *tunnelMetrics,
 		Reporter:    reg,
+		OnTick:      func() { reg.LoopTick(status.LoopSupervisor) },
 	})
 	if err != nil {
 		return err
@@ -215,6 +222,7 @@ func cmdRun(args []string) error {
 	// a port conflict stops the run instead of leaving it unobservable.
 	stopStatus := func() {}
 	if *statusListen != "" {
+		reportPreviousAgent(ctx, filepath.Dir(path))
 		stopStatus, err = startStatusListener(ctx, *statusListen, filepath.Dir(path), reg)
 		if err != nil {
 			return fmt.Errorf("%w (pass --status-listen \"\" to disable it)", err)
@@ -247,6 +255,7 @@ func cmdRun(args []string) error {
 			case <-hbCtx.Done():
 				return
 			case <-ticker.C:
+				reg.LoopTick(status.LoopRouteSync)
 				fetchCtx, cancel := context.WithTimeout(hbCtx, 20*time.Second)
 				_ = syncRoutes(fetchCtx, store, state, reg)
 				cancel()
@@ -298,6 +307,7 @@ func cmdRun(args []string) error {
 	// so the first report already describes it.
 	sender := heartbeat.New(state.ControlPlane, state.ConnectorID, state.AgentToken, version, 30*time.Second)
 	sender.SetReporter(reg)
+	sender.SetTick(func() { reg.LoopTick(status.LoopHeartbeat) })
 	go sender.Run(hbCtx, func() heartbeat.Payload {
 		// The full health report, clamped to the control plane's contract,
 		// and the bridge's HPKE public keys (re-read first, so a rotation by
@@ -629,4 +639,18 @@ func statePathOrDefault(explicit string) (string, error) {
 		return explicit, nil
 	}
 	return config.DefaultStatePath()
+}
+
+// reportPreviousAgent logs what a status.token left by an earlier agent on
+// this state directory says (see statusapi.PreviousAgent). It only reports:
+// it never stops another process.
+func reportPreviousAgent(ctx context.Context, stateDir string) {
+	switch statusapi.PreviousAgent(ctx, stateDir) {
+	case statusapi.PreviousRunning:
+		slog.Warn("another agent answers on this state directory's status listener",
+			"event", "agentd_previous_agent_running", "state", statusapi.PreviousRunning)
+	case statusapi.PreviousUnclean:
+		slog.Warn("the previous agent was stopped without a clean shutdown; its cloudflared is stopped by the OS on Linux and Windows, but may still be running elsewhere",
+			"event", "agentd_previous_agent_unclean", "state", statusapi.PreviousUnclean)
+	}
 }

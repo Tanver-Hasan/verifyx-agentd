@@ -29,6 +29,7 @@ import (
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/bridge/ldapconn"
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/bridge/reqauth"
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/egress"
+	"github.com/Tanver-Hasan/verifyx-agentd/internal/statusapi"
 )
 
 var edgeHosts = []string{
@@ -339,6 +340,11 @@ func controlPlaneChecks(ctx context.Context, opts Options) []Report {
 	default:
 		clock = finish(clockReport(nameClock, sentAt, serverDate))
 	}
+	if opts.StateDir != "" {
+		if agent, ok := runningAgentSkew(ctx, opts.StateDir); ok {
+			clock.Detail += "; " + agent
+		}
+	}
 	return []Report{https, clock, proxy}
 }
 
@@ -545,4 +551,29 @@ func hpkeKeyCheck(opts Options, cfg *bridge.Config) Report {
 	k := ring.Current()
 	return Report{Name: name, Status: StatusOK, Detail: fmt.Sprintf("kid %s, created %s (%d days ago)",
 		k.KID, k.CreatedAt.UTC().Format(time.RFC3339), int(opts.Now().Sub(k.CreatedAt).Hours()/24))}
+}
+
+// runningAgentSkew describes the clock skew the running agent measured from
+// its own heartbeats, read (like "status") from its status listener with
+// status.token. ok is false when no agent answers or it has no measurement.
+func runningAgentSkew(ctx context.Context, stateDir string) (string, bool) {
+	creds, err := statusapi.ReadCredentials(stateDir)
+	if err != nil {
+		return "", false
+	}
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	snap, err := statusapi.NewClient(creds).Snapshot(ctx)
+	if err != nil || snap.ControlPlane.ClockSkewSeconds == nil {
+		return "", false
+	}
+	s := *snap.ControlPlane.ClockSkewSeconds
+	switch {
+	case s > 0:
+		return fmt.Sprintf("the running agent measured its clock %ds ahead of the control plane", s), true
+	case s < 0:
+		return fmt.Sprintf("the running agent measured its clock %ds behind the control plane", -s), true
+	default:
+		return "the running agent measured no skew", true
+	}
 }

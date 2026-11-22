@@ -230,6 +230,11 @@ func cmdDirectoryVerify(args []string, out io.Writer) error {
 
 func writeVerifyResult(out io.Writer, res *bridge.VerifyResult) {
 	fmt.Fprintf(out, "result:    %s\n", res.Result)
+	pv := "no (the directory's answer does not confirm the password)"
+	if res.PasswordVerified {
+		pv = "yes"
+	}
+	fmt.Fprintf(out, "password verified: %s\n", pv)
 	fmt.Fprintf(out, "directory: %s\n", res.DirectoryKind)
 	if res.RetryAfterSeconds > 0 {
 		fmt.Fprintf(out, "retry in:  %d s (the bridge stops before the directory locks the account)\n", res.RetryAfterSeconds)

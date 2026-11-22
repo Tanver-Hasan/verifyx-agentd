@@ -266,3 +266,49 @@ func TestReadCredentialsRejectsGarbage(t *testing.T) {
 		}
 	}
 }
+
+func TestHealthzReflectsLoopLivenessWithoutDetail(t *testing.T) {
+	r := start(t)
+	r.reg.ExpectLoop(status.LoopHeartbeat, time.Hour)
+	if code, _, body := r.request(t, http.MethodGet, PathHealthz, "", ""); code != http.StatusOK || body != "ok\n" {
+		t.Fatalf("alive: %d %q", code, body)
+	}
+	c := NewClient(r.creds)
+	if code, err := c.Live(context.Background()); err != nil || code != http.StatusOK {
+		t.Fatalf("Live: %d %v", code, err)
+	}
+	// A loop that stops ticking makes the process "not alive"; the body
+	// says only that.
+	r.reg.ExpectLoop(status.LoopRouteSync, time.Millisecond)
+	time.Sleep(20 * time.Millisecond)
+	code, _, body := r.request(t, http.MethodGet, PathHealthz, "", "")
+	if code != http.StatusServiceUnavailable || body != "unavailable\n" {
+		t.Fatalf("stuck: %d %q", code, body)
+	}
+	if code, err := c.Live(context.Background()); err != nil || code != http.StatusServiceUnavailable {
+		t.Fatalf("Live stuck: %d %v", code, err)
+	}
+	r.reg.ExpectLoop(status.LoopRouteSync, time.Hour)
+	if code, _, _ := r.request(t, http.MethodGet, PathHealthz, "", ""); code != http.StatusOK {
+		t.Fatalf("revived: %d", code)
+	}
+}
+
+func TestPreviousAgent(t *testing.T) {
+	if got := PreviousAgent(context.Background(), t.TempDir()); got != PreviousNone {
+		t.Fatalf("empty dir: %s", got)
+	}
+	r := start(t)
+	if got := PreviousAgent(context.Background(), r.dir); got != PreviousRunning {
+		t.Fatalf("running agent: %s", got)
+	}
+	// A killed agent leaves status.token behind with nothing listening.
+	creds, _ := os.ReadFile(filepath.Join(r.dir, TokenFileName))
+	r.stop()
+	if err := os.WriteFile(filepath.Join(r.dir, TokenFileName), creds, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := PreviousAgent(context.Background(), r.dir); got != PreviousUnclean {
+		t.Fatalf("killed agent: %s", got)
+	}
+}

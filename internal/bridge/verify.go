@@ -98,7 +98,12 @@ type VerifyGroup struct {
 
 // VerifyResult is a completed check.
 type VerifyResult struct {
-	Result            string
+	Result string
+	// PasswordVerified is true only when the directory's answer establishes
+	// that the supplied password was correct (see mapBindResult). Always
+	// true for ok; always false for not_found, ambiguous, throttled and
+	// directory_unavailable.
+	PasswordVerified  bool
 	DirectoryKind     string
 	UserFound         bool
 	User              *VerifyUser
@@ -294,9 +299,12 @@ func (s *Server) verify(ctx context.Context, n normalizedVerify, password []byte
 		return res
 	}
 	bindErr := s.cred.BindUser(ctx, dn, password)
-	res.Result = mapBindResult(bindErr, res.DirectoryKind)
-	s.throttle.end(key, res.Result == ResultInvalidCredentials, res.Result == ResultOK)
+	var verified bool
+	res.Result, verified = mapBindResult(bindErr, res.DirectoryKind)
+	// A proven password clears the user's failure count like a success.
+	s.throttle.end(key, res.Result == ResultInvalidCredentials, verified)
 	if res.Result != ResultOK {
+		res.PasswordVerified = verified
 		return res
 	}
 
@@ -316,6 +324,7 @@ func (s *Server) verify(ctx context.Context, n normalizedVerify, password []byte
 		}
 		res.Groups, res.GroupsTruncated, res.GroupsFallback = groups, truncated, fallback
 	}
+	res.PasswordVerified = true
 	return res
 }
 
@@ -406,47 +415,88 @@ func (s *Server) equalise(ctx context.Context) {
 
 var adSubCode = regexp.MustCompile(`(?i)\bdata ([0-9a-f]{3,8})\b`)
 
-// mapBindResult maps a user bind's outcome to a result code. Active
-// Directory's sub-code in the diagnostic message refines result 49.
-func mapBindResult(err error, kind string) string {
+// mapBindResult maps a user bind's outcome to a result code and whether the
+// directory's answer establishes that the supplied password was correct
+// (password_verified). Active Directory's sub-code in the diagnostic
+// message refines result 49; on other directories a draft-behera password
+// policy response control refines it.
+//
+// password_verified is true only where a primary source says the answer is
+// given after the password was validated; otherwise it is false (fail
+// safe: the Worker then treats the outcome like a wrong password).
+//
+// Active Directory: every sub-code is false. [MS-APDS] section 3.1.5
+// ("Message Processing Events and Sequencing Rules",
+// https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-apds/f47e40e1-b9ca-47e2-b139-15a1e96b0e72)
+// lists the account-status checks (disabled 533, account expired 701,
+// locked out 775, logon hours 530, password expired 532, must change 773)
+// before "The DC attempts to validate the request" and does not say they
+// are reached only with a valid password; logon workstation (531) is not in
+// that list. Microsoft documents no ordering for LDAP simple bind. The
+// common observation that 530, 531, 532, 533, 701 and 773 appear only with
+// the right password is not from a primary source, so it is not relied on.
+// 52e is a wrong password, 525 an unknown user and 775 is returned
+// regardless of the password: all false by meaning.
+//
+// Other directories (draft-behera-ldap-password-policy-10,
+// https://datatracker.ietf.org/doc/html/draft-behera-ldap-password-policy-10):
+// passwordExpired is sent only in section 8.1.2.3.2, under 8.1.2 "If the
+// validation operation indicates that the password validated": true.
+// changeAfterReset (8.1.2.2) is sent with a successful bind after the
+// password validated: true, result must_change_password. accountLocked
+// (8.1.1, 8.1.3.2) is sent before or instead of validation: false.
+func mapBindResult(err error, kind string) (string, bool) {
 	if err == nil {
-		return ResultOK
+		return ResultOK, true
 	}
 	var be *ldapconn.BindError
 	if !errors.As(err, &be) {
-		return ResultDirectoryDown
+		return ResultDirectoryDown, false
 	}
 	if kind == KindActiveDirectory {
 		if m := adSubCode.FindStringSubmatch(be.Diagnostic); m != nil {
 			switch strings.ToLower(m[1]) {
 			case "525":
-				return ResultNotFound
+				return ResultNotFound, false
 			case "52e":
-				return ResultInvalidCredentials
+				return ResultInvalidCredentials, false
 			case "530", "531":
-				return ResultLogonNotPermitted
+				return ResultLogonNotPermitted, false
 			case "532":
-				return ResultPasswordExpired
+				return ResultPasswordExpired, false
 			case "533":
-				return ResultAccountDisabled
+				return ResultAccountDisabled, false
 			case "701":
-				return ResultAccountExpired
+				return ResultAccountExpired, false
 			case "773":
-				return ResultMustChangePassword
+				return ResultMustChangePassword, false
 			case "775":
-				return ResultAccountLocked
+				return ResultAccountLocked, false
+			}
+		}
+	} else {
+		switch be.PasswordPolicy {
+		case ldapconn.PPolicyChangeAfterReset:
+			return ResultMustChangePassword, true
+		case ldapconn.PPolicyPasswordExpired:
+			if be.Code != 0 {
+				return ResultPasswordExpired, true
+			}
+		case ldapconn.PPolicyAccountLocked:
+			if be.Code != 0 {
+				return ResultAccountLocked, false
 			}
 		}
 	}
 	switch be.Code {
 	case ldap.LDAPResultInvalidCredentials, ldap.LDAPResultInappropriateAuthentication:
-		return ResultInvalidCredentials
+		return ResultInvalidCredentials, false
 	case ldap.LDAPResultUnwillingToPerform, ldap.LDAPResultInsufficientAccessRights, ldap.LDAPResultConstraintViolation:
-		return ResultLogonNotPermitted
+		return ResultLogonNotPermitted, false
 	case ldap.LDAPResultNoSuchObject:
-		return ResultNotFound
+		return ResultNotFound, false
 	default:
-		return ResultDirectoryDown
+		return ResultDirectoryDown, false
 	}
 }
 
@@ -546,6 +596,8 @@ func (s *Server) toGroup(e ldapconn.Entry) VerifyGroup {
 // Directory the primary group (from primaryGroupID and the domain SID).
 // memberOf values outside the base DN are returned with their DN and the
 // first RDN's value as name only.
+// memberOf is read in full, following Active Directory range retrieval
+// (ranges.go) past the 1500-value MaxValRange, up to nested_group_limit.
 //
 // nested (Active Directory only): every group under the base DN containing
 // the user through LDAP_MATCHING_RULE_IN_CHAIN, plus the primary group. The
@@ -583,7 +635,14 @@ func (s *Server) readGroups(ctx context.Context, sess ldapconn.Session, dn strin
 	for _, e := range found {
 		add(s.toGroup(e))
 	}
-	for _, v := range values(user, "memberOf") {
+	memberOf, moreMemberOf, err := s.allValues(ctx, sess, dn, user, "memberOf", limit)
+	if err != nil {
+		return nil, false, "", err
+	}
+	if moreMemberOf {
+		truncated = true
+	}
+	for _, v := range memberOf {
 		d, err := ldap.ParseDN(string(v))
 		if err != nil || len(d.RDNs) == 0 || len(d.RDNs[0].Attributes) == 0 {
 			continue

@@ -789,3 +789,21 @@ func TestDirectoryPageShowsSignInStateWithoutAPasswordForm(t *testing.T) {
 		t.Fatalf("POST /directory/verify = %d", r.code)
 	}
 }
+
+func TestConfigPageShowsVerificationSettings(t *testing.T) {
+	h := newHarnessLoggedIn(t, options{})
+	r := h.get("/config")
+	if r.code != http.StatusOK {
+		t.Fatalf("status %d", r.code)
+	}
+	for _, want := range []string{"Sign-in with directory passwords", "login_attributes", "userPrincipalName, sAMAccountName, mail",
+		"(&amp;(objectCategory=person)(objectClass=user))", "max_failures 5, failure_window 15m0s, cooldown 15m0s, max_concurrent 8, rate_per_minute 120",
+		"hpke.previous_key_grace</th><td>24h0m0s"} {
+		if !strings.Contains(r.body, want) {
+			t.Errorf("missing %q", want)
+		}
+	}
+	if r := newHarnessLoggedIn(t, options{noDirectory: true}).get("/config"); strings.Contains(r.body, "Sign-in with directory passwords") {
+		t.Fatal("verification settings shown without a bridge")
+	}
+}

@@ -56,15 +56,20 @@ type Config struct {
 	Reporter Reporter
 	// Logger defaults to slog.Default().
 	Logger *slog.Logger
+	// OnTick, when not nil, is called at least every TickInterval while the
+	// supervision loop runs (liveness).
+	OnTick func()
 }
 
 // Supervisor runs and restarts cloudflared.
 type Supervisor struct {
-	path     string
-	token    string
-	metrics  string
-	reporter Reporter
-	log      *slog.Logger
+	path      string
+	token     string
+	metrics   string
+	reporter  Reporter
+	log       *slog.Logger
+	onTick    func()
+	tickEvery time.Duration
 
 	mu          sync.Mutex
 	currentAddr string
@@ -89,11 +94,13 @@ func New(cfg Config) (*Supervisor, error) {
 		log = slog.Default()
 	}
 	return &Supervisor{
-		path:     ResolveBinary(cfg.Cloudflared),
-		token:    cfg.TunnelToken,
-		metrics:  metrics,
-		reporter: cfg.Reporter,
-		log:      log,
+		path:      ResolveBinary(cfg.Cloudflared),
+		token:     cfg.TunnelToken,
+		metrics:   metrics,
+		reporter:  cfg.Reporter,
+		log:       log,
+		onTick:    cfg.OnTick,
+		tickEvery: TickInterval,
 	}, nil
 }
 
@@ -133,6 +140,34 @@ func (s *Supervisor) report(state, exitReason, metricsAddr string) {
 	}
 }
 
+// TickInterval is how often the supervision loop reports that it is alive
+// (Config.OnTick), whether it is waiting on cloudflared or backing off.
+const TickInterval = 15 * time.Second
+
+func (s *Supervisor) tick() {
+	if s.onTick != nil {
+		s.onTick()
+	}
+}
+
+// sleep waits d (or until ctx ends), ticking meanwhile.
+func (s *Supervisor) sleep(ctx context.Context, d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	ticker := time.NewTicker(s.tickEvery)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-timer.C:
+			return true
+		case <-ticker.C:
+			s.tick()
+		}
+	}
+}
+
 // Run supervises cloudflared until ctx is cancelled. Each start gets a
 // metrics address (a fresh free port in auto mode, so a port taken between
 // choosing and binding costs one restart, not a stuck agent).
@@ -142,6 +177,7 @@ func (s *Supervisor) Run(ctx context.Context) error {
 	restarts := 0
 	defer s.report(StateStopped, "", "")
 	for {
+		s.tick()
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -153,10 +189,8 @@ func (s *Supervisor) Run(ctx context.Context) error {
 		s.report(StateBackingOff, reason, "")
 		s.log.Warn("transport exited; restarting", "event", "agentd_tunnel_exited",
 			"exit_reason", reason, "backoff", backoff, "restart_count", restarts)
-		select {
-		case <-ctx.Done():
+		if !s.sleep(ctx, backoff) {
 			return ctx.Err()
-		case <-time.After(backoff):
 		}
 		backoff *= 2
 		if backoff > maxBackoff {
@@ -168,6 +202,12 @@ func (s *Supervisor) Run(ctx context.Context) error {
 // runOnce starts cloudflared and waits for it; it returns a short exit
 // reason code.
 func (s *Supervisor) runOnce(ctx context.Context) string {
+	// Linux delivers cloudflared's parent-death signal when the thread that
+	// started it exits (proc_linux.go), so start and wait on one locked OS
+	// thread. Harmless elsewhere.
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
 	addr := s.metrics
 	if addr == MetricsAuto {
 		free, err := freeLoopbackAddr()
@@ -187,13 +227,31 @@ func (s *Supervisor) runOnce(ctx context.Context) string {
 	cmd.Env = childEnv(os.Environ(), runtime.GOOS, s.token)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
+	configureChild(cmd)
 	if err := cmd.Start(); err != nil {
 		s.log.Error("transport start failed", "event", "agentd_tunnel_start_failed", "error_kind", "start_failed")
 		return "start_failed"
 	}
+	if err := attachChild(cmd); err != nil {
+		// cloudflared runs, but would outlive a killed agent.
+		s.log.Warn("transport not tied to the agent's lifetime", "event", "agentd_tunnel_orphan_protection_failed",
+			"mode", orphanProtection, "error_kind", "attach_failed")
+	}
 	s.report(StateRunning, "", "")
-	s.log.Info("transport started", "event", "agentd_tunnel_started", "metrics_address", addr)
-	return exitReason(cmd.Wait())
+	s.log.Info("transport started", "event", "agentd_tunnel_started", "metrics_address", addr, "mode", orphanProtection)
+
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	ticker := time.NewTicker(s.tickEvery)
+	defer ticker.Stop()
+	for {
+		select {
+		case err := <-done:
+			return exitReason(err)
+		case <-ticker.C:
+			s.tick()
+		}
+	}
 }
 
 // transportArgs is cloudflared's argv. argv[0] is masked: ps shows

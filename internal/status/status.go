@@ -23,6 +23,8 @@
 //	agent.connector_id                enrolled connector id
 //	agent.control_plane_host          host[:port] of the control plane URL only
 //	agent.state_path                  path of the state file (path only)
+//	agent.stuck_loops                 names of loops that have not ticked within LivenessFactor x their
+//	                                  interval ("supervisor", "heartbeat", "route_sync"); [] when alive
 //	control_plane.last_heartbeat_attempt_at   null until the first attempt
 //	control_plane.last_heartbeat_success_at   null until the first success
 //	control_plane.last_http_status    last HTTP status, 0 when no response
@@ -175,6 +177,7 @@ type Agent struct {
 	ConnectorID      string    `json:"connector_id"`
 	ControlPlaneHost string    `json:"control_plane_host"`
 	StatePath        string    `json:"state_path"`
+	StuckLoops       []string  `json:"stuck_loops"`
 }
 
 // ControlPlane is the heartbeat's view of the control plane.
@@ -298,6 +301,7 @@ type Registry struct {
 	tunnel      Tunnel
 	bridge      Bridge
 	cursorGauge func() int
+	loops       map[string]*loopState
 }
 
 // New returns a Registry for this process. The tunnel starts in "starting".
@@ -327,6 +331,7 @@ func New(cfg Config) *Registry {
 		routes: Routes{CountByKind: emptyKinds()},
 		tunnel: Tunnel{State: TunnelStarting},
 		bridge: Bridge{Requests: Requests{DeniedByReason: map[string]uint64{}}, Authentications: Authentications{ByResult: map[string]uint64{}}},
+		loops:  map[string]*loopState{},
 	}
 }
 
@@ -571,6 +576,7 @@ func (r *Registry) Snapshot() Snapshot {
 		Tunnel:       copyTunnel(r.tunnel),
 		Bridge:       copyBridge(r.bridge),
 	}
+	s.Agent.StuckLoops = r.stuckLocked(now)
 	everOK := r.cpEverOK
 	gauge := r.cursorGauge
 	r.mu.Unlock()
