@@ -123,7 +123,7 @@ On Windows, compare `Get-FileHash <file> -Algorithm SHA256` with the matching li
 
 ## Security
 
-See [SECURITY.md](SECURITY.md) for how to report a vulnerability.
+See [SECURITY.md](SECURITY.md) for how to report a vulnerability, and [THREAT-MODEL.md](THREAT-MODEL.md) for the threats the agent defends against and the known gaps.
 
 ## License
 
