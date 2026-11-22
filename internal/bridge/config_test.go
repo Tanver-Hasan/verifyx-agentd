@@ -72,6 +72,29 @@ func TestConfigDefaults(t *testing.T) {
 	}
 }
 
+func TestConfigEnvPasswordIsRemovedFromEnvironment(t *testing.T) {
+	m := baseConfig(t)
+	l := ldapSection(m)
+	delete(l, "bind_password_file")
+	l["bind_password_env"] = "VERIFYX_TEST_BIND_PW_UNSET"
+	t.Setenv("VERIFYX_TEST_BIND_PW_UNSET", "s3cret")
+	cfg, err := parse(t, m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.LDAP.bindPassword != "s3cret" {
+		t.Fatal("password not loaded")
+	}
+	if _, ok := os.LookupEnv("VERIFYX_TEST_BIND_PW_UNSET"); ok {
+		t.Fatal("bind password is still in the process environment after load")
+	}
+	for _, kv := range os.Environ() {
+		if strings.Contains(kv, "s3cret") {
+			t.Fatal("bind password is still in os.Environ()")
+		}
+	}
+}
+
 func TestConfigStartTLSAndEnvPassword(t *testing.T) {
 	m := baseConfig(t)
 	l := ldapSection(m)

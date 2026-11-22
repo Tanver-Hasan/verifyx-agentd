@@ -50,6 +50,7 @@ The bridge holds a directory service account and will later carry user passwords
 - There is no cleartext mode: the config accepts ldaps:// or ldap:// with start_tls only, and rejects unknown fields. (`internal/bridge/config.go`)
 - TLS 1.2 or later with the customer CA bundle and hostname verification; there is no option to skip verification. With StartTLS the upgrade is the first operation and the connection is refused unless it reports an encrypted state before any bind. (`internal/bridge/ldapconn/ldapconn.go`)
 - An empty bind DN or bind password is rejected, and a rejected bind is never retried (a retry can lock the service account). (`internal/bridge/ldapconn/ldapconn.go`)
+- A bind password given through `bind_password_env` is removed from the process environment as soon as the config reads it, and cloudflared is started with an explicit allow-list of environment variables (system essentials, proxy settings, its own `TUNNEL_*` settings) rather than the agent's whole environment, so the tunnel process never sees the directory password or the agent credential. (`internal/bridge/config.go`, `internal/supervisor/supervisor.go`)
 
 ### Gaps
 
@@ -59,6 +60,7 @@ The bridge holds a directory service account and will later carry user passwords
 
 - `internal/bridge/ldapconn/ldapconn_test.go`
 - `internal/bridge/config_test.go`
+- `internal/supervisor/supervisor_test.go`
 
 ## T4. A bridge search reads directory data outside the configured scope or exhausts the agent
 
@@ -70,8 +72,11 @@ Even an authentic caller should not be able to read secrets held in the director
 
 - The search base must equal or sit under the configured base DN, compared as parsed DNs rather than strings. (`internal/bridge/search.go`)
 - The filter is compiled and walked: every attribute in it, and every requested attribute, must be on the configured allow-list; :dn: matches and matching rules outside a short allow-list are refused. (`internal/bridge/search.go`)
+- Requested attributes may carry only the range option (`;range=<low>-<high|*>`, digits checked, low not above high); the allow-list check uses the base attribute name, and every other option is refused. (`internal/bridge/search.go`)
 - Page size is capped, the request body is capped at 1 MiB, and client errors are generic with a request id; DNs, filters, bind DN and tokens are not logged. (`internal/bridge/search.go`, `internal/bridge/reqauth/reqauth.go`)
+- Paged searches keep their LDAP connection open behind a random 128-bit cursor; the directory's paging cookie never leaves the agent. A cursor is bound to the query that created it (base DN, scope, filter, attributes, page size), is used by one request at a time, closes after 60 s idle, after the last page, on any LDAP error and on shutdown, and at most 32 are open: when the table is full a new paged search is refused rather than evicting another caller's. (`internal/bridge/ldapconn/cursor.go`, `internal/bridge/ldapconn/ldapconn.go`)
 
 ### Tests
 
 - `internal/bridge/server_test.go`
+- `internal/bridge/ldapconn/ldapconn_test.go`

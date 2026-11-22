@@ -9,6 +9,8 @@ import (
 	"log"
 	"os"
 	"os/exec"
+	"runtime"
+	"strings"
 	"time"
 )
 
@@ -58,11 +60,76 @@ func runOnce(ctx context.Context, path, tunnelToken string) error {
 	cmd := exec.CommandContext(ctx, path)
 	// argv[0] is masked: ps shows "verifyx-transport", not the real binary name.
 	cmd.Args = []string{"verifyx-transport", "tunnel", "run"}
-	cmd.Env = append(os.Environ(), "TUNNEL_TOKEN="+tunnelToken)
+	cmd.Env = childEnv(os.Environ(), runtime.GOOS, tunnelToken)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("start cloudflared: %w", err)
 	}
 	return cmd.Wait()
+}
+
+// Variables the transport may need, by exact name. Everything else in the
+// agent's environment (for example a directory bind password, the agent
+// credential, cloud credentials) is withheld from the child.
+var (
+	childEnvCommon = []string{
+		"PATH", "HOME", "USER", "LOGNAME", "TMPDIR", "TZ", "LANG", "LC_ALL",
+		"SSL_CERT_FILE", "SSL_CERT_DIR",
+		"HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "no_proxy",
+		"NO_AUTOUPDATE",
+	}
+	childEnvWindows = []string{
+		"SystemRoot", "SystemDrive", "windir", "ComSpec", "PATHEXT", "TEMP", "TMP",
+		"USERPROFILE", "USERNAME", "USERDOMAIN", "APPDATA", "LOCALAPPDATA", "ProgramData",
+		"ProgramFiles", "HOMEDRIVE", "HOMEPATH", "COMPUTERNAME",
+	}
+)
+
+// childEnvPrefix admits cloudflared's own TUNNEL_* settings (log level,
+// protocol, metrics); TUNNEL_TOKEN is always replaced by the agent's token.
+const childEnvPrefix = "TUNNEL_"
+
+// childEnv builds the transport's environment from an explicit allow-list of
+// the parent's variables plus TUNNEL_TOKEN. Names compare case-insensitively
+// on Windows, where the environment is case-insensitive.
+func childEnv(parent []string, goos, tunnelToken string) []string {
+	windows := goos == "windows"
+	allowed := append([]string(nil), childEnvCommon...)
+	if windows {
+		allowed = append(allowed, childEnvWindows...)
+	}
+	match := func(a, b string) bool {
+		if windows {
+			return strings.EqualFold(a, b)
+		}
+		return a == b
+	}
+	hasPrefix := func(name string) bool {
+		if windows {
+			return len(name) >= len(childEnvPrefix) && strings.EqualFold(name[:len(childEnvPrefix)], childEnvPrefix)
+		}
+		return strings.HasPrefix(name, childEnvPrefix)
+	}
+	out := make([]string, 0, len(allowed)+1)
+	for _, kv := range parent {
+		name, _, ok := strings.Cut(kv, "=")
+		if !ok || name == "" {
+			continue
+		}
+		if match(name, "TUNNEL_TOKEN") {
+			continue
+		}
+		keep := hasPrefix(name)
+		for _, a := range allowed {
+			if match(name, a) {
+				keep = true
+				break
+			}
+		}
+		if keep {
+			out = append(out, kv)
+		}
+	}
+	return append(out, "TUNNEL_TOKEN="+tunnelToken)
 }

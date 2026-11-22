@@ -3,20 +3,23 @@
 // issues StartTLS as the very first operation. There is no cleartext mode and
 // no way to skip certificate verification.
 //
-// The skeleton opens one connection per operation behind the Directory
-// interface so a pool can replace it later without touching handlers.
+// A single-page search uses a fresh connection that is closed when the page
+// is delivered. A search with more pages keeps its connection open behind an
+// opaque bridge cursor (see cursor.go): Active Directory binds the RFC 2696
+// paging cookie to the connection that issued it, so every page of one
+// search must be read on the same connection.
 package ldapconn
 
 import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"log/slog"
 	"math/rand/v2"
 	"net"
+	"sync"
 	"time"
 
 	"github.com/go-ldap/ldap/v3"
@@ -38,13 +41,27 @@ const (
 	ScopeSub
 )
 
+// Cursor table defaults.
+const (
+	DefaultMaxCursors    = 32
+	DefaultCursorIdleTTL = 60 * time.Second
+)
+
 // Errors returned to callers. Detail stays in logs.
 var (
 	ErrUnavailable    = errors.New("ldapconn: directory unavailable")
 	ErrBindFailed     = errors.New("ldapconn: service account bind failed")
 	ErrSearchFailed   = errors.New("ldapconn: search failed")
 	ErrResultTooLarge = errors.New("ldapconn: result exceeds limits")
-	ErrInvalidCookie  = errors.New("ldapconn: invalid paging cookie")
+	// ErrCursorExpired: the cursor is unknown, idle past its TTL, or its
+	// connection was closed. The caller restarts the search.
+	ErrCursorExpired = errors.New("ldapconn: paging cursor expired")
+	// ErrCursorMismatch: the cursor belongs to a different query.
+	ErrCursorMismatch = errors.New("ldapconn: paging cursor does not match the query")
+	// ErrCursorBusy: another request is reading the same cursor.
+	ErrCursorBusy = errors.New("ldapconn: paging cursor is in use")
+	// ErrTooManyCursors: the cursor table is full; retry later.
+	ErrTooManyCursors = errors.New("ldapconn: too many open paged searches")
 )
 
 // SearchRequest is one page of a paged search.
@@ -54,9 +71,10 @@ type SearchRequest struct {
 	Filter     string
 	Attributes []string
 	PageSize   uint32
-	// Cookie is the opaque RFC 2696 cookie from the previous page (nil for
-	// the first page).
-	Cookie []byte
+	// Cursor is the opaque bridge cursor from the previous page ("" for the
+	// first page). It is valid only with the same BaseDN, Scope, Filter,
+	// Attributes and PageSize.
+	Cursor string
 	// MaxEntries and MaxBytes bound the page; exceeding either returns
 	// ErrResultTooLarge.
 	MaxEntries int
@@ -75,11 +93,11 @@ type Entry struct {
 	Attributes []Attribute
 }
 
-// SearchResult is one page of results plus the cookie for the next page
-// (empty when the search is complete).
+// SearchResult is one page of results plus the cursor for the next page
+// ("" when the search is complete).
 type SearchResult struct {
 	Entries []Entry
-	Cookie  []byte
+	Cursor  string
 }
 
 // Directory is the set of LDAP operations the bridge handlers use.
@@ -88,6 +106,9 @@ type Directory interface {
 	Ping(ctx context.Context) error
 	// Search binds with the service account and returns one page.
 	Search(ctx context.Context, req SearchRequest) (*SearchResult, error)
+	// Close closes every open paged search and its connection. Later
+	// continuations fail with ErrCursorExpired.
+	Close() error
 }
 
 // Config configures Client.
@@ -107,16 +128,26 @@ type Config struct {
 	OperationTimeout time.Duration
 	// ConnectAttempts bounds reconnects on network failure (default 3).
 	ConnectAttempts int
-	Logger          *slog.Logger
+	// MaxCursors bounds open paged searches (default 32).
+	MaxCursors int
+	// CursorIdleTTL closes a paged search unused for this long (default 60 s).
+	CursorIdleTTL time.Duration
+	Logger        *slog.Logger
 }
 
-// Client implements Directory with one connection per call.
+// Client implements Directory.
 type Client struct {
-	cfg Config
-	log *slog.Logger
+	cfg     Config
+	log     *slog.Logger
+	cursors *cursorTable
+
+	stopJanitor chan struct{}
+	janitor     sync.WaitGroup
+	closeOnce   sync.Once
 }
 
-// New validates cfg and returns a Client. It does not connect.
+// New validates cfg and returns a Client. It does not connect. It starts a
+// background sweeper for idle cursors; call Close to stop it.
 func New(cfg Config) (*Client, error) {
 	if cfg.Mode != ModeLDAPS && cfg.Mode != ModeStartTLS {
 		return nil, errors.New("ldapconn: mode must be ldaps or starttls")
@@ -133,11 +164,54 @@ func New(cfg Config) (*Client, error) {
 	if cfg.ConnectAttempts <= 0 {
 		cfg.ConnectAttempts = 3
 	}
+	if cfg.MaxCursors <= 0 {
+		cfg.MaxCursors = DefaultMaxCursors
+	}
+	if cfg.CursorIdleTTL <= 0 {
+		cfg.CursorIdleTTL = DefaultCursorIdleTTL
+	}
 	log := cfg.Logger
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
 	}
-	return &Client{cfg: cfg, log: log}, nil
+	c := &Client{
+		cfg:         cfg,
+		log:         log,
+		cursors:     newCursorTable(cfg.MaxCursors, cfg.CursorIdleTTL, time.Now),
+		stopJanitor: make(chan struct{}),
+	}
+	c.janitor.Add(1)
+	go c.sweepLoop()
+	return c, nil
+}
+
+// Close implements Directory. It is safe to call more than once.
+func (c *Client) Close() error {
+	c.closeOnce.Do(func() {
+		close(c.stopJanitor)
+		c.janitor.Wait()
+		if n := c.cursors.closeAll(); n > 0 {
+			c.log.Info("bridge_cursors_closed", "count", n)
+		}
+	})
+	return nil
+}
+
+func (c *Client) sweepLoop() {
+	defer c.janitor.Done()
+	interval := max(c.cfg.CursorIdleTTL/2, 10*time.Millisecond)
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-c.stopJanitor:
+			return
+		case <-ticker.C:
+			if n := c.cursors.sweep(); n > 0 {
+				c.log.Info("bridge_cursors_expired", "count", n)
+			}
+		}
+	}
 }
 
 func (c *Client) tlsConfig() *tls.Config {
@@ -226,41 +300,50 @@ func (c *Client) connectOnce(ctx context.Context) (*ldap.Conn, error) {
 	}
 }
 
-// open connects and binds with the service account. Bind failures are not
-// retried: retrying a rejected password can lock the service account.
-func (c *Client) open(ctx context.Context) (*ldap.Conn, func(), error) {
+// open connects and binds with the service account. ctx bounds only the
+// connect and bind; the returned connection outlives it and the caller must
+// close it. Bind failures are not retried: retrying a rejected password can
+// lock the service account.
+func (c *Client) open(ctx context.Context) (*ldap.Conn, error) {
 	conn, err := c.connect(ctx)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
-	closeFn := func() {
-		stop()
+	bindErr := conn.Bind(c.cfg.BindDN, c.cfg.BindPassword)
+	if !stop() {
 		_ = conn.Close()
+		return nil, fmt.Errorf("%w: %w", ErrUnavailable, ctx.Err())
 	}
-	if err := conn.Bind(c.cfg.BindDN, c.cfg.BindPassword); err != nil {
-		closeFn()
-		code := ldapResultCode(err)
+	if bindErr != nil {
+		_ = conn.Close()
+		code := ldapResultCode(bindErr)
 		c.log.Warn("bridge_ldap_bind_failed", "ldap_result_code", code)
 		if code == ldap.LDAPResultInvalidCredentials || code == ldap.LDAPResultInappropriateAuthentication {
-			return nil, nil, ErrBindFailed
+			return nil, ErrBindFailed
 		}
-		return nil, nil, fmt.Errorf("%w: bind: %w", ErrUnavailable, err)
+		return nil, fmt.Errorf("%w: bind: %w", ErrUnavailable, bindErr)
 	}
-	return conn, closeFn, nil
+	return conn, nil
+}
+
+func (c *Client) connectBudget() time.Duration {
+	return c.cfg.DialTimeout + c.cfg.TLSTimeout + c.cfg.OperationTimeout
 }
 
 // Ping implements Directory.
 func (c *Client) Ping(ctx context.Context) error {
-	ctx, cancel := context.WithTimeout(ctx, c.cfg.DialTimeout+c.cfg.TLSTimeout+2*c.cfg.OperationTimeout)
+	ctx, cancel := context.WithTimeout(ctx, c.connectBudget()+c.cfg.OperationTimeout)
 	defer cancel()
-	conn, closeFn, err := c.open(ctx)
+	conn, err := c.open(ctx)
 	if err != nil {
 		return err
 	}
-	defer closeFn()
+	defer conn.Close()
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
 	req := ldap.NewSearchRequest("", ldap.ScopeBaseObject, ldap.NeverDerefAliases, 1,
-		int(c.cfg.OperationTimeout/time.Second), false, "(objectClass=*)", []string{"supportedLDAPVersion"}, nil)
+		max(1, int(c.cfg.OperationTimeout/time.Second)), false, "(objectClass=*)", []string{"supportedLDAPVersion"}, nil)
 	if _, err := conn.Search(req); err != nil {
 		c.log.Warn("bridge_ldap_rootdse_failed", "ldap_result_code", ldapResultCode(err))
 		return fmt.Errorf("%w: rootDSE: %w", ErrUnavailable, err)
@@ -268,18 +351,68 @@ func (c *Client) Ping(ctx context.Context) error {
 	return nil
 }
 
-// Search implements Directory.
+// Search implements Directory. Without a cursor it opens a connection and
+// reads the first page; if the server reports more pages the connection is
+// kept behind a new cursor. With a cursor it reads the next page on that
+// cursor's connection. The connection is closed after the last page and on
+// any error.
 func (c *Client) Search(ctx context.Context, req SearchRequest) (*SearchResult, error) {
-	if len(req.Cookie) > MaxCookieBytes {
-		return nil, ErrInvalidCookie
+	if req.Cursor != "" {
+		return c.continueSearch(ctx, req)
 	}
-	ctx, cancel := context.WithTimeout(ctx, c.cfg.DialTimeout+c.cfg.TLSTimeout+2*c.cfg.OperationTimeout)
+	ctx, cancel := context.WithTimeout(ctx, c.connectBudget()+c.cfg.OperationTimeout)
 	defer cancel()
-	conn, closeFn, err := c.open(ctx)
+	conn, err := c.open(ctx)
 	if err != nil {
 		return nil, err
 	}
-	defer closeFn()
+	res, cookie, err := c.page(ctx, conn, req, nil)
+	if err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	if len(cookie) == 0 {
+		_ = conn.Close()
+		return res, nil
+	}
+	id, err := c.cursors.add(conn, fingerprint(req), cookie)
+	if err != nil {
+		_ = conn.Close()
+		c.log.Warn("bridge_cursor_refused", "error_kind", cursorErrKind(err))
+		return nil, err
+	}
+	res.Cursor = id
+	return res, nil
+}
+
+func (c *Client) continueSearch(ctx context.Context, req SearchRequest) (*SearchResult, error) {
+	e, err := c.cursors.acquire(req.Cursor, fingerprint(req))
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, c.cfg.OperationTimeout+time.Second)
+	defer cancel()
+	res, cookie, err := c.page(ctx, e.conn, req, e.cookie)
+	if err != nil {
+		c.cursors.drop(req.Cursor, e)
+		return nil, err
+	}
+	if len(cookie) == 0 {
+		c.cursors.drop(req.Cursor, e)
+		return res, nil
+	}
+	if err := c.cursors.release(req.Cursor, e, cookie); err != nil {
+		return nil, err
+	}
+	res.Cursor = req.Cursor
+	return res, nil
+}
+
+// page reads one page on conn. It returns the server's paging cookie (empty
+// when the search is complete). Cancelling ctx closes conn.
+func (c *Client) page(ctx context.Context, conn *ldap.Conn, req SearchRequest, cookie []byte) (*SearchResult, []byte, error) {
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
 
 	scope := ldap.ScopeWholeSubtree
 	switch req.Scope {
@@ -289,7 +422,7 @@ func (c *Client) Search(ctx context.Context, req SearchRequest) (*SearchResult, 
 		scope = ldap.ScopeSingleLevel
 	}
 	paging := ldap.NewControlPaging(req.PageSize)
-	paging.SetCookie(req.Cookie)
+	paging.SetCookie(cookie)
 	sr := ldap.NewSearchRequest(req.BaseDN, scope, ldap.NeverDerefAliases, 0,
 		max(1, int(c.cfg.OperationTimeout/time.Second)), false, req.Filter, req.Attributes,
 		[]ldap.Control{paging})
@@ -313,7 +446,7 @@ func (c *Client) Search(ctx context.Context, req SearchRequest) (*SearchResult, 
 			}
 			out.Entries = append(out.Entries, entry)
 			if (req.MaxEntries > 0 && len(out.Entries) > req.MaxEntries) || (req.MaxBytes > 0 && size > req.MaxBytes) {
-				return nil, ErrResultTooLarge
+				return nil, nil, ErrResultTooLarge
 			}
 		}
 		if ctrls := resp.Controls(); len(ctrls) > 0 {
@@ -323,22 +456,20 @@ func (c *Client) Search(ctx context.Context, req SearchRequest) (*SearchResult, 
 	if err := resp.Err(); err != nil {
 		c.log.Warn("bridge_ldap_search_failed", "ldap_result_code", ldapResultCode(err))
 		if ldapResultCode(err) == ldap.LDAPResultSizeLimitExceeded {
-			return nil, ErrResultTooLarge
+			return nil, nil, ErrResultTooLarge
 		}
-		return nil, fmt.Errorf("%w: %w", ErrSearchFailed, err)
+		return nil, nil, fmt.Errorf("%w: %w", ErrSearchFailed, err)
 	}
 	if err := opCtx.Err(); err != nil {
 		c.log.Warn("bridge_ldap_search_timeout")
-		return nil, fmt.Errorf("%w: %w", ErrSearchFailed, err)
+		return nil, nil, fmt.Errorf("%w: %w", ErrSearchFailed, err)
 	}
+	var next []byte
 	if p, ok := ldap.FindControl(controls, ldap.ControlTypePaging).(*ldap.ControlPaging); ok && len(p.Cookie) > 0 {
-		out.Cookie = append([]byte(nil), p.Cookie...)
+		next = append([]byte(nil), p.Cookie...)
 	}
-	return out, nil
+	return out, next, nil
 }
-
-// MaxCookieBytes caps the paging cookie accepted from callers.
-const MaxCookieBytes = 4096
 
 func ldapResultCode(err error) uint16 {
 	var le *ldap.Error
@@ -348,17 +479,13 @@ func ldapResultCode(err error) uint16 {
 	return 0
 }
 
-// EncodeCookie returns the opaque wire form of a paging cookie.
-func EncodeCookie(b []byte) string { return base64.StdEncoding.EncodeToString(b) }
-
-// DecodeCookie parses the opaque wire form of a paging cookie.
-func DecodeCookie(s string) ([]byte, error) {
-	if len(s) > base64.StdEncoding.EncodedLen(MaxCookieBytes) {
-		return nil, ErrInvalidCookie
+func cursorErrKind(err error) string {
+	switch {
+	case errors.Is(err, ErrTooManyCursors):
+		return "too_many_cursors"
+	case errors.Is(err, ErrCursorExpired):
+		return "cursor_expired"
+	default:
+		return "other"
 	}
-	b, err := base64.StdEncoding.DecodeString(s)
-	if err != nil || len(b) == 0 {
-		return nil, ErrInvalidCookie
-	}
-	return b, nil
 }

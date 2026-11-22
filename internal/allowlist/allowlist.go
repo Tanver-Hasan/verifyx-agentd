@@ -23,7 +23,18 @@ type Route struct {
 	Allow               Allow    `json:"allow"`
 	RequiredGrantScopes []string `json:"required_grant_scopes"`
 	VpcType             string   `json:"vpc_type"`
+	// Kind is KindAgent (reached by AI agents through the gateway) or
+	// KindFirstParty (reached only by the tenant Worker's own code, such as
+	// the directory bridge). A route without a kind, from a control plane
+	// that predates it, is an agent route.
+	Kind string `json:"kind"`
 }
+
+// Route kinds.
+const (
+	KindAgent      = "agent"
+	KindFirstParty = "first_party"
+)
 
 // Allow optionally restricts paths and methods on a route.
 type Allow struct {
@@ -176,6 +187,13 @@ func index(routes []Route) (map[string]Route, error) {
 		}
 		if _, dup := next[r.RouteName]; dup {
 			return nil, fmt.Errorf("route %q is declared twice", r.RouteName)
+		}
+		switch r.Kind {
+		case "":
+			r.Kind = KindAgent
+		case KindAgent, KindFirstParty:
+		default:
+			return nil, fmt.Errorf("route %q has unknown kind %q", r.RouteName, r.Kind)
 		}
 		next[r.RouteName] = r
 	}

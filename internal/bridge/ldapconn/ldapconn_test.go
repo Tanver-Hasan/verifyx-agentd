@@ -10,8 +10,11 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"errors"
+	"fmt"
 	"math/big"
 	"net"
+	"runtime"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -100,10 +103,52 @@ type fakeLDAP struct {
 	entries    []*ber.Packet
 	cookie     []byte
 
+	// pages, when set, serves a multi-page search the way Active Directory
+	// does: each page's cookie is valid only on the connection that issued
+	// it, and a cookie from another connection is refused.
+	pages [][]*ber.Packet
+
 	mu       sync.Mutex
 	accepts  int
+	open     int      // connections currently being served
 	received []uint64 // application tags of requests
 	paging   [][]byte // cookies received
+	searches []searchRec
+}
+
+type searchRec struct {
+	conn   int
+	cookie string
+}
+
+func (f *fakeLDAP) openConns() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.open
+}
+
+func (f *fakeLDAP) searchLog() []searchRec {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]searchRec(nil), f.searches...)
+}
+
+func (f *fakeLDAP) acceptCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.accepts
+}
+
+// waitFor polls cond for up to 3 s.
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 }
 
 func (f *fakeLDAP) addr() string { return f.ln.Addr().String() }
@@ -125,8 +170,17 @@ func startFake(t *testing.T, f *fakeLDAP) {
 			}
 			f.mu.Lock()
 			f.accepts++
+			f.open++
+			connID := f.accepts
 			f.mu.Unlock()
-			go f.serve(c)
+			go func() {
+				defer func() {
+					f.mu.Lock()
+					f.open--
+					f.mu.Unlock()
+				}()
+				f.serve(c, connID)
+			}()
 		}
 	}()
 }
@@ -137,9 +191,10 @@ func (f *fakeLDAP) record(tag uint64) {
 	f.received = append(f.received, tag)
 }
 
-func (f *fakeLDAP) serve(c net.Conn) {
+func (f *fakeLDAP) serve(c net.Conn, connID int) {
 	defer c.Close()
 	_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+	issued := map[string]int{} // cookies this connection issued -> page index
 	var conn net.Conn = c
 	if !f.startTLS {
 		tc := tls.Server(c, f.tlsCfg)
@@ -174,7 +229,36 @@ func (f *fakeLDAP) serve(c net.Conn) {
 		case ldap.ApplicationBindRequest:
 			_, _ = conn.Write(result(id, ldap.ApplicationBindResponse, f.bindResult).Bytes())
 		case ldap.ApplicationSearchRequest:
-			f.recordPaging(p)
+			cookie := f.recordPaging(p, connID)
+			if f.pages != nil {
+				idx := 0
+				if len(cookie) > 0 {
+					i, ok := issued[string(cookie)]
+					if !ok {
+						// AD: a paging cookie from another connection is invalid.
+						_, _ = conn.Write(result(id, ldap.ApplicationSearchResultDone, ldap.LDAPResultUnwillingToPerform).Bytes())
+						continue
+					}
+					delete(issued, string(cookie))
+					idx = i
+				}
+				for _, e := range f.pages[idx] {
+					msg := envelope(id)
+					msg.AppendChild(e)
+					_, _ = conn.Write(msg.Bytes())
+				}
+				var next []byte
+				if idx+1 < len(f.pages) {
+					next = fmt.Appendf(nil, "conn%d-page%d", connID, idx+1)
+					issued[string(next)] = idx + 1
+				}
+				done := result(id, ldap.ApplicationSearchResultDone, 0)
+				ctrls := ber.Encode(ber.ClassContext, ber.TypeConstructed, 0, nil, "Controls")
+				ctrls.AppendChild((&ldap.ControlPaging{Cookie: next}).Encode())
+				done.AppendChild(ctrls)
+				_, _ = conn.Write(done.Bytes())
+				continue
+			}
 			for _, e := range f.entries {
 				msg := envelope(id)
 				msg.AppendChild(e)
@@ -191,9 +275,9 @@ func (f *fakeLDAP) serve(c net.Conn) {
 	}
 }
 
-func (f *fakeLDAP) recordPaging(p *ber.Packet) {
+func (f *fakeLDAP) recordPaging(p *ber.Packet, connID int) []byte {
 	if len(p.Children) < 3 {
-		return
+		return nil
 	}
 	ctrls := make([]ldap.Control, 0)
 	for _, c := range p.Children[2].Children {
@@ -201,11 +285,15 @@ func (f *fakeLDAP) recordPaging(p *ber.Packet) {
 			ctrls = append(ctrls, dc)
 		}
 	}
-	if pc, ok := ldap.FindControl(ctrls, ldap.ControlTypePaging).(*ldap.ControlPaging); ok {
-		f.mu.Lock()
-		f.paging = append(f.paging, pc.Cookie)
-		f.mu.Unlock()
+	pc, ok := ldap.FindControl(ctrls, ldap.ControlTypePaging).(*ldap.ControlPaging)
+	if !ok {
+		return nil
 	}
+	f.mu.Lock()
+	f.paging = append(f.paging, pc.Cookie)
+	f.searches = append(f.searches, searchRec{conn: connID, cookie: string(pc.Cookie)})
+	f.mu.Unlock()
+	return pc.Cookie
 }
 
 func envelope(id int64) *ber.Packet {
@@ -244,21 +332,24 @@ func entry(dn string, attrs map[string][][]byte) *ber.Packet {
 
 func client(t *testing.T, addr, mode string, roots *x509.CertPool) *Client {
 	t.Helper()
-	c, err := New(Config{
-		Address:          addr,
-		Mode:             mode,
-		ServerName:       "127.0.0.1",
-		RootCAs:          roots,
-		BindDN:           "CN=svc,DC=example,DC=com",
-		BindPassword:     "s3cret",
-		DialTimeout:      2 * time.Second,
-		TLSTimeout:       2 * time.Second,
-		OperationTimeout: 2 * time.Second,
-		ConnectAttempts:  2,
-	})
+	return clientWith(t, Config{Address: addr, Mode: mode, RootCAs: roots})
+}
+
+// clientWith fills test defaults into cfg and closes the client at cleanup.
+func clientWith(t *testing.T, cfg Config) *Client {
+	t.Helper()
+	cfg.ServerName = "127.0.0.1"
+	cfg.BindDN = "CN=svc,DC=example,DC=com"
+	cfg.BindPassword = "s3cret"
+	cfg.DialTimeout = 2 * time.Second
+	cfg.TLSTimeout = 2 * time.Second
+	cfg.OperationTimeout = 2 * time.Second
+	cfg.ConnectAttempts = 2
+	c, err := New(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = c.Close() })
 	return c
 }
 
@@ -358,19 +449,20 @@ func TestStartTLSThenBindAndSearch(t *testing.T) {
 	}
 	res, err := c.Search(context.Background(), SearchRequest{
 		BaseDN: "DC=example,DC=com", Scope: ScopeSub, Filter: "(mail=*)",
-		Attributes: []string{"mail", "objectGUID"}, PageSize: 10, Cookie: []byte("prev"),
+		Attributes: []string{"mail", "objectGUID"}, PageSize: 10,
 		MaxEntries: 10, MaxBytes: 1 << 20,
 	})
 	if err != nil {
 		t.Fatalf("Search: %v", err)
 	}
-	if len(res.Entries) != 1 || string(res.Cookie) != "next-page" {
+	// The server's cookie stays inside the bridge; the caller gets a cursor.
+	if len(res.Entries) != 1 || !ValidCursor(res.Cursor) || strings.Contains(res.Cursor, "next-page") {
 		t.Fatalf("unexpected result: %+v", res)
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if len(f.paging) != 1 || string(f.paging[0]) != "prev" {
-		t.Fatalf("paging cookie not sent: %q", f.paging)
+	if len(f.paging) != 1 || len(f.paging[0]) != 0 {
+		t.Fatalf("first page must send an empty paging cookie: %q", f.paging)
 	}
 	if f.received[0] != ldap.ApplicationExtendedRequest {
 		t.Fatalf("first operation was %d, not StartTLS", f.received[0])
@@ -417,15 +509,246 @@ func TestNewRejectsEmptyPassword(t *testing.T) {
 	}
 }
 
-func TestCookieCodec(t *testing.T) {
-	enc := EncodeCookie([]byte{0, 1, 2, 0xff})
-	dec, err := DecodeCookie(enc)
-	if err != nil || !bytes.Equal(dec, []byte{0, 1, 2, 0xff}) {
-		t.Fatalf("round trip failed: %v %v", dec, err)
+func TestValidCursor(t *testing.T) {
+	id := newCursorID()
+	if !ValidCursor(id) || len(id) != 22 {
+		t.Fatalf("generated cursor %q not valid", id)
 	}
-	for _, bad := range []string{"!!!", string(bytes.Repeat([]byte("A"), 8000))} {
-		if _, err := DecodeCookie(bad); err == nil {
-			t.Fatalf("accepted %q", bad[:3])
+	if newCursorID() == id {
+		t.Fatal("cursor ids repeat")
+	}
+	for _, bad := range []string{"", "!!!", "AAAA", "AAAAAAAAAAAAAAAAAAAAAA==", string(bytes.Repeat([]byte("A"), 8000)), "AAAAAAAAAAAAAAAAAAAA+/"} {
+		if ValidCursor(bad) {
+			t.Fatalf("accepted %q", bad)
 		}
 	}
+}
+
+// pagedFixture serves three one-entry pages AD-style.
+func pagedFixture(t *testing.T) (*fakeLDAP, *x509.CertPool) {
+	t.Helper()
+	server := newPKI(t)
+	f := &fakeLDAP{
+		tlsCfg: &tls.Config{Certificates: []tls.Certificate{server.leaf}},
+		pages: [][]*ber.Packet{
+			{entry("CN=a,DC=example,DC=com", nil)},
+			{entry("CN=b,DC=example,DC=com", nil)},
+			{entry("CN=c,DC=example,DC=com", nil)},
+		},
+	}
+	startFake(t, f)
+	return f, server.caPool
+}
+
+func pagedRequest() SearchRequest {
+	return SearchRequest{
+		BaseDN: "DC=example,DC=com", Scope: ScopeSub, Filter: "(cn=*)",
+		Attributes: []string{"cn"}, PageSize: 1, MaxEntries: 1, MaxBytes: 1 << 20,
+	}
+}
+
+func TestPagedSearchContinuesOnSameConnection(t *testing.T) {
+	f, roots := pagedFixture(t)
+	c := client(t, f.addr(), ModeLDAPS, roots)
+	req := pagedRequest()
+	var dns []string
+	for page := 1; ; page++ {
+		res, err := c.Search(context.Background(), req)
+		if err != nil {
+			t.Fatalf("page %d: %v", page, err)
+		}
+		for _, e := range res.Entries {
+			dns = append(dns, e.DN)
+		}
+		if res.Cursor == "" {
+			break
+		}
+		if !ValidCursor(res.Cursor) {
+			t.Fatalf("page %d: cursor %q is not an opaque bridge cursor", page, res.Cursor)
+		}
+		if page > 3 {
+			t.Fatal("paging did not terminate")
+		}
+		req.Cursor = res.Cursor
+	}
+	if strings.Join(dns, ";") != "CN=a,DC=example,DC=com;CN=b,DC=example,DC=com;CN=c,DC=example,DC=com" {
+		t.Fatalf("entries = %v", dns)
+	}
+	log := f.searchLog()
+	if len(log) != 3 {
+		t.Fatalf("searches = %+v", log)
+	}
+	for i, s := range log {
+		if s.conn != log[0].conn {
+			t.Fatalf("page %d was requested on connection %d, page 1 on %d", i+1, s.conn, log[0].conn)
+		}
+	}
+	if log[1].cookie != fmt.Sprintf("conn%d-page1", log[0].conn) || log[2].cookie != fmt.Sprintf("conn%d-page2", log[0].conn) {
+		t.Fatalf("cookies = %+v", log)
+	}
+	if f.acceptCount() != 1 {
+		t.Fatalf("connections opened = %d, want 1", f.acceptCount())
+	}
+	// The connection is closed as soon as the last page is delivered.
+	if c.cursors.open() != 0 {
+		t.Fatalf("open cursors = %d after the last page", c.cursors.open())
+	}
+	waitFor(t, "LDAP connection closed after the last page", func() bool { return f.openConns() == 0 })
+}
+
+func TestCursorIsBoundToItsQuery(t *testing.T) {
+	f, roots := pagedFixture(t)
+	c := client(t, f.addr(), ModeLDAPS, roots)
+	req := pagedRequest()
+	res, err := c.Search(context.Background(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, mutate := range map[string]func(*SearchRequest){
+		"base dn":    func(r *SearchRequest) { r.BaseDN = "OU=x,DC=example,DC=com" },
+		"scope":      func(r *SearchRequest) { r.Scope = ScopeOne },
+		"filter":     func(r *SearchRequest) { r.Filter = "(mail=*)" },
+		"attributes": func(r *SearchRequest) { r.Attributes = []string{"cn", "mail"} },
+		"page size":  func(r *SearchRequest) { r.PageSize = 2 },
+	} {
+		other := pagedRequest()
+		mutate(&other)
+		other.Cursor = res.Cursor
+		if _, err := c.Search(context.Background(), other); !errors.Is(err, ErrCursorMismatch) {
+			t.Fatalf("%s: expected ErrCursorMismatch, got %v", name, err)
+		}
+	}
+	// The rightful owner can still continue.
+	req.Cursor = res.Cursor
+	if _, err := c.Search(context.Background(), req); err != nil {
+		t.Fatalf("continuation after mismatches: %v", err)
+	}
+}
+
+func TestExpiredAndUnknownCursorsFailCleanly(t *testing.T) {
+	f, roots := pagedFixture(t)
+	c := clientWith(t, Config{Address: f.addr(), Mode: ModeLDAPS, RootCAs: roots, CursorIdleTTL: 50 * time.Millisecond})
+	req := pagedRequest()
+	res, err := c.Search(context.Background(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The sweeper closes the idle connection without any further request.
+	waitFor(t, "idle cursor connection closed", func() bool { return f.openConns() == 0 && c.cursors.open() == 0 })
+	req.Cursor = res.Cursor
+	if _, err := c.Search(context.Background(), req); !errors.Is(err, ErrCursorExpired) {
+		t.Fatalf("expired cursor: got %v", err)
+	}
+	accepts := f.acceptCount()
+	req.Cursor = newCursorID()
+	if _, err := c.Search(context.Background(), req); !errors.Is(err, ErrCursorExpired) {
+		t.Fatalf("unknown cursor: got %v", err)
+	}
+	if f.acceptCount() != accepts {
+		t.Fatal("an unknown cursor opened a directory connection")
+	}
+}
+
+func TestCursorTableFullRefusesNewPagedSearch(t *testing.T) {
+	f, roots := pagedFixture(t)
+	c := clientWith(t, Config{Address: f.addr(), Mode: ModeLDAPS, RootCAs: roots, MaxCursors: 1})
+	first, err := c.Search(context.Background(), pagedRequest())
+	if err != nil || first.Cursor == "" {
+		t.Fatalf("first: %+v %v", first, err)
+	}
+	if _, err := c.Search(context.Background(), pagedRequest()); !errors.Is(err, ErrTooManyCursors) {
+		t.Fatalf("second: expected ErrTooManyCursors, got %v", err)
+	}
+	// The refused search's connection is closed; the first cursor survives.
+	waitFor(t, "refused connection closed", func() bool { return f.openConns() == 1 })
+	req := pagedRequest()
+	req.Cursor = first.Cursor
+	if _, err := c.Search(context.Background(), req); err != nil {
+		t.Fatalf("first cursor evicted: %v", err)
+	}
+}
+
+func TestConcurrentUseOfOneCursorIsRejected(t *testing.T) {
+	f, roots := pagedFixture(t)
+	c := client(t, f.addr(), ModeLDAPS, roots)
+	req := pagedRequest()
+	res, err := c.Search(context.Background(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Cursor = res.Cursor
+	// Hold the cursor as an in-flight request would.
+	e, err := c.cursors.acquire(req.Cursor, fingerprint(req))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Search(context.Background(), req); !errors.Is(err, ErrCursorBusy) {
+		t.Fatalf("expected ErrCursorBusy, got %v", err)
+	}
+	if err := c.cursors.release(req.Cursor, e, e.cookie); err != nil {
+		t.Fatal(err)
+	}
+	// Racing continuations: each either reads the next page or is told the
+	// cursor is busy (or, after another goroutine read the last page,
+	// expired); none corrupts the table.
+	var wg sync.WaitGroup
+	errs := make(chan error, 8)
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := c.Search(context.Background(), req)
+			errs <- err
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	ok := 0
+	for err := range errs {
+		switch {
+		case err == nil:
+			ok++
+		case errors.Is(err, ErrCursorBusy), errors.Is(err, ErrCursorExpired):
+		default:
+			t.Fatalf("unexpected error: %v", err)
+		}
+	}
+	if ok == 0 {
+		t.Fatal("no continuation succeeded")
+	}
+}
+
+func TestCloseReleasesCursorsWithoutLeaks(t *testing.T) {
+	f, roots := pagedFixture(t)
+	baseline := runtime.NumGoroutine()
+	c, err := New(Config{
+		Address: f.addr(), Mode: ModeLDAPS, ServerName: "127.0.0.1", RootCAs: roots,
+		BindDN: "CN=svc,DC=example,DC=com", BindPassword: "s3cret",
+		DialTimeout: 2 * time.Second, TLSTimeout: 2 * time.Second, OperationTimeout: 2 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cursors []string
+	for range 3 {
+		res, err := c.Search(context.Background(), pagedRequest())
+		if err != nil {
+			t.Fatal(err)
+		}
+		cursors = append(cursors, res.Cursor)
+	}
+	if f.openConns() != 3 || c.cursors.open() != 3 {
+		t.Fatalf("open: server %d, cursors %d", f.openConns(), c.cursors.open())
+	}
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	_ = c.Close() // idempotent
+	waitFor(t, "LDAP connections closed", func() bool { return f.openConns() == 0 })
+	req := pagedRequest()
+	req.Cursor = cursors[0]
+	if _, err := c.Search(context.Background(), req); !errors.Is(err, ErrCursorExpired) {
+		t.Fatalf("continuation after Close: got %v", err)
+	}
+	waitFor(t, "goroutines back to baseline", func() bool { return runtime.NumGoroutine() <= baseline })
 }

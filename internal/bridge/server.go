@@ -143,6 +143,7 @@ func (s *Server) ServeListener(ctx context.Context, ln net.Listener) error {
 	s.log.Info("bridge_listening", "listen", addr.String(), "ldap_tls", s.cfg.LDAP.tlsMode)
 	select {
 	case err := <-errCh:
+		s.closeDirectory()
 		if errors.Is(err, http.ErrServerClosed) {
 			return nil
 		}
@@ -150,9 +151,25 @@ func (s *Server) ServeListener(ctx context.Context, ln net.Listener) error {
 	case <-ctx.Done():
 		shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), shutdownTimeout)
 		defer cancel()
+		// Stop accepting and drain in-flight requests first, then close the
+		// open paged searches and their LDAP connections.
 		err := srv.Shutdown(shutdownCtx)
+		s.closeDirectory()
 		s.log.Info("bridge_stopped")
 		return err
+	}
+}
+
+// Close closes the bridge's directory client: every open paged search and
+// its LDAP connection. Serve calls it on shutdown; it is safe to call again.
+func (s *Server) Close() error {
+	s.closeDirectory()
+	return nil
+}
+
+func (s *Server) closeDirectory() {
+	if err := s.dir.Close(); err != nil {
+		s.log.Warn("bridge_directory_close_failed", "error", err.Error())
 	}
 }
 
@@ -275,8 +292,14 @@ func errorKind(err error) string {
 		return "bind_failed"
 	case errors.Is(err, ldapconn.ErrResultTooLarge):
 		return "result_too_large"
-	case errors.Is(err, ldapconn.ErrInvalidCookie):
-		return "invalid_cookie"
+	case errors.Is(err, ldapconn.ErrCursorExpired):
+		return "cursor_expired"
+	case errors.Is(err, ldapconn.ErrCursorMismatch):
+		return "cursor_mismatch"
+	case errors.Is(err, ldapconn.ErrCursorBusy):
+		return "cursor_busy"
+	case errors.Is(err, ldapconn.ErrTooManyCursors):
+		return "too_many_cursors"
 	case errors.Is(err, ldapconn.ErrSearchFailed):
 		return "search_failed"
 	case errors.Is(err, ldapconn.ErrUnavailable):

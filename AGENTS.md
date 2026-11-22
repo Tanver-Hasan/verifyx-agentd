@@ -19,9 +19,9 @@ Customer-network connector daemon (Go). It wraps a pinned `cloudflared`, enrolls
 - `cmd/verifyx-agentd` — CLI: `enroll`, `run`, `doctor`, `version`. `version` is a `var` so the release can set it with `-ldflags -X main.version=<semver>`; keep it a `var`.
 - `internal/config` — state file (tunnel token, agent credential).
 - `internal/enroll` — enrollment with the control plane.
-- `internal/supervisor` — runs `cloudflared tunnel run` with the token in the environment only.
+- `internal/supervisor` — runs `cloudflared tunnel run` with the token in the environment only. The child gets an explicit allow-list of environment variables (`childEnv`), never the agent's whole environment; add a name there only if cloudflared needs it.
 - `internal/heartbeat` — heartbeat with version and route count. The control plane ignores unknown fields, so a new field needs a control-plane change first.
-- `internal/allowlist` — the route list the control plane issues. It empties (fail closed) on an invalid response or a 401/403/404, and keeps the last list on a network error, 5xx or 429.
+- `internal/allowlist` — the route list the control plane issues. It empties (fail closed) on an invalid response or a 401/403/404, and keeps the last list on a network error, 5xx or 429. Each route has a `kind`, `agent` or `first_party`; a missing kind is `agent`, and any other value invalidates the whole document.
 - `internal/doctor` — egress checks (UDP/TCP 7844, QUIC) and cloudflared version.
 - `internal/bridge` — directory bridge (below).
 
@@ -31,7 +31,9 @@ Optional loopback HTTP server (`GET /v1/health`, `POST /v1/search`) that turns a
 
 - Every request needs a `verifyx-bridge+jwt` token: ES256, verified with go-jose against the JWKS of the issuer pinned in the config. The claim profile is the doc comment in `internal/bridge/reqauth/reqauth.go`. It is a contract with the VerifyX service: do not change it without a matching change there.
 - LDAPS or StartTLS only. Bind failures are never retried.
-- Searches stay inside `ldap.base_dn` and the attribute allow-list; the filter is walked after compiling, not pattern-matched.
+- Searches stay inside `ldap.base_dn` and the attribute allow-list; the filter is walked after compiling, not pattern-matched. Requested attributes may carry only the AD range option (`member;range=0-1499`).
+- Paging: Active Directory ties a paging cookie to its connection, so a search with more pages keeps its LDAP connection open behind an opaque cursor (returned in the `cookie` field) in `internal/bridge/ldapconn/cursor.go`. The cursor is bound to the query, one request at a time, 60 s idle TTL, 32 open at most (a full table refuses new paged searches), and closed after the last page, on error and on shutdown.
+- `run` waits (bounded) for the bridge to shut down; a stop the operator asked for (SIGINT/SIGTERM) exits 0.
 - Not built yet: credential verification, sync, Kerberos, password handling.
 
 ## Known gaps

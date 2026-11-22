@@ -34,6 +34,20 @@ type fakeDir struct {
 	result  *ldapconn.SearchResult
 	err     error
 	calls   []ldapconn.SearchRequest
+	closed  int
+}
+
+func (d *fakeDir) Close() error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.closed++
+	return nil
+}
+
+func (d *fakeDir) closeCount() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.closed
 }
 
 func (d *fakeDir) Ping(context.Context) error {
@@ -259,7 +273,14 @@ func TestSearchRejections(t *testing.T) {
 		{"page size over cap", map[string]any{"scope": "sub", "filter": "(mail=*)", "page_size": 101}, "page_size_out_of_range"},
 		{"negative page size", map[string]any{"scope": "sub", "filter": "(mail=*)", "page_size": -1}, "page_size_out_of_range"},
 		{"unknown field", map[string]any{"scope": "sub", "filter": "(mail=*)", "size_limit": 0}, "malformed_json"},
-		{"bad cookie", map[string]any{"scope": "sub", "filter": "(mail=*)", "cookie": "%%%"}, "bad_cookie"},
+		{"bad cursor", map[string]any{"scope": "sub", "filter": "(mail=*)", "cookie": "%%%"}, "bad_cursor"},
+		{"raw ldap cookie as cursor", map[string]any{"scope": "sub", "filter": "(mail=*)", "cookie": "3q2+7w=="}, "bad_cursor"},
+		{"other attribute option", map[string]any{"scope": "sub", "filter": "(mail=*)", "attributes": []string{"userCertificate;binary"}}, "attribute_option_not_allowed"},
+		{"range option on allowed attribute with other option", map[string]any{"scope": "sub", "filter": "(mail=*)", "attributes": []string{"member;range=0-10;binary"}}, "attribute_option_not_allowed"},
+		{"inverted range", map[string]any{"scope": "sub", "filter": "(mail=*)", "attributes": []string{"member;range=10-5"}}, "attribute_option_not_allowed"},
+		{"non-numeric range", map[string]any{"scope": "sub", "filter": "(mail=*)", "attributes": []string{"member;range=a-*"}}, "attribute_option_not_allowed"},
+		{"range on attribute not allow-listed", map[string]any{"scope": "sub", "filter": "(mail=*)", "attributes": []string{"unicodePwd;range=0-*"}}, "attribute_not_allowed"},
+		{"range option in filter", map[string]any{"scope": "sub", "filter": "(member;range=0-1=x)"}, ""},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -281,7 +302,9 @@ func TestSearchRejections(t *testing.T) {
 	}
 }
 
-func TestSearchSuccessCookieRoundTripAndGUID(t *testing.T) {
+func TestSearchSuccessCursorRoundTripAndGUID(t *testing.T) {
+	prevCursor := "AAAAAAAAAAAAAAAAAAAAAA"
+	nextCursor := "_____________________w"
 	h := newHarness(t)
 	guid := []byte{0x33, 0x22, 0x11, 0x00, 0x55, 0x44, 0x77, 0x66, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff}
 	h.dir.result = &ldapconn.SearchResult{
@@ -295,7 +318,7 @@ func TestSearchSuccessCookieRoundTripAndGUID(t *testing.T) {
 				{Name: "sn", Values: [][]byte{[]byte("not requested")}},
 			},
 		}},
-		Cookie: []byte{0xde, 0xad, 0xbe, 0xef},
+		Cursor: nextCursor,
 	}
 	w := h.search(map[string]any{
 		"base_dn":    "ou=people,dc=CORP,dc=example",
@@ -303,13 +326,13 @@ func TestSearchSuccessCookieRoundTripAndGUID(t *testing.T) {
 		"filter":     "(&(objectClass=user)(memberOf:1.2.840.113556.1.4.1941:=CN=Staff,DC=corp,DC=example))",
 		"attributes": []string{"objectGUID", "MAIL", "member"},
 		"page_size":  50,
-		"cookie":     base64.StdEncoding.EncodeToString([]byte("prev-cookie")),
+		"cookie":     prevCursor,
 	})
 	if w.Code != http.StatusOK {
 		t.Fatalf("status = %d body=%s", w.Code, w.Body)
 	}
 	got := decode[searchResponseBody](t, w)
-	if got.Cookie != base64.StdEncoding.EncodeToString([]byte{0xde, 0xad, 0xbe, 0xef}) {
+	if got.Cookie != nextCursor {
 		t.Fatalf("cookie = %q", got.Cookie)
 	}
 	if len(got.Entries) != 1 {
@@ -332,7 +355,7 @@ func TestSearchSuccessCookieRoundTripAndGUID(t *testing.T) {
 		}
 	}
 	call := h.dir.calls[0]
-	if string(call.Cookie) != "prev-cookie" || call.PageSize != 50 || call.Scope != ldapconn.ScopeOne || call.MaxEntries != 50 {
+	if call.Cursor != prevCursor || call.PageSize != 50 || call.Scope != ldapconn.ScopeOne || call.MaxEntries != 50 {
 		t.Fatalf("directory call = %+v", call)
 	}
 	if strings.Join(call.Attributes, ",") != "objectGUID,mail,member" {
@@ -440,5 +463,96 @@ func TestServeAndShutdown(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("server did not shut down")
+	}
+}
+
+func TestSearchAcceptsRangedAttributeAndReturnsRangedName(t *testing.T) {
+	h := newHarness(t)
+	h.dir.result = &ldapconn.SearchResult{Entries: []ldapconn.Entry{{
+		DN: "CN=Staff,OU=Groups,DC=corp,DC=example",
+		Attributes: []ldapconn.Attribute{
+			{Name: "member;range=1500-*", Values: [][]byte{[]byte("CN=a"), []byte("CN=b")}},
+			{Name: "member;binary", Values: [][]byte{[]byte("dropped")}},
+			{Name: "unicodePwd;range=0-*", Values: [][]byte{[]byte("never")}},
+		},
+	}}}
+	w := h.search(map[string]any{
+		"scope": "base", "filter": "(objectClass=group)",
+		"base_dn":    "CN=Staff,OU=Groups,DC=corp,DC=example",
+		"attributes": []string{"Member;Range=1500-*", "cn"},
+	})
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d body=%s", w.Code, w.Body)
+	}
+	if got := h.dir.calls[0].Attributes; strings.Join(got, ",") != "member;range=1500-*,cn" {
+		t.Fatalf("attributes sent to LDAP = %v", got)
+	}
+	attrs := decode[searchResponseBody](t, w).Entries[0].Attributes
+	ranged, ok := attrs["member;range=1500-*"]
+	if !ok || len(ranged.Values) != 2 {
+		t.Fatalf("ranged member not returned under its ranged name: %v", attrs)
+	}
+	if len(attrs) != 1 {
+		t.Fatalf("unexpected attributes returned: %v", attrs)
+	}
+}
+
+func TestSplitAttribute(t *testing.T) {
+	for in, want := range map[string]string{
+		"member":                    "member|",
+		"member;range=0-1499":       "member|;range=0-1499",
+		"member;RANGE=1500-*":       "member|;range=1500-*",
+		"member;range=5-5":          "member|;range=5-5",
+		"member;range=0-4294967295": "member|;range=0-4294967295",
+	} {
+		base, opt, err := splitAttribute(in)
+		if err != nil || base+"|"+opt != want {
+			t.Fatalf("%s: got %q %q %v, want %s", in, base, opt, err, want)
+		}
+	}
+	for _, bad := range []string{"member;range=10-5", "member;range=-5", "member;range=1-", "member;range=01234567890-*", "member;lang-en", "member;range=0-1;x", "member;"} {
+		if _, _, err := splitAttribute(bad); err == nil {
+			t.Fatalf("%s accepted", bad)
+		}
+	}
+}
+
+func TestSearchCursorErrors(t *testing.T) {
+	for _, tc := range []struct {
+		err    error
+		status int
+		code   string
+	}{
+		{ldapconn.ErrCursorExpired, http.StatusGone, "cursor_expired"},
+		{ldapconn.ErrCursorMismatch, http.StatusBadRequest, "invalid_request"},
+		{ldapconn.ErrCursorBusy, http.StatusConflict, "cursor_busy"},
+		{ldapconn.ErrTooManyCursors, http.StatusServiceUnavailable, "too_many_cursors"},
+	} {
+		h := newHarness(t)
+		h.dir.err = tc.err
+		w := h.search(map[string]any{"scope": "sub", "filter": "(mail=*)", "cookie": "AAAAAAAAAAAAAAAAAAAAAA"})
+		if w.Code != tc.status || decode[errorBody](t, w).Error != tc.code {
+			t.Fatalf("%v: status=%d body=%s", tc.err, w.Code, w.Body)
+		}
+	}
+}
+
+func TestServeShutdownClosesDirectory(t *testing.T) {
+	h := newHarness(t)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- h.srv.ServeListener(ctx, ln) }()
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("server did not shut down")
+	}
+	if h.dir.closeCount() != 1 {
+		t.Fatalf("directory closed %d times on shutdown, want 1", h.dir.closeCount())
 	}
 }

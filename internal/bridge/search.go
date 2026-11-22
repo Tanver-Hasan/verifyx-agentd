@@ -9,6 +9,8 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"regexp"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -88,17 +90,22 @@ func (s *Server) handleSearch(ctx context.Context, w http.ResponseWriter, log *s
 		switch kind {
 		case "result_too_large":
 			writeError(w, http.StatusUnprocessableEntity, "result_too_large", reqID)
-		case "invalid_cookie":
+		case "cursor_expired":
+			// The caller restarts the search from the first page.
+			writeError(w, http.StatusGone, "cursor_expired", reqID)
+		case "cursor_mismatch":
 			writeError(w, http.StatusBadRequest, "invalid_request", reqID)
+		case "cursor_busy":
+			writeError(w, http.StatusConflict, "cursor_busy", reqID)
+		case "too_many_cursors":
+			w.Header().Set("Retry-After", "30")
+			writeError(w, http.StatusServiceUnavailable, "too_many_cursors", reqID)
 		default:
 			writeError(w, http.StatusBadGateway, "directory_unavailable", reqID)
 		}
 		return
 	}
-	out := searchResponseBody{Entries: make([]searchEntry, 0, len(res.Entries))}
-	if len(res.Cookie) > 0 {
-		out.Cookie = ldapconn.EncodeCookie(res.Cookie)
-	}
+	out := searchResponseBody{Entries: make([]searchEntry, 0, len(res.Entries)), Cookie: res.Cursor}
 	for _, e := range res.Entries {
 		out.Entries = append(out.Entries, s.formatEntry(e, attrs))
 	}
@@ -178,14 +185,21 @@ func (s *Server) parseSearch(body []byte) (ldapconn.SearchRequest, map[string]bo
 	if len(names) == 0 {
 		names = s.cfg.LDAP.AllowedAttributes
 	}
+	seen := make(map[string]bool)
 	for _, a := range names {
-		canonical, ok := s.allow[strings.ToLower(a)]
+		base, rangeOpt, err := splitAttribute(a)
+		if err != nil {
+			return zero, nil, err
+		}
+		canonical, ok := s.allow[strings.ToLower(base)]
 		if !ok {
 			return zero, nil, reject("attribute_not_allowed")
 		}
-		if !requested[strings.ToLower(canonical)] {
-			requested[strings.ToLower(canonical)] = true
-			attrs = append(attrs, canonical)
+		requested[strings.ToLower(canonical)] = true
+		name := canonical + rangeOpt
+		if !seen[strings.ToLower(name)] {
+			seen[strings.ToLower(name)] = true
+			attrs = append(attrs, name)
 		}
 	}
 
@@ -196,13 +210,8 @@ func (s *Server) parseSearch(body []byte) (ldapconn.SearchRequest, map[string]bo
 		return zero, nil, reject("page_size_out_of_range")
 	}
 
-	var cookie []byte
-	if in.Cookie != "" {
-		c, err := ldapconn.DecodeCookie(in.Cookie)
-		if err != nil {
-			return zero, nil, reject("bad_cookie")
-		}
-		cookie = c
+	if in.Cookie != "" && !ldapconn.ValidCursor(in.Cookie) {
+		return zero, nil, reject("bad_cursor")
 	}
 
 	return ldapconn.SearchRequest{
@@ -211,7 +220,7 @@ func (s *Server) parseSearch(body []byte) (ldapconn.SearchRequest, map[string]bo
 		Filter:     in.Filter,
 		Attributes: attrs,
 		PageSize:   uint32(in.PageSize),
-		Cookie:     cookie,
+		Cursor:     in.Cookie,
 		MaxEntries: in.PageSize,
 		MaxBytes:   maxResponseBytes / 2,
 	}, requested, nil
@@ -296,19 +305,52 @@ func (s *Server) checkAttr(name string) error {
 func (s *Server) formatEntry(e ldapconn.Entry, requested map[string]bool) searchEntry {
 	out := searchEntry{DN: e.DN, Attributes: make(map[string]attributeValue)}
 	for _, a := range e.Attributes {
-		baseName, options, _ := strings.Cut(a.Name, ";")
+		// The allow-list check always uses the base name. A ranged value
+		// (member;range=0-1499, final range member;range=1500-*) keeps its
+		// ranged name so the caller can tell whether more values remain;
+		// any other option is dropped.
+		baseName, rangeOpt, err := splitAttribute(a.Name)
+		if err != nil {
+			continue
+		}
 		lower := strings.ToLower(baseName)
 		canonical, ok := s.allow[lower]
 		if !ok || !requested[lower] {
 			continue
 		}
-		key := canonical
-		if options != "" {
-			key = canonical + ";" + options
-		}
-		out.Attributes[key] = encodeAttribute(lower, a.Values)
+		out.Attributes[canonical+rangeOpt] = encodeAttribute(lower, a.Values)
 	}
 	return out
+}
+
+// rangeOption matches the Active Directory range retrieval option
+// (";range=<low>-<high>" or ";range=<low>-*").
+var rangeOption = regexp.MustCompile(`^;range=([0-9]{1,10})-([0-9]{1,10}|\*)$`)
+
+// splitAttribute splits an attribute description into its base name and an
+// optional range option (returned with its leading ';', lower-case keyword).
+// Any other option, or a malformed or inverted range, is rejected.
+func splitAttribute(name string) (string, string, error) {
+	i := strings.IndexByte(name, ';')
+	if i < 0 {
+		return name, "", nil
+	}
+	base, opt := name[:i], name[i:]
+	m := rangeOption.FindStringSubmatch(strings.ToLower(opt))
+	if m == nil {
+		return "", "", reject("attribute_option_not_allowed")
+	}
+	low, err := strconv.ParseUint(m[1], 10, 64)
+	if err != nil {
+		return "", "", reject("attribute_option_not_allowed")
+	}
+	if m[2] != "*" {
+		high, err := strconv.ParseUint(m[2], 10, 64)
+		if err != nil || low > high {
+			return "", "", reject("attribute_option_not_allowed")
+		}
+	}
+	return base, ";range=" + m[1] + "-" + m[2], nil
 }
 
 func encodeAttribute(lowerName string, values [][]byte) attributeValue {

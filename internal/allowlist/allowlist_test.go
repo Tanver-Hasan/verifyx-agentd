@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 )
@@ -203,5 +204,65 @@ func TestLoadRejectsKeyNameMismatch(t *testing.T) {
 	}
 	if _, ok := s.Get("crm"); ok {
 		t.Fatal("tampered routes.json must fail closed")
+	}
+}
+
+func TestRouteKindIsKeptPersistedAndReloaded(t *testing.T) {
+	doc := `[{"route_name":"crm","upstream":"http://10.0.4.12:8080","kind":"agent"},
+{"route_name":"directory","upstream":"http://127.0.0.1:7391","kind":"first_party"},
+{"route_name":"legacy","upstream":"http://10.0.4.14:80"}]`
+	s, srv, _, _, path := newFixture(t, doc)
+	if err := fetch(s, srv); err != nil {
+		t.Fatalf("fetch: %v", err)
+	}
+	want := map[string]string{"crm": KindAgent, "directory": KindFirstParty, "legacy": KindAgent}
+	check := func(st *Store, label string) {
+		t.Helper()
+		for name, kind := range want {
+			r, ok := st.Get(name)
+			if !ok || r.Kind != kind {
+				t.Fatalf("%s: route %s kind = %q (found %v), want %q", label, name, r.Kind, ok, kind)
+			}
+		}
+	}
+	check(s, "after fetch")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"kind": "first_party"`) {
+		t.Fatalf("kind not persisted: %s", raw)
+	}
+	reloaded := NewStore(path)
+	if err := reloaded.Load(); err != nil {
+		t.Fatalf("reload: %v", err)
+	}
+	check(reloaded, "after reload")
+}
+
+func TestUnknownRouteKindDeniesAll(t *testing.T) {
+	s, srv, _, body, _ := newFixture(t, routesA)
+	if err := fetch(s, srv); err != nil {
+		t.Fatalf("fetch: %v", err)
+	}
+	body.Store(`[{"route_name":"crm","upstream":"http://10.0.4.12:8080","kind":"agent"},
+{"route_name":"x","upstream":"http://10.0.4.13:80","kind":"superuser"}]`)
+	if err := fetch(s, srv); err == nil {
+		t.Fatal("expected validation error for unknown kind")
+	}
+	if s.Count() != 0 {
+		t.Fatalf("count = %d, want 0 after a document with an unknown kind", s.Count())
+	}
+}
+
+func TestLoadRejectsUnknownKind(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "routes.json")
+	doc := `{"crm":{"route_name":"crm","upstream":"http://10.0.0.1:80","kind":"other"}}`
+	if err := os.WriteFile(path, []byte(doc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s := NewStore(path)
+	if err := s.Load(); err == nil || s.Count() != 0 {
+		t.Fatal("stored route with an unknown kind must fail closed")
 	}
 }

@@ -336,6 +336,12 @@ func (l *LDAPConfig) loadPassword() (string, error) {
 			return "", errors.New("ldap.bind_password_env must be an environment variable name")
 		}
 		pw = os.Getenv(l.BindPasswordEnv)
+		// Remove the secret from the process environment as soon as it is
+		// read, so no child process (cloudflared) or later reader of the
+		// environment can see it.
+		if err := os.Unsetenv(l.BindPasswordEnv); err != nil {
+			return "", errors.New("ldap.bind_password_env could not be cleared from the environment")
+		}
 	}
 	// An empty password with a DN is an RFC 4513 section 5.1.2
 	// unauthenticated bind, which many servers accept as anonymous.
