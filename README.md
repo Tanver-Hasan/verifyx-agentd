@@ -87,7 +87,7 @@ Use a dedicated, read-only directory account that is not an administrator. The b
 
 ## Build from source
 
-Requires Go 1.26 or later.
+Requires Go 1.26.11 or later.
 
 ```sh
 git clone https://github.com/Tanver-Hasan/verifyx-agentd.git

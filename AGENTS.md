@@ -5,7 +5,7 @@ Customer-network connector daemon (Go). It wraps a pinned `cloudflared`, enrolls
 ## Rules
 
 - One concern per change. No drive-by refactors.
-- **No new dependency without the owner's approval.** Direct dependencies are `go-ldap` and `go-jose` (plus go-ldap's own `go-asn1-ber`). `go.mod` needs Go 1.26; keep the Dockerfile's `golang` image in step.
+- **No new dependency without the owner's approval.** Direct dependencies are `go-ldap` and `go-jose` (plus go-ldap's own `go-asn1-ber`). `go.mod` needs Go 1.26.11 (a patch level without known standard-library vulnerabilities); keep the Dockerfile's `golang` image in step.
 - **Never change cryptography on your own:** no new algorithms, no hand-rolled JWT or signature code, no TLS downgrade, no skip-verify option. Verification goes through go-jose and the standard-library TLS client.
 - Fail closed. A missing or invalid token, an unreadable allow-list, an unreachable JWKS, an untrusted certificate: deny.
 - Structured JSON logs with a snake_case `event`. Never log tokens, passwords, bind credentials, filters or user DNs.

@@ -36,9 +36,10 @@ RUN mkdir -p /out/state
 # Installed under a neutral name/path; agentd masks argv[0] and passes the
 # tunnel token via TUNNEL_TOKEN env only, so the upstream binary and its
 # credentials are not visible in the process list or logs.
-ARG CLOUDFLARED_VERSION=2025.7.0
 FROM debian:bookworm-slim AS cloudflared
-ARG CLOUDFLARED_VERSION
+# Declared inside the stage: an ARG placed before FROM here would belong to the
+# previous stage and reach this one empty.
+ARG CLOUDFLARED_VERSION=2025.7.0
 ARG TARGETARCH
 ADD https://github.com/cloudflare/cloudflared/releases/download/${CLOUDFLARED_VERSION}/cloudflared-linux-${TARGETARCH} /out/verifyx-transport
 RUN chmod +x /out/verifyx-transport && /out/verifyx-transport --version

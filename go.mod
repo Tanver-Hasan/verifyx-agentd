@@ -1,6 +1,6 @@
 module github.com/Tanver-Hasan/verifyx-agentd
 
-go 1.26.0
+go 1.26.11
 
 require (
 	github.com/go-asn1-ber/asn1-ber v1.5.8
