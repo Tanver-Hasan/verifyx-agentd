@@ -28,6 +28,9 @@ COPY . .
 RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} go build -trimpath \
       -ldflags="-s -w ${VERSION:+-X main.version=${VERSION}}" \
       -o /out/verifyx-agentd ./cmd/verifyx-agentd
+# Empty state directory, copied into the final image owned by nonroot so a new
+# named volume mounted at /state is writable without a separate chown step.
+RUN mkdir -p /out/state
 
 # Pinned tunnel transport — Workers VPC requires >= 2025.7.0 (QUIC/UDP 7844).
 # Installed under a neutral name/path; agentd masks argv[0] and passes the
@@ -43,6 +46,9 @@ RUN chmod +x /out/verifyx-transport && /out/verifyx-transport --version
 FROM gcr.io/distroless/static-debian12:nonroot
 COPY --from=build /out/verifyx-agentd /usr/local/bin/verifyx-agentd
 COPY --from=cloudflared /out/verifyx-transport /usr/local/libexec/verifyx-transport
+COPY --from=build --chown=65532:65532 /out/state /state
 ENV VERIFYX_CLOUDFLARED=/usr/local/libexec/verifyx-transport
+ENV VERIFYX_AGENTD_STATE=/state/state.json
+VOLUME ["/state"]
 USER nonroot
 ENTRYPOINT ["verifyx-agentd"]
