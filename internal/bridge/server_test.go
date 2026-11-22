@@ -503,6 +503,59 @@ func TestSearchAcceptsRangedAttributeAndReturnsRangedName(t *testing.T) {
 	}
 }
 
+// The default user_filter and the VerifyX console's pre-provisioning lookup
+// both use objectCategory, so the default allow-list must accept it in a
+// filter (it was refused as filter_attribute_not_allowed against a real AD).
+func TestSearchDefaultAllowListAcceptsObjectCategory(t *testing.T) {
+	h := newHarness(t)
+	h.dir.result = &ldapconn.SearchResult{}
+	w := h.search(map[string]any{
+		"scope":      "sub",
+		"filter":     "(&(objectCategory=person)(objectClass=user)(|(userPrincipalName=ada@corp.example)(sAMAccountName=ada)))",
+		"attributes": []string{"objectGUID", "userPrincipalName"},
+	})
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d body=%s", w.Code, w.Body)
+	}
+	if err := h.srv.checkFilter(DefaultUserFilter); err != nil {
+		t.Fatalf("default user_filter refused by the default allow-list: %v", err)
+	}
+}
+
+// Active Directory (seen on Windows Server 2025) answers a request for
+// "member" on a group with more than MaxValRange members with an empty
+// "member" attribute and "member;range=0-1499". Only the ranged one may be
+// returned: an empty "member" reads as a group without members.
+func TestSearchDropsEmptyAttributeBesideRangedOne(t *testing.T) {
+	h := newHarness(t)
+	h.dir.result = &ldapconn.SearchResult{Entries: []ldapconn.Entry{{
+		DN: "CN=Staff,OU=Groups,DC=corp,DC=example",
+		Attributes: []ldapconn.Attribute{
+			{Name: "cn", Values: [][]byte{[]byte("Staff")}},
+			{Name: "member", Values: [][]byte{}},
+			{Name: "member;range=0-1499", Values: [][]byte{[]byte("CN=a"), []byte("CN=b")}},
+		},
+	}}}
+	w := h.search(map[string]any{
+		"scope": "base", "filter": "(objectClass=group)",
+		"base_dn":    "CN=Staff,OU=Groups,DC=corp,DC=example",
+		"attributes": []string{"member", "cn"},
+	})
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d body=%s", w.Code, w.Body)
+	}
+	attrs := decode[searchResponseBody](t, w).Entries[0].Attributes
+	if _, ok := attrs["member"]; ok {
+		t.Fatalf("empty member returned beside the ranged one: %v", attrs)
+	}
+	if r, ok := attrs["member;range=0-1499"]; !ok || len(r.Values) != 2 {
+		t.Fatalf("ranged member missing: %v", attrs)
+	}
+	if c, ok := attrs["cn"]; !ok || len(c.Values) != 1 {
+		t.Fatalf("cn missing: %v", attrs)
+	}
+}
+
 func TestSplitAttribute(t *testing.T) {
 	for in, want := range map[string]string{
 		"member":                    "member|",

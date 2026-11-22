@@ -314,6 +314,12 @@ func (s *Server) checkAttr(name string) error {
 func (s *Server) formatEntry(e ldapconn.Entry, requested map[string]bool) searchEntry {
 	out := searchEntry{DN: e.DN, Attributes: make(map[string]attributeValue)}
 	for _, a := range e.Attributes {
+		// Active Directory sends a value list longer than MaxValRange as an
+		// empty "member" plus "member;range=0-1499". The empty one would read
+		// as "no members"; an attribute without values carries nothing.
+		if len(a.Values) == 0 {
+			continue
+		}
 		// The allow-list check always uses the base name. A ranged value
 		// (member;range=0-1499, final range member;range=1500-*) keeps its
 		// ranged name so the caller can tell whether more values remain;

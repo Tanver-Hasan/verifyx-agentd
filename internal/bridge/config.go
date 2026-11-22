@@ -35,11 +35,12 @@ const (
 )
 
 // DefaultAllowedAttributes is the Active Directory attribute allow-list used
-// when ldap.allowed_attributes is not set.
+// when ldap.allowed_attributes is not set. objectCategory is on it because
+// DefaultUserFilter and the VerifyX console's user lookup filter on it.
 var DefaultAllowedAttributes = []string{
 	"objectGUID", "sAMAccountName", "userPrincipalName", "mail", "givenName", "sn",
 	"displayName", "memberOf", "userAccountControl", "distinguishedName", "cn",
-	"objectClass", "whenChanged", "uSNChanged", "member", "primaryGroupID",
+	"objectClass", "objectCategory", "whenChanged", "uSNChanged", "member", "primaryGroupID",
 }
 
 var (
