@@ -196,3 +196,92 @@ The agent tells the control plane how it is doing every 30 seconds. A careless r
 
 - `internal/healthreport/healthreport_test.go`: every clamp; unknown readiness; bridge off; the `heartbeat_failing` rule; 3000 random snapshots checked against an independent re-implementation of the contract, including a key allow-list; no host, path or identifier in the body.
 - `internal/heartbeat/heartbeat_test.go`: every response shape, the rate-limited warning, the clock-skew measurement, and contract keys only.
+## T10. A user's directory password is exposed on its way to, inside or out of the agent
+
+**Severity:** critical · **Status:** partial
+
+Delegated sign-in (`POST /v1/verify-credentials`) carries the user's real directory password. Who sees it, by design: the VerifyX login page and the tenant Worker see it in clear (the user types it there). The tunnel, Cloudflare's network between the Worker and cloudflared, cloudflared, and anything on the customer host that can read cloudflared's traffic or the loopback hop must not. The agent sees it briefly in memory. The directory receives it inside TLS, as every LDAP simple bind does.
+
+### Controls
+
+- The Worker encrypts the password with HPKE (RFC 9180, base mode) from Go's `crypto/hpke`, one fixed suite with no negotiation: DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, ChaCha20-Poly1305 (ids 32, 1, 3); other ids are refused. Only the agent holds the private key, so the tunnel path carries ciphertext only. (`internal/bridge/credkey/credkey.go`, `internal/bridge/verify_http.go`)
+- The private key is generated on first use and kept in `bridge-hpke.key` beside the state file, written owner-only and atomically; a key file readable by other users is refused (POSIX). It is never in the bridge config, never logged, and the support bundle never reads it (doctor only stats it there). (`internal/bridge/credkey/ring.go`, `internal/doctor/doctor.go`)
+- The plaintext is decrypted into a byte slice, used for the bind, and overwritten when the check returns. The user bind uses its own TLS connection, closed immediately. (`internal/bridge/verify.go`, `internal/bridge/ldapconn/verify.go`)
+- An empty password is refused before any LDAP traffic (it would be an RFC 4513 unauthenticated bind, which many servers accept). The bind DN is always the one the service account found; the caller never supplies a DN. (`internal/bridge/verify.go`, `internal/bridge/ldapconn/verify.go`)
+- The login, DN, password, ciphertext and returned attributes are never logged. One event per check carries the result code, duration, whether a user was found, and the directory kind; the event ring stores only those fields. (`internal/bridge/verify.go`, `internal/status/events.go`)
+- The console has no form that takes a user's password. The local test is `directory verify` on the command line, which states that it performs a real bind. (`internal/console`, `cmd/verifyx-agentd/bridge_cmd.go`)
+
+### Gaps
+
+- Memory is cleared on a best-effort basis only. Go may copy a slice when it grows, the garbage collector does not zero freed memory, and go-ldap's simple bind takes the password as a Go string (an immutable copy that cannot be overwritten and lives until it is collected). A core dump, swap or a debugger on the agent host can see it. Protecting the host is the customer's job; the agent runs as a non-root user.
+- The Worker and the VerifyX login page see the password in clear by design; this control protects only the path from the Worker to the agent.
+- The key is not in a hardware or OS key store. Anyone who can read the agent's state directory can decrypt captured ciphertexts made for a key that is still current or in its grace period (each also needs its unused request token, see T12).
+
+### Tests
+
+- `internal/bridge/credkey/credkey_test.go`: worked vector, wrong context, tampering, suite ids, permissions, rotation and grace period.
+- `internal/bridge/verify_test.go`: the empty password never reaches the server, the user bind uses its own connection, no secret in logs.
+- `internal/bundle/bundle_test.go`: a recognisable key file and a recognisable login, password and DN never reach the bundle, the logs, the event ring or the snapshot.
+
+## T11. The bridge's password-encryption key is substituted
+
+**Severity:** critical · **Status:** partial
+
+If an attacker could make the Worker encrypt to a key the attacker holds, they would read every password and HPKE would protect nothing. The tunnel is the path HPKE defends against, so a key fetched over the tunnel could be swapped by whoever controls that path.
+
+### Controls
+
+- The public key reaches VerifyX only in the agent's heartbeat, on the agent's own HTTPS connection to the control plane, authenticated by the agent credential, as `bridge_keys` (at most two entries: the current key and, during its grace period, the previous one). The bridge has no route that serves its key. (`internal/heartbeat/heartbeat.go`, `cmd/verifyx-agentd/main.go`)
+- The key id is the SHA-256 of the raw public key, so a kid cannot be paired with a different key without detection. (`internal/bridge/credkey/credkey.go`)
+
+### Gaps
+
+- Anyone holding the agent credential can publish a key of their choosing. The control-plane side (storing and serving `bridge_keys`) is not built yet; it must accept keys only from the heartbeat of the connector they belong to.
+- Automatic rotation is not built; rotation is `verifyx-agentd bridge key rotate`.
+
+### Tests
+
+- `internal/heartbeat/heartbeat_test.go`: shape and bound of `bridge_keys`.
+
+## T12. A captured encrypted password is replayed
+
+**Severity:** high · **Status:** mitigated
+
+A ciphertext copied off the wire, from a log or from a crash report could be resent in another request, against another connector or for another user, to sign in without knowing the password.
+
+### Controls
+
+- The HPKE `info` binds the ciphertext to the connector id and the issuer; the AEAD associated data binds it to the request token's `jti` and the exact `login` string. Every field is length-prefixed. A ciphertext opens only inside the request it was made for. (`internal/bridge/credkey/credkey.go`, `internal/bridge/verify_http.go`)
+- That request token is single use within its 120 s lifetime (T1's replay cache) and bound to the body's SHA-256. A rotated-out key opens only during its grace period (24 h by default) and is then deleted. (`internal/bridge/reqauth/reqauth.go`, `internal/bridge/credkey/ring.go`)
+
+### Gaps
+
+- T1's per-process replay cache applies: after a restart, or with two agents on one connector, one replay inside the token's lifetime is possible.
+
+### Tests
+
+- `internal/bridge/credkey/credkey_test.go`, `internal/bridge/verify_test.go`: other jti, other login, other connector, other issuer, previous key inside and outside the grace period.
+
+## T13. The bridge is used to lock out or enumerate directory accounts
+
+**Severity:** high · **Status:** partial
+
+Every wrong password the bridge sends counts toward the directory's lockout policy, so a password-guessing run through VerifyX could lock real users out. Different answers or timings for unknown and known users would also let an attacker list valid accounts.
+
+### Controls
+
+- A per-user throttle in the agent: after `auth.max_failures` wrong passwords (default 5; set it below the directory's lockout threshold) within `auth.failure_window`, further attempts for that user are answered `throttled` for `auth.cooldown` without contacting the directory. Attempts in flight count toward the limit, so concurrent guesses cannot overshoot it. A success resets the count. The table is keyed by a salted hash of the DN and bounded at 10,000 users; when it is full of users in cool-down, new users are refused rather than a cool-down being forgotten. (`internal/bridge/throttle.go`)
+- A global concurrency limit and rate limit on credential checks, separate from search. (`internal/bridge/throttle.go`, `internal/bridge/verify.go`)
+- A login that matches no user performs a bind with a non-existent DN and a random password on its own connection before answering, so it costs the same connect, TLS handshake and bind round trip as a wrong password. A login that matches more than one entry binds nobody. (`internal/bridge/verify.go`)
+- The precise result (`not_found`, `account_locked`, `password_expired`, ...) goes to the Worker so it can choose the next screen. The Worker must not reveal account state to a user who has not proved the password; the agent cannot enforce that.
+
+### Gaps
+
+- Timing is equalised only for the network round trip. The directory may answer a non-existent DN faster than a password check, the user search itself takes a little time, and `ambiguous` does no bind. An attacker who can time the Worker's responses closely may still tell some cases apart; the Worker should add its own uniform delay and rate limits.
+- The throttle is per agent process: it restarts empty, and two agents on one connector count separately. The directory's own lockout remains the backstop.
+- `not_found` does not count toward the per-user throttle (there is no user to key it to); the global rate limit applies.
+
+### Tests
+
+- `internal/bridge/verify_test.go`: throttle counts and cool-down without directory contact, reset on success, the equalising bind on `not_found`, no bind on `ambiguous`, rate and concurrency limits, every result code.
+- `internal/bridge/verify_test.go` (`TestThrottle*`): table bound and fail-safe eviction, concurrent attempts (CI runs `-race`).

@@ -332,7 +332,7 @@ func TestMethodsPathsAndListenerSeparation(t *testing.T) {
 	if r := h.get("/routes/sync"); r.code != http.StatusMethodNotAllowed || r.header.Get("Allow") != "POST" {
 		t.Fatalf("GET /routes/sync = %d", r.code)
 	}
-	for _, p := range []string{"/v1/health", "/v1/search", "/status", "/events", "/healthz", "/readyz", "/export", "/static/", "/debug/pprof/", "/login/", "/checks/"} {
+	for _, p := range []string{"/v1/health", "/v1/search", "/v1/verify-credentials", "/status", "/events", "/healthz", "/readyz", "/export", "/static/", "/debug/pprof/", "/login/", "/checks/"} {
 		if r := h.get(p); r.code != http.StatusNotFound {
 			t.Errorf("GET %s = %d", p, r.code)
 		}
@@ -761,4 +761,31 @@ func TestListenRefusesNonLoopback(t *testing.T) {
 		}
 	}
 	_ = freePort
+}
+
+func TestDirectoryPageShowsSignInStateWithoutAPasswordForm(t *testing.T) {
+	h := newHarnessLoggedIn(t, options{})
+	created := h.clock.now().Add(-72 * time.Hour)
+	h.reg.BridgeHPKEKey("kid-test-123", created, "", nil)
+	h.reg.BridgeAuthentication("ok")
+	h.reg.BridgeAuthentication("invalid_credentials")
+	h.reg.BridgeAuthentication("invalid_credentials")
+	r := h.get("/directory")
+	if r.code != http.StatusOK {
+		t.Fatalf("status %d", r.code)
+	}
+	for _, want := range []string{"kid-test-123", "3 days old", "Login attributes", "<code>userPrincipalName</code>",
+		"5 wrong passwords within 15m0s", "Checks since the agent started</th><td>3</td>", "<code>invalid_credentials</code></th><td>2</td>",
+		"directory verify --login"} {
+		if !strings.Contains(r.body, want) {
+			t.Errorf("missing %q", want)
+		}
+	}
+	// No form to type a user's password into.
+	if strings.Contains(r.body, `type="password"`) || strings.Contains(r.body, "/directory/verify") {
+		t.Fatal("the console must not offer a password test form")
+	}
+	if r := h.post("/directory/verify", h.csrf(), url.Values{"login": {"x"}, "password": {"y"}}); r.code != http.StatusNotFound {
+		t.Fatalf("POST /directory/verify = %d", r.code)
+	}
 }

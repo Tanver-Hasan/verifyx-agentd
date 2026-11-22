@@ -94,6 +94,7 @@ type Directory interface {
 	LoginAttributes() []string
 	ProbeTLS(ctx context.Context) (*ldapconn.TLSInfo, error)
 	Effective() bridge.EffectiveConfig
+	VerifySettings() bridge.VerifySettings
 }
 
 // Settings are the agent's flags and file locations, shown on the

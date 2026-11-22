@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -191,6 +192,28 @@ func writeDependencyLines(w io.Writer, s *status.Snapshot, now time.Time) {
 	bridgeOK := (b.LDAPReachable == nil || *b.LDAPReachable) && (b.JWKS.LastFetchOK == nil || *b.JWKS.LastFetchOK)
 	line("bridge", word(bridgeOK), fmt.Sprintf("%s, %s %s, ldap %s; jwks %s; %d authorised, %d denied, %d open cursor(s)",
 		b.Listen, b.LDAPTLSMode, b.LDAPServerName, ldap, jwks, b.Requests.Authorized, b.Requests.Denied, b.OpenCursors))
+	key := "none yet"
+	if b.HPKEKey.KID != "" {
+		key = "kid " + b.HPKEKey.KID + ", created " + ago(b.HPKEKey.CreatedAt, now)
+		if b.HPKEKey.PreviousKID != "" {
+			key += "; previous kid " + b.HPKEKey.PreviousKID + " valid until " + b.HPKEKey.PreviousNotAfter.UTC().Format(time.RFC3339)
+		}
+	}
+	line("bridge key", word(b.HPKEKey.KID != ""), key)
+	auth := fmt.Sprintf("%d check(s)", b.Authentications.Total)
+	if b.Authentications.Total > 0 {
+		codes := make([]string, 0, len(b.Authentications.ByResult))
+		for c := range b.Authentications.ByResult {
+			codes = append(codes, c)
+		}
+		sort.Strings(codes)
+		parts := make([]string, 0, len(codes))
+		for _, c := range codes {
+			parts = append(parts, fmt.Sprintf("%s %d", c, b.Authentications.ByResult[c]))
+		}
+		auth += ": " + strings.Join(parts, ", ")
+	}
+	line("sign-ins", "ok", auth)
 }
 
 func word(ok bool) string {

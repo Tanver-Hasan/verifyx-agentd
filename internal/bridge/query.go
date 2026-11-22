@@ -120,11 +120,17 @@ func (s *Server) LoginAttributes() []string {
 // non-ASCII bytes become \XX), never concatenated raw. The attribute must
 // be one of LoginAttributes.
 func (s *Server) LookupFilter(attribute, value string) (string, error) {
+	return s.lookupFilter(attribute, value, maxLookupValueBytes)
+}
+
+// lookupFilter is LookupFilter with a byte bound: credential verification
+// allows 256 characters, which can be up to 1024 bytes of UTF-8.
+func (s *Server) lookupFilter(attribute, value string, maxBytes int) (string, error) {
 	canonical, ok := s.allow[strings.ToLower(attribute)]
 	if !ok || !isLoginAttribute(canonical) {
 		return "", reject("lookup_attribute_not_allowed")
 	}
-	if value == "" || len(value) > maxLookupValueBytes || !utf8.ValidString(value) {
+	if value == "" || len(value) > maxBytes || !utf8.ValidString(value) {
 		return "", reject("bad_lookup_value")
 	}
 	return "(" + canonical + "=" + ldap.EscapeFilter(value) + ")", nil

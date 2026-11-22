@@ -18,6 +18,7 @@ import (
 	"github.com/go-ldap/ldap/v3"
 
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/bridge/ldapconn"
+	"github.com/Tanver-Hasan/verifyx-agentd/internal/bridge/reqauth"
 )
 
 const (
@@ -71,8 +72,8 @@ func (b *badRequest) Error() string { return b.reason }
 
 func reject(reason string) error { return &badRequest{reason: reason} }
 
-func (s *Server) handleSearch(ctx context.Context, w http.ResponseWriter, log *slog.Logger, reqID string, body []byte) {
-	req, attrs, err := s.parseSearch(body)
+func (s *Server) handleSearch(ctx context.Context, w http.ResponseWriter, log *slog.Logger, reqID string, verified *reqauth.Verified) {
+	req, attrs, err := s.parseSearch(verified.Body)
 	if err != nil {
 		reason := "invalid"
 		var br *badRequest

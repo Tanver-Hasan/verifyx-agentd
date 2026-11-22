@@ -1,10 +1,3 @@
-// Package bridge is the verifyx-agentd directory bridge: a small loopback
-// HTTP server that cloudflared forwards first-party directory requests to.
-// It authenticates every request from the tenant auth Worker (package
-// reqauth) and translates a narrow JSON API into LDAP operations against the
-// customer's directory over LDAPS or StartTLS (package ldapconn).
-//
-// Routes: GET /v1/health and POST /v1/search. Everything else is 404.
 package bridge
 
 import (
@@ -80,6 +73,16 @@ type Config struct {
 	MaxPageSize int        `json:"max_page_size"`
 	Timeouts    Timeouts   `json:"timeouts"`
 	LDAP        LDAPConfig `json:"ldap"`
+
+	// Credential verification (POST /v1/verify-credentials). See
+	// config_verify.go for defaults and bounds.
+	LoginAttributes    []string   `json:"login_attributes"`
+	UserFilter         string     `json:"user_filter"`
+	DefaultAttributes  []string   `json:"default_attributes"`
+	GroupNameAttribute string     `json:"group_name_attribute"`
+	NestedGroupLimit   int        `json:"nested_group_limit"`
+	Auth               AuthConfig `json:"auth"`
+	HPKE               HPKEConfig `json:"hpke"`
 }
 
 // Timeouts bound every network step.
@@ -224,12 +227,18 @@ func (c *Config) validate(secrets bool) error {
 	if err := c.Timeouts.normalize(); err != nil {
 		return err
 	}
-	return c.LDAP.validate(secrets)
+	if err := c.LDAP.validate(secrets); err != nil {
+		return err
+	}
+	return c.validateVerify()
 }
 
 func validateIssuer(issuer string) error {
 	if issuer == "" {
 		return errors.New("issuer is required")
+	}
+	if len(issuer) > 2048 {
+		return errors.New("issuer is too long")
 	}
 	u, err := url.Parse(issuer)
 	if err != nil {

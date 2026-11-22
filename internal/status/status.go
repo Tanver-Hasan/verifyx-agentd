@@ -55,6 +55,10 @@
 //	bridge.jwks.last_success_at, bridge.jwks.key_count
 //	bridge.requests.authorized, bridge.requests.denied,
 //	bridge.requests.denied_by_reason  {"<reqauth reason code>": n}
+//	bridge.authentications.total      completed credential checks since the agent started
+//	bridge.authentications.by_result  {"<result code>": n} (bounded; extra codes count as "other")
+//	bridge.hpke_key.kid, bridge.hpke_key.created_at   the current password-encryption key ("" / null when none)
+//	bridge.hpke_key.previous_kid, bridge.hpke_key.previous_not_after   the rotated-out key during its grace period
 //
 // # Overall rules (Evaluate)
 //
@@ -210,15 +214,31 @@ type Tunnel struct {
 
 // Bridge is the directory bridge's state.
 type Bridge struct {
-	Enabled        bool       `json:"enabled"`
-	Listen         string     `json:"listen"`
-	LDAPTLSMode    string     `json:"ldap_tls_mode"`
-	LDAPServerName string     `json:"ldap_server_name"`
-	LDAPReachable  *bool      `json:"ldap_reachable"`
-	LDAPCheckedAt  *time.Time `json:"ldap_checked_at"`
-	OpenCursors    int        `json:"open_cursors"`
-	JWKS           JWKS       `json:"jwks"`
-	Requests       Requests   `json:"requests"`
+	Enabled         bool            `json:"enabled"`
+	Listen          string          `json:"listen"`
+	LDAPTLSMode     string          `json:"ldap_tls_mode"`
+	LDAPServerName  string          `json:"ldap_server_name"`
+	LDAPReachable   *bool           `json:"ldap_reachable"`
+	LDAPCheckedAt   *time.Time      `json:"ldap_checked_at"`
+	OpenCursors     int             `json:"open_cursors"`
+	JWKS            JWKS            `json:"jwks"`
+	Requests        Requests        `json:"requests"`
+	Authentications Authentications `json:"authentications"`
+	HPKEKey         HPKEKey         `json:"hpke_key"`
+}
+
+// Authentications counts completed credential checks by result code.
+type Authentications struct {
+	Total    uint64            `json:"total"`
+	ByResult map[string]uint64 `json:"by_result"`
+}
+
+// HPKEKey describes the bridge's password-encryption key (public facts only).
+type HPKEKey struct {
+	KID              string     `json:"kid"`
+	CreatedAt        *time.Time `json:"created_at"`
+	PreviousKID      string     `json:"previous_kid"`
+	PreviousNotAfter *time.Time `json:"previous_not_after"`
 }
 
 // JWKS is the bridge's issuer key cache state.
@@ -306,7 +326,7 @@ func New(cfg Config) *Registry {
 		cp:     ControlPlane{HealthReport: HealthReportUnknown},
 		routes: Routes{CountByKind: emptyKinds()},
 		tunnel: Tunnel{State: TunnelStarting},
-		bridge: Bridge{Requests: Requests{DeniedByReason: map[string]uint64{}}},
+		bridge: Bridge{Requests: Requests{DeniedByReason: map[string]uint64{}}, Authentications: Authentications{ByResult: map[string]uint64{}}},
 	}
 }
 
@@ -482,6 +502,34 @@ func (r *Registry) BridgeAuth(allowed bool, reason string) {
 	byReason[reason]++
 }
 
+// maxAuthResults bounds bridge.authentications.by_result.
+const maxAuthResults = 16
+
+// BridgeAuthentication counts one completed credential check. It implements
+// bridge.Reporter.
+func (r *Registry) BridgeAuthentication(result string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.bridge.Authentications.Total++
+	by := r.bridge.Authentications.ByResult
+	if result == "" {
+		result = "unknown"
+	}
+	if _, known := by[result]; !known && len(by) >= maxAuthResults {
+		result = "other"
+	}
+	by[result]++
+}
+
+// BridgeHPKEKey records the bridge's current password-encryption key and,
+// during its grace period, the previous one (previousKID "" when none).
+func (r *Registry) BridgeHPKEKey(kid string, createdAt time.Time, previousKID string, previousNotAfter *time.Time) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	c := createdAt.UTC()
+	r.bridge.HPKEKey = HPKEKey{KID: kid, CreatedAt: &c, PreviousKID: previousKID, PreviousNotAfter: copyTime(previousNotAfter)}
+}
+
 // BridgeLDAPHealth records the result of a directory health check. It
 // implements bridge.Reporter.
 func (r *Registry) BridgeLDAPHealth(reachable bool) {
@@ -641,5 +689,12 @@ func copyBridge(b Bridge) Bridge {
 		reasons[k] = v
 	}
 	b.Requests.DeniedByReason = reasons
+	by := make(map[string]uint64, len(b.Authentications.ByResult))
+	for k, v := range b.Authentications.ByResult {
+		by[k] = v
+	}
+	b.Authentications.ByResult = by
+	b.HPKEKey.CreatedAt = copyTime(b.HPKEKey.CreatedAt)
+	b.HPKEKey.PreviousNotAfter = copyTime(b.HPKEKey.PreviousNotAfter)
 	return b
 }

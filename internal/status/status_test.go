@@ -89,7 +89,7 @@ func TestSnapshotJSONNamesAreStable(t *testing.T) {
 		"control_plane": {"last_heartbeat_attempt_at", "last_heartbeat_success_at", "last_http_status", "consecutive_failures", "last_error_kind", "health_report", "clock_skew_seconds"},
 		"routes":        {"count", "count_by_kind", "last_sync_attempt_at", "last_sync_success_at", "last_sync_error_kind", "fail_closed", "fail_closed_reason"},
 		"tunnel":        {"state", "restart_count", "last_exit_reason", "cloudflared_version", "metrics_address", "ready", "connections", "last_metrics_read_at", "last_metrics_error_kind"},
-		"bridge":        {"enabled", "listen", "ldap_tls_mode", "ldap_server_name", "ldap_reachable", "ldap_checked_at", "open_cursors", "jwks", "requests"},
+		"bridge":        {"enabled", "listen", "ldap_tls_mode", "ldap_server_name", "ldap_reachable", "ldap_checked_at", "open_cursors", "jwks", "requests", "authentications", "hpke_key"},
 	}
 	for section, keys := range want {
 		got, ok := doc[section]
@@ -348,5 +348,33 @@ func TestHealthReportAndClockSkew(t *testing.T) {
 	*s.ControlPlane.ClockSkewSeconds = 0
 	if *r.Snapshot().ControlPlane.ClockSkewSeconds == 0 {
 		t.Fatal("snapshot shares the skew pointer")
+	}
+}
+
+func TestBridgeAuthenticationsAndHPKEKey(t *testing.T) {
+	r := New(Config{Version: "1"})
+	for _, res := range []string{"ok", "ok", "invalid_credentials", ""} {
+		r.BridgeAuthentication(res)
+	}
+	for i := range 40 {
+		r.BridgeAuthentication("code_" + strings.Repeat("x", i))
+	}
+	s := r.Snapshot().Bridge.Authentications
+	if s.Total != 44 || s.ByResult["ok"] != 2 || s.ByResult["invalid_credentials"] != 1 || s.ByResult["unknown"] != 1 {
+		t.Fatalf("authentications = %+v", s)
+	}
+	if len(s.ByResult) > maxAuthResults+1 || s.ByResult["other"] == 0 {
+		t.Fatalf("by_result not bounded: %d keys", len(s.ByResult))
+	}
+	created := time.Date(2026, 11, 22, 0, 0, 0, 0, time.UTC)
+	na := created.Add(24 * time.Hour)
+	r.BridgeHPKEKey("kid-new", created, "kid-old", &na)
+	k := r.Snapshot().Bridge.HPKEKey
+	if k.KID != "kid-new" || !k.CreatedAt.Equal(created) || k.PreviousKID != "kid-old" || !k.PreviousNotAfter.Equal(na) {
+		t.Fatalf("hpke key = %+v", k)
+	}
+	na = na.Add(time.Hour) // the snapshot holds its own copy
+	if !r.Snapshot().Bridge.HPKEKey.PreviousNotAfter.Equal(created.Add(24 * time.Hour)) {
+		t.Fatal("snapshot aliases the caller's time")
 	}
 }

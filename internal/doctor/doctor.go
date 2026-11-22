@@ -20,10 +20,12 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/bridge"
+	"github.com/Tanver-Hasan/verifyx-agentd/internal/bridge/credkey"
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/bridge/ldapconn"
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/bridge/reqauth"
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/egress"
@@ -95,6 +97,10 @@ type Options struct {
 	// base-DN read). The support bundle runs without it, so the password is
 	// never read; those checks are then skipped.
 	WithSecrets bool
+	// StateDir is the agent's state directory, where the bridge's HPKE key
+	// lives; "" skips the key check. Without WithSecrets the key file is
+	// only stat-ed, never read.
+	StateDir string
 	// SkipEgress skips the cloudflared and port-7844 checks (tests).
 	SkipEgress bool
 	// HTTPClient overrides the control plane and JWKS client (tests). Nil
@@ -410,7 +416,11 @@ func bridgeChecks(ctx context.Context, opts Options) []Report {
 		return []Report{cfgReport, skipped(nameProxy, why), skipped(nameJWKS, why), skipped(nameTCP, why),
 			skipped(nameTLS, why), skipped(nameBind, why), skipped(nameBase, why)}
 	}
-	reports := []Report{cfgReport, proxyReport(nameProxy, cfg.Issuer)}
+	reports := []Report{cfgReport}
+	if opts.StateDir != "" {
+		reports = append(reports, timed(func() Report { return hpkeKeyCheck(opts, cfg) }))
+	}
+	reports = append(reports, proxyReport(nameProxy, cfg.Issuer))
 
 	reports = append(reports, timed(func() Report {
 		jctx, cancel := context.WithTimeout(ctx, 10*time.Second)
@@ -503,4 +513,36 @@ func bridgeChecks(ctx context.Context, opts Options) []Report {
 		}
 		return Report{Name: nameBase, Status: StatusOK, Detail: "base DN readable"}
 	}()))
+}
+
+// hpkeKeyCheck reports the bridge's password-encryption key. With secrets
+// it loads the key (kid and age); without, it only checks that the file
+// exists with owner-only permissions and never reads it.
+func hpkeKeyCheck(opts Options, cfg *bridge.Config) Report {
+	const name = "bridge_hpke_key"
+	path := filepath.Join(opts.StateDir, credkey.FileName)
+	if !opts.WithSecrets {
+		exists, err := credkey.Stat(path)
+		switch {
+		case err != nil:
+			return Report{Name: name, Status: StatusFail, Detail: err.Error(),
+				Hint: "make " + credkey.FileName + " readable by the agent user only (0600)"}
+		case !exists:
+			return Report{Name: name, Status: StatusWarn, Detail: "no key yet",
+				Hint: "it is created when the agent starts with the bridge, or by \"verifyx-agentd bridge key rotate\""}
+		}
+		return Report{Name: name, Status: StatusOK, Detail: "present with owner-only permissions (not read)"}
+	}
+	ring, err := credkey.Load(path, credkey.Options{Grace: time.Duration(cfg.HPKE.PreviousKeyGrace), Now: opts.Now})
+	switch {
+	case errors.Is(err, credkey.ErrNoKey):
+		return Report{Name: name, Status: StatusWarn, Detail: "no key yet",
+			Hint: "it is created when the agent starts with the bridge, or by \"verifyx-agentd bridge key rotate\""}
+	case err != nil:
+		return Report{Name: name, Status: StatusFail, Detail: err.Error(),
+			Hint: "the bridge cannot open passwords; fix the file or run \"verifyx-agentd bridge key rotate\""}
+	}
+	k := ring.Current()
+	return Report{Name: name, Status: StatusOK, Detail: fmt.Sprintf("kid %s, created %s (%d days ago)",
+		k.KID, k.CreatedAt.UTC().Format(time.RFC3339), int(opts.Now().Sub(k.CreatedAt).Hours()/24))}
 }

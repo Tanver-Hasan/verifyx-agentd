@@ -6,9 +6,9 @@ Customer-network connector daemon (Go). It wraps a pinned `cloudflared`, enrolls
 
 - One concern per change. No drive-by refactors.
 - **No new dependency without the owner's approval.** Direct dependencies are `go-ldap` and `go-jose` (plus go-ldap's own `go-asn1-ber`). `go.mod` needs Go 1.26.11 (a patch level without known standard-library vulnerabilities); keep the Dockerfile's `golang` image in step.
-- **Never change cryptography on your own:** no new algorithms, no hand-rolled JWT or signature code, no TLS downgrade, no skip-verify option. Verification goes through go-jose and the standard-library TLS client.
+- **Never change cryptography on your own:** no new algorithms, no hand-rolled JWT or signature code, no TLS downgrade, no skip-verify option. Verification goes through go-jose and the standard-library TLS client. The only other primitive is password encryption with the standard library's `crypto/hpke` and one fixed suite (DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, ChaCha20-Poly1305; base mode; `internal/bridge/credkey`): no negotiation, no second suite, no hand-rolled HPKE.
 - Fail closed. A missing or invalid token, an unreadable allow-list, an unreachable JWKS, an untrusted certificate: deny.
-- Structured JSON logs with a snake_case `event`. Never log tokens, passwords, bind credentials, filters or user DNs.
+- Structured JSON logs with a snake_case `event`. Never log tokens, passwords, bind credentials, filters, user DNs, login identifiers, HPKE ciphertexts or the attributes a credential check returns. A credential check logs one event with result code, duration, `user_found` and directory kind only.
 - Every behaviour change ships a test. A bug fix ships a test that fails without the fix. Do not skip, delete or loosen a failing test.
 - The code must build for `linux/amd64`, `linux/arm64` and `windows/amd64` with `CGO_ENABLED=0`.
 - Nothing in this repository may contain customer data, real tokens, or details of the private VerifyX repository.
@@ -16,7 +16,7 @@ Customer-network connector daemon (Go). It wraps a pinned `cloudflared`, enrolls
 
 ## Layout
 
-- `cmd/verifyx-agentd` — CLI: `enroll`, `run`, `status`, `doctor`, `bundle`, `console url`, `routes`, `events`, `directory test|lookup`, `config show`, `version`. Every console screen has one of these as its command-line equivalent; keep it that way. `version` is a `var` so the release can set it with `-ldflags -X main.version=<semver>`; keep it a `var`. `main` is the only place that wires components to the status registry.
+- `cmd/verifyx-agentd` — CLI: `enroll`, `run`, `status`, `doctor`, `bundle`, `console url`, `routes`, `events`, `directory test|lookup|verify`, `bridge key show|rotate`, `config show`, `version`. Every console screen has one of these as its command-line equivalent; keep it that way. `version` is a `var` so the release can set it with `-ldflags -X main.version=<semver>`; keep it a `var`. `main` is the only place that wires components to the status registry.
 - `internal/config` — state file (tunnel token, agent credential). `LoadPublic` reads only the connector id and control plane URL; diagnostics and the bundle use it, never `Load`.
 - `internal/enroll` — enrollment with the control plane.
 - `internal/supervisor` — runs `cloudflared tunnel --metrics <loopback addr> run` with the token in the environment only. The metrics listener is always pinned to loopback (a free port per start by default). The child gets an explicit allow-list of environment variables (`childEnv`), never the agent's whole environment; add a name there only if cloudflared needs it.
@@ -32,18 +32,23 @@ Customer-network connector daemon (Go). It wraps a pinned `cloudflared`, enrolls
 - `internal/console` — the local admin console (`run --console-listen`, off by default): its own loopback listener and handler, server-rendered `html/template` pages, embedded CSS, no script, no external resource. Sign-in is a one-time code from `console.token` exchanged once for a server-side session (SHA-256 of the id, 15 min idle, 8 h absolute, `MaxSessions`). Every request: exact Host, the security header set, no CORS. Every non-GET: `checkOrigin` (the Sec-Fetch-Site / Origin matrix in `http.go`) **and** the session's synchronizer token. GET handlers change nothing. Directory tools call `bridge.Server.Query` / `Lookup` (the same validation as `/v1/search`, single page, no cursor). Actions log `agentd_console_action` with action and outcome only; never log or render their inputs. No `template.HTML` on any data. Do not add config editing, import or export, file-path inputs, or anything that runs a command.
 - `internal/doctor` — preflight checks with `ok`/`warn`/`fail`/`skipped`, duration, detail and hint: egress (UDP/TCP 7844, QUIC), cloudflared version, control plane HTTPS and clock skew, proxy use, and the bridge (config, JWKS, LDAP TCP/TLS/bind/base DN). A dependent check is skipped, never run, after a failure.
 - `internal/bundle` — the support bundle. Redaction is by allow-list: build each file from named fields; never copy a document and strip it. The bundle path must not read the tunnel token, agent token or bind password (it uses `config.LoadPublic`, `bridge.LoadConfigWithoutSecrets` and `doctor` without secrets).
+- `internal/bridge/credkey` — the bridge's HPKE key pair (`bridge-hpke.key` beside the state file, owner-only, written through `internal/localfile`) and the password context layout (info and AAD) with its worked vector. Never in the bridge config, never logged, never read by the bundle (doctor only stats it there).
+- `internal/bridge/ldaptest` — in-process LDAPS directory for tests and local trials (AD bind diagnostics, paging, nested groups). Nothing in the agent imports it.
+- `internal/bridge/testclient` — the reference client for `POST /v1/verify-credentials` (token, HPKE, body) that the VerifyX Worker must match.
 - `internal/bridge` — directory bridge (below).
 
 ## Directory bridge (`internal/bridge`)
 
-Optional loopback HTTP server (`GET /v1/health`, `POST /v1/search`) that turns a narrow API into LDAP calls for the tenant Worker. Off unless `run --bridge-config <file>` (or `VERIFYX_BRIDGE_CONFIG`) is set; the config's `connector_id` must match the enrolled connector.
+Optional loopback HTTP server (`GET /v1/health`, `POST /v1/search`, `POST /v1/verify-credentials`) that turns a narrow API into LDAP calls for the tenant Worker. Off unless `run --bridge-config <file>` (or `VERIFYX_BRIDGE_CONFIG`) is set; the config's `connector_id` must match the enrolled connector.
 
 - Every request needs a `verifyx-bridge+jwt` token: ES256, verified with go-jose against the JWKS of the issuer pinned in the config. The claim profile is the doc comment in `internal/bridge/reqauth/reqauth.go`. It is a contract with the VerifyX service: do not change it without a matching change there.
 - LDAPS or StartTLS only. Bind failures are never retried.
 - Searches stay inside `ldap.base_dn` and the attribute allow-list; the filter is walked after compiling, not pattern-matched. Requested attributes may carry only the AD range option (`member;range=0-1499`).
 - Paging: Active Directory ties a paging cookie to its connection, so a search with more pages keeps its LDAP connection open behind an opaque cursor (returned in the `cookie` field) in `internal/bridge/ldapconn/cursor.go`. The cursor is bound to the query, one request at a time, 60 s idle TTL, 32 open at most (a full table refuses new paged searches), and closed after the last page, on error and on shutdown.
 - `run` waits (bounded) for the bridge to shut down; a stop the operator asked for (SIGINT/SIGTERM) exits 0.
-- Not built yet: credential verification, sync, Kerberos, password handling.
+- Credential verification (`verify.go`, `verify_http.go`; contract in `doc.go`, HPKE layout in `credkey`): it is a contract with the VerifyX service, like the claim profile. The user is found with the service account, bound on a separate connection as the found DN only (never a caller-supplied DN, never an empty password), and read back with the service account. Ambiguous logins never bind. `not_found` performs the equalising bind. The per-user failure throttle (`throttle.go`) answers `throttled` without contacting the directory. The bridge's public keys go to the control plane in the heartbeat's `bridge_keys`, never through the tunnel.
+- The console never gets a form that takes a user's password; `directory verify` on the command line is the local test.
+- Not built yet: sync, Kerberos, password change or reset.
 
 ## Known gaps
 

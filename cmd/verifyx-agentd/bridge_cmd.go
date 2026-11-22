@@ -1,0 +1,265 @@
+package main
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/Tanver-Hasan/verifyx-agentd/internal/bridge"
+	"github.com/Tanver-Hasan/verifyx-agentd/internal/bridge/credkey"
+	"github.com/Tanver-Hasan/verifyx-agentd/internal/heartbeat"
+	"github.com/Tanver-Hasan/verifyx-agentd/internal/status"
+)
+
+const suiteName = "DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, ChaCha20-Poly1305 (kem 32, kdf 1, aead 3)"
+
+// reportBridgeKeys records the key ring's public facts in the registry.
+func reportBridgeKeys(reg *status.Registry, ring *credkey.Ring) {
+	keys := ring.Keys()
+	prevKID := ""
+	var prevNotAfter *time.Time
+	if len(keys) > 1 {
+		prevKID, prevNotAfter = keys[1].KID, keys[1].NotAfter
+	}
+	reg.BridgeHPKEKey(keys[0].KID, keys[0].CreatedAt, prevKID, prevNotAfter)
+}
+
+// heartbeatKeys converts the ring's public keys to the heartbeat's
+// bridge_keys entries.
+func heartbeatKeys(keys []credkey.PublicKey) []heartbeat.BridgeKey {
+	out := make([]heartbeat.BridgeKey, 0, len(keys))
+	for _, k := range keys {
+		e := heartbeat.BridgeKey{
+			KID: k.KID, KEM: credkey.KEMID, KDF: credkey.KDFID, AEAD: credkey.AEADID,
+			PublicKey: base64.RawURLEncoding.EncodeToString(k.Public), CreatedAt: k.CreatedAt.Unix(),
+		}
+		if k.NotAfter != nil {
+			na := k.NotAfter.Unix()
+			e.NotAfter = &na
+		}
+		out = append(out, e)
+	}
+	return out
+}
+
+// cmdBridge: "bridge key show" and "bridge key rotate".
+func cmdBridge(args []string, out io.Writer) error {
+	if len(args) < 2 || args[0] != "key" || (args[1] != "show" && args[1] != "rotate") {
+		return &exitError{code: 2, msg: "usage: verifyx-agentd bridge key show|rotate [--state <path>] [--bridge-config <path>] [--json]"}
+	}
+	sub := args[1]
+	fs := flag.NewFlagSet("bridge key "+sub, flag.ContinueOnError)
+	statePath := fs.String("state", "", "state file path (the key lives beside it)")
+	bridgeConfig := fs.String("bridge-config", os.Getenv("VERIFYX_BRIDGE_CONFIG"), "bridge config (for hpke.previous_key_grace; the bind password is not read)")
+	asJSON := fs.Bool("json", false, "show: emit JSON")
+	if err := fs.Parse(args[2:]); err != nil {
+		return err
+	}
+	path, err := statePathOrDefault(*statePath)
+	if err != nil {
+		return err
+	}
+	opts := credkey.Options{}
+	if *bridgeConfig != "" {
+		cfg, err := bridge.LoadConfigWithoutSecrets(*bridgeConfig)
+		if err != nil {
+			return err
+		}
+		opts.Grace = time.Duration(cfg.HPKE.PreviousKeyGrace)
+	}
+	keyPath := filepath.Join(filepath.Dir(path), credkey.FileName)
+	var ring *credkey.Ring
+	if sub == "rotate" {
+		ring, err = credkey.Rotate(keyPath, opts)
+	} else {
+		ring, err = credkey.Load(keyPath, opts)
+	}
+	if err != nil {
+		return err
+	}
+	keys := ring.Keys()
+	if *asJSON && sub == "show" {
+		enc := json.NewEncoder(out)
+		enc.SetIndent("", "  ")
+		return enc.Encode(map[string]any{"bridge_keys": heartbeatKeys(keys)})
+	}
+	if sub == "rotate" {
+		fmt.Fprintln(out, "rotated the bridge's password-encryption key")
+	}
+	for i, k := range keys {
+		label := "current key"
+		if i > 0 {
+			label = "previous key"
+		}
+		fmt.Fprintf(out, "%s:\n", label)
+		fmt.Fprintf(out, "  kid:         %s\n", k.KID)
+		fmt.Fprintf(out, "  suite:       %s\n", suiteName)
+		fmt.Fprintf(out, "  public key:  %s\n", base64.RawURLEncoding.EncodeToString(k.Public))
+		fmt.Fprintf(out, "  created:     %s\n", k.CreatedAt.UTC().Format(time.RFC3339))
+		if k.NotAfter != nil {
+			fmt.Fprintf(out, "  valid until: %s (then deleted)\n", k.NotAfter.UTC().Format(time.RFC3339))
+		}
+	}
+	if sub == "rotate" {
+		fmt.Fprintln(out, "\nA running agent picks the new key up and publishes it to the control plane on its next heartbeat (within 30 s).")
+	}
+	return nil
+}
+
+// Overridable for tests.
+var (
+	stdinIsTerminalFn           = stdinIsTerminal
+	promptPasswordFn            = readPasswordNoEcho
+	stdinReader       io.Reader = os.Stdin
+)
+
+const verifyWarning = "This performs a real bind against the directory as this user. A wrong password counts toward the account's lockout policy."
+
+// readPasswordSource returns the password from --password-file (a path, or
+// "-" for standard input) or, without it, from a no-echo prompt on the
+// terminal. Exactly one trailing newline is removed; passwords may contain
+// spaces.
+func readPasswordSource(file string, errOut io.Writer) ([]byte, error) {
+	if file == "" {
+		if !stdinIsTerminalFn() {
+			return nil, errors.New("standard input is not a terminal; pass --password-file - to read the password from it")
+		}
+		fmt.Fprintln(errOut, verifyWarning)
+		return promptPasswordFn("Password: ")
+	}
+	var r io.Reader
+	if file == "-" {
+		r = stdinReader
+	} else {
+		f, err := os.Open(file)
+		if err != nil {
+			return nil, fmt.Errorf("--password-file: %w", err)
+		}
+		defer f.Close()
+		r = f
+	}
+	line, err := readLine(io.LimitReader(r, 2048))
+	if err != nil {
+		return nil, fmt.Errorf("--password-file: %w", err)
+	}
+	return line, nil
+}
+
+func trimNewline(b []byte) []byte {
+	if n := len(b); n > 0 && b[n-1] == '\n' {
+		b = b[:n-1]
+		if n := len(b); n > 0 && b[n-1] == '\r' {
+			b = b[:n-1]
+		}
+	}
+	return b
+}
+
+// cmdDirectoryVerify runs one credential check locally through the same
+// code path as POST /v1/verify-credentials, without HPKE.
+func cmdDirectoryVerify(args []string, out io.Writer) error {
+	fs := flag.NewFlagSet("directory verify", flag.ContinueOnError)
+	bridgeConfig := fs.String("bridge-config", os.Getenv("VERIFYX_BRIDGE_CONFIG"), "directory bridge config file")
+	login := fs.String("login", "", "the identifier the user signs in with")
+	passwordFile := fs.String("password-file", "", "read the password from this file; - reads standard input (default: prompt on the terminal)")
+	groups := fs.String("groups", "direct", "none, direct or nested")
+	attributes := fs.String("attributes", "", "comma-separated attributes to return (default: the config's default_attributes)")
+	asJSON := fs.Bool("json", false, "print the result in the bridge's wire format")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *bridgeConfig == "" || *login == "" {
+		return &exitError{code: 2, msg: "--bridge-config (or VERIFYX_BRIDGE_CONFIG) and --login are required"}
+	}
+	cfg, err := bridge.LoadConfig(*bridgeConfig)
+	if err != nil {
+		return err
+	}
+	password, err := readPasswordSource(*passwordFile, os.Stderr)
+	if err != nil {
+		return &exitError{code: 2, msg: err.Error()}
+	}
+	defer clear(password)
+	if *passwordFile != "" {
+		fmt.Fprintln(os.Stderr, verifyWarning)
+	}
+	srv, err := bridge.New(cfg, bridge.Deps{Logger: slog.New(slog.DiscardHandler), Version: version})
+	if err != nil {
+		return err
+	}
+	defer srv.Close()
+	var attrs []string
+	if *attributes != "" {
+		for _, a := range strings.Split(*attributes, ",") {
+			attrs = append(attrs, strings.TrimSpace(a))
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	res, err := srv.VerifyCredentials(ctx, bridge.VerifyRequest{Login: *login, Password: password, Attributes: attrs, Groups: *groups})
+	if err != nil {
+		if bridge.IsRejected(err) {
+			return &exitError{code: 2, msg: "refused: " + bridge.QueryFailure(err)}
+		}
+		return &exitError{code: 1, msg: err.Error()}
+	}
+	if *asJSON {
+		b, err := bridge.VerifyResponseJSON(res)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintln(out, string(b))
+	} else {
+		writeVerifyResult(out, res)
+	}
+	if res.Result != bridge.ResultOK {
+		return &exitError{code: 1}
+	}
+	return nil
+}
+
+func writeVerifyResult(out io.Writer, res *bridge.VerifyResult) {
+	fmt.Fprintf(out, "result:    %s\n", res.Result)
+	fmt.Fprintf(out, "directory: %s\n", res.DirectoryKind)
+	if res.RetryAfterSeconds > 0 {
+		fmt.Fprintf(out, "retry in:  %d s (the bridge stops before the directory locks the account)\n", res.RetryAfterSeconds)
+	}
+	if res.User == nil {
+		return
+	}
+	fmt.Fprintf(out, "dn:        %s\n", res.User.DN)
+	fmt.Fprintf(out, "guid:      %s\n", res.User.ObjectGUID)
+	names := make([]string, 0, len(res.User.Attributes))
+	for n := range res.User.Attributes {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	for _, n := range names {
+		for _, v := range res.User.Attributes[n].Values {
+			fmt.Fprintf(out, "  %s: %s\n", n, v)
+		}
+	}
+	if res.GroupsRequested {
+		extra := ""
+		if res.GroupsTruncated {
+			extra = " (truncated at nested_group_limit)"
+		}
+		if res.GroupsFallback != "" {
+			extra += " (nested not supported by this directory; direct groups shown)"
+		}
+		fmt.Fprintf(out, "groups: %d%s\n", len(res.Groups), extra)
+		for _, g := range res.Groups {
+			fmt.Fprintf(out, "  %s (%s)\n", g.Name, g.DN)
+		}
+	}
+}

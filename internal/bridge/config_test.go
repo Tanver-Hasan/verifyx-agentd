@@ -188,3 +188,66 @@ func TestConfigAcceptsLoopbackVariants(t *testing.T) {
 		}
 	}
 }
+
+func TestConfigVerifyDefaults(t *testing.T) {
+	cfg, err := parse(t, baseConfig(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := cfg.VerifySettings()
+	if strings.Join(v.LoginAttributes, ",") != "userPrincipalName,sAMAccountName,mail" || v.UserFilter != DefaultUserFilter ||
+		v.GroupNameAttribute != "cn" || v.NestedGroupLimit != 500 || v.MaxFailures != 5 || v.FailureWindow != 15*time.Minute ||
+		v.Cooldown != 15*time.Minute || v.MaxConcurrent != 8 || v.RatePerMinute != 120 || v.PreviousKeyGrace != 24*time.Hour || !v.Enabled {
+		t.Fatalf("defaults = %+v", v)
+	}
+	if strings.Join(v.DefaultAttributes, ",") != "userPrincipalName,sAMAccountName,mail,givenName,sn,displayName" {
+		t.Fatalf("default_attributes = %v", v.DefaultAttributes)
+	}
+	// A custom allow-list without the default login attributes turns
+	// sign-in off rather than failing the bridge.
+	m := baseConfig(t)
+	ldapSection(m)["allowed_attributes"] = []string{"cn", "objectGUID"}
+	cfg, err = parse(t, m)
+	if err != nil || cfg.VerifySettings().Enabled {
+		t.Fatalf("custom allow-list: %v %+v", err, cfg.VerifySettings())
+	}
+}
+
+func TestConfigVerifyRejections(t *testing.T) {
+	cases := map[string]func(m map[string]any){
+		"login attribute not allowed":    func(m map[string]any) { m["login_attributes"] = []string{"unicodePwd"} },
+		"login attribute not a login":    func(m map[string]any) { m["login_attributes"] = []string{"memberOf"} },
+		"login attributes empty":         func(m map[string]any) { m["login_attributes"] = []string{} },
+		"login attribute twice":          func(m map[string]any) { m["login_attributes"] = []string{"mail", "MAIL"} },
+		"bad user filter":                func(m map[string]any) { m["user_filter"] = "(objectClass=user" },
+		"default attribute not allowed":  func(m map[string]any) { m["default_attributes"] = []string{"unicodePwd"} },
+		"group name not allowed":         func(m map[string]any) { m["group_name_attribute"] = "description" },
+		"nested limit too high":          func(m map[string]any) { m["nested_group_limit"] = 5001 },
+		"max failures zero after negate": func(m map[string]any) { m["auth"] = map[string]any{"max_failures": -1} },
+		"max failures too high":          func(m map[string]any) { m["auth"] = map[string]any{"max_failures": 101} },
+		"window too short":               func(m map[string]any) { m["auth"] = map[string]any{"failure_window": "10s"} },
+		"cooldown too long":              func(m map[string]any) { m["auth"] = map[string]any{"cooldown": "48h"} },
+		"concurrency too high":           func(m map[string]any) { m["auth"] = map[string]any{"max_concurrent": 1000} },
+		"rate too high":                  func(m map[string]any) { m["auth"] = map[string]any{"rate_per_minute": 20000} },
+		"unknown auth field":             func(m map[string]any) { m["auth"] = map[string]any{"lockout": 3} },
+		"grace too short":                func(m map[string]any) { m["hpke"] = map[string]any{"previous_key_grace": "10s"} },
+		"grace too long":                 func(m map[string]any) { m["hpke"] = map[string]any{"previous_key_grace": "1000h"} },
+		"hpke private key inline":        func(m map[string]any) { m["hpke"] = map[string]any{"private_key": "x"} },
+	}
+	for name, mutate := range cases {
+		t.Run(name, func(t *testing.T) {
+			m := baseConfig(t)
+			mutate(m)
+			if _, err := parse(t, m); err == nil {
+				t.Fatal("accepted")
+			}
+		})
+	}
+	m := baseConfig(t)
+	m["login_attributes"] = []string{"SAMACCOUNTNAME"}
+	m["user_filter"] = OpenLDAPUserFilter
+	cfg, err := parse(t, m)
+	if err != nil || cfg.LoginAttributes[0] != "sAMAccountName" {
+		t.Fatalf("canonical spelling: %v %v", err, cfg)
+	}
+}

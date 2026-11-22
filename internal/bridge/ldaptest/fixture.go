@@ -1,0 +1,135 @@
+package ldaptest
+
+import (
+	"encoding/binary"
+	"fmt"
+	"strconv"
+)
+
+// Fixture names. Every value is fake.
+const (
+	BaseDN      = "DC=corp,DC=example"
+	ServiceDN   = "CN=svc-verifyx,OU=Service,DC=corp,DC=example"
+	ServicePass = "Svc-Fake-Pass-1"
+	AdaDN       = "CN=Ada Lovelace,OU=People,DC=corp,DC=example"
+	AdaPass     = "Correct-Horse-Battery-1"
+	StaffDN     = "CN=Staff,OU=Groups,DC=corp,DC=example"
+	AllStaffDN  = "CN=All Staff,OU=Groups,DC=corp,DC=example"
+	DomUsersDN  = "CN=Domain Users,CN=Users,DC=corp,DC=example"
+	OutsideDN   = "CN=Partner Access,OU=Groups,DC=partner,DC=example"
+	ManyDN      = "CN=Many Groups,OU=People,DC=corp,DC=example"
+	ManyPass    = "Many-Pass-1"
+	// StatePass is the password of every account-state user.
+	StatePass = "State-Pass-1"
+)
+
+// DomainSID is the fixture domain's SID prefix (S-1-5-21-1001-2002-3003).
+var DomainSID = []uint32{21, 1001, 2002, 3003}
+
+// SID encodes a binary objectSid: S-1-5-<sub...>.
+func SID(sub ...uint32) []byte {
+	b := []byte{1, byte(len(sub)), 0, 0, 0, 0, 0, 5}
+	for _, s := range sub {
+		b = binary.LittleEndian.AppendUint32(b, s)
+	}
+	return b
+}
+
+func domainSID(rid uint32) []byte { return SID(append(append([]uint32(nil), DomainSID...), rid)...) }
+
+// GUID returns a 16-byte objectGUID whose bytes are all n.
+func GUID(n byte) []byte {
+	g := make([]byte, 16)
+	for i := range g {
+		g[i] = n
+	}
+	return g
+}
+
+func b(s ...string) [][]byte {
+	out := make([][]byte, len(s))
+	for i, v := range s {
+		out[i] = []byte(v)
+	}
+	return out
+}
+
+// StateUser is an account that binds with StatePass but is refused with an
+// AD sub-code.
+type StateUser struct {
+	Login string // sAMAccountName and the left part of userPrincipalName
+	Sub   string // AD diagnostic sub-code, e.g. "775"
+}
+
+// StateUsers covers every AD sub-code the bridge maps.
+var StateUsers = []StateUser{
+	{"locked", "775"}, {"disabled", "533"}, {"pwexpired", "532"}, {"mustchange", "773"},
+	{"acctexpired", "701"}, {"logonhours", "530"}, {"workstation", "531"}, {"nosuchuser", "525"},
+}
+
+func user(dn, sam string, guid byte, rid uint32) *Entry {
+	return &Entry{DN: dn, Attrs: map[string][][]byte{
+		"objectClass":       b("top", "person", "organizationalPerson", "user"),
+		"objectCategory":    b("person"),
+		"sAMAccountName":    b(sam),
+		"userPrincipalName": b(sam + "@corp.example"),
+		"mail":              b(sam + "@corp.example"),
+		"cn":                b(sam),
+		"objectGUID":        {GUID(guid)},
+		"objectSid":         {domainSID(rid)},
+		"primaryGroupID":    b("513"),
+	}}
+}
+
+func group(dn, name string, guid byte, rid uint32, members ...string) *Entry {
+	return &Entry{DN: dn, Attrs: map[string][][]byte{
+		"objectClass": b("top", "group"),
+		"cn":          b(name),
+		"objectGUID":  {GUID(guid)},
+		"objectSid":   {domainSID(rid)},
+		"member":      b(members...),
+	}}
+}
+
+// ADFixture adds an Active Directory-like tree: the service account, Ada
+// (direct member of Staff, Staff nested in All Staff, primary group Domain
+// Users, memberOf also listing a group outside the base DN), one user per
+// account state, two users sharing a mail address, and a user in manyGroups
+// groups.
+func (s *Server) ADFixture(manyGroups int) {
+	s.AD = true
+	svc := &Entry{DN: ServiceDN, Password: ServicePass, Attrs: map[string][][]byte{"objectClass": b("user"), "cn": b("svc-verifyx")}}
+	ada := user(AdaDN, "ada", 0xa1, 1105)
+	ada.Password = AdaPass
+	ada.Attrs["givenName"] = b("Ada")
+	ada.Attrs["sn"] = b("Lovelace")
+	ada.Attrs["displayName"] = b("Ada Lovelace")
+	ada.Attrs["memberOf"] = b(StaffDN, OutsideDN)
+	ada.Attrs["unicodePwd"] = b("never-returned")
+	entries := []*Entry{
+		svc, ada,
+		group(StaffDN, "Staff", 0xb1, 1201, AdaDN),
+		group(AllStaffDN, "All Staff", 0xb2, 1202, StaffDN),
+		group(DomUsersDN, "Domain Users", 0xb3, 513),
+	}
+	for i, st := range StateUsers {
+		u := user(fmt.Sprintf("CN=%s,OU=People,%s", st.Login, BaseDN), st.Login, byte(0xc0+i), uint32(1300+i))
+		u.Password = StatePass
+		u.BindCode = 49 // invalidCredentials, refined by the AD sub-code
+		u.BindDiag = ADBindDiag(st.Sub)
+		entries = append(entries, u)
+	}
+	for i, n := range []string{"twin1", "twin2"} {
+		u := user(fmt.Sprintf("CN=%s,OU=People,%s", n, BaseDN), n, byte(0xd0+i), uint32(1400+i))
+		u.Attrs["mail"] = b("dup@corp.example")
+		u.Password = StatePass
+		entries = append(entries, u)
+	}
+	many := user(ManyDN, "many", 0xe0, 1500)
+	many.Password = ManyPass
+	entries = append(entries, many)
+	for i := range manyGroups {
+		entries = append(entries, group("CN=G"+strconv.Itoa(i)+",OU=Groups,"+BaseDN, "G"+strconv.Itoa(i), 0xf0, uint32(2000+i), ManyDN))
+	}
+	s.Add(entries...)
+}

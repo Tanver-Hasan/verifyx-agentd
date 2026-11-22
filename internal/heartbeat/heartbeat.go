@@ -4,7 +4,20 @@
 // Wire contract (POST {controlPlane}/connectors/{id}/heartbeat, bearer agent
 // token; every field optional, unknown keys ignored by the control plane):
 //
-//	{"version": "<= 64 chars", "health": Health}
+//	{"version": "<= 64 chars", "health": Health, "bridge_keys": [BridgeKey, ...]}
+//
+// bridge_keys (at most two entries, omitted when the bridge has no key) is
+// the directory bridge's HPKE public key for password encryption, and
+// during its grace period the rotated-out key:
+//
+//	{"kid": "<base64url SHA-256 of the raw public key>", "kem": 32, "kdf": 1, "aead": 3,
+//	 "public_key": "<base64url raw X25519 key>", "created_at": <unix seconds>,
+//	 "not_after": <unix seconds> | null}
+//
+// It travels here, on the agent's own HTTPS channel to the control plane,
+// and never through the tunnel: the tunnel path is what the encryption
+// protects against, so a key fetched over it could be substituted. A
+// control plane that does not know the member ignores it.
 //
 // The response is 200 {"ok": true, "health": "stored" | "rejected" | "absent"}
 // (400 only for an invalid version). "rejected" means the heartbeat counted
@@ -29,8 +42,23 @@ import (
 
 // Payload is the heartbeat body.
 type Payload struct {
-	Version string  `json:"version,omitempty"`
-	Health  *Health `json:"health,omitempty"`
+	Version    string      `json:"version,omitempty"`
+	Health     *Health     `json:"health,omitempty"`
+	BridgeKeys []BridgeKey `json:"bridge_keys,omitempty"`
+}
+
+// MaxBridgeKeys bounds Payload.BridgeKeys.
+const MaxBridgeKeys = 2
+
+// BridgeKey is one published bridge HPKE public key.
+type BridgeKey struct {
+	KID       string `json:"kid"`
+	KEM       uint16 `json:"kem"`
+	KDF       uint16 `json:"kdf"`
+	AEAD      uint16 `json:"aead"`
+	PublicKey string `json:"public_key"`
+	CreatedAt int64  `json:"created_at"`
+	NotAfter  *int64 `json:"not_after"`
 }
 
 // Health is the contract's health object. Build it with package
@@ -200,6 +228,9 @@ func (s *Sender) Run(ctx context.Context, observe func() Payload) {
 // send posts one heartbeat and reports the outcome.
 func (s *Sender) send(ctx context.Context, payload Payload) {
 	payload.Version = s.version
+	if len(payload.BridgeKeys) > MaxBridgeKeys {
+		payload.BridgeKeys = payload.BridgeKeys[:MaxBridgeKeys]
+	}
 	status, errKind, result, skew := s.post(ctx, payload)
 	if s.reporter == nil || ctx.Err() != nil {
 		return

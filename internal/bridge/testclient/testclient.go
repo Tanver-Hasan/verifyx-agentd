@@ -1,0 +1,166 @@
+// Package testclient is the reference client for the directory bridge's
+// POST /v1/verify-credentials: it does exactly what the VerifyX tenant
+// Worker must do, in the required order, so the Worker implementation can
+// be compared with it line by line.
+//
+//  1. Pick a fresh jti for the request token.
+//  2. HPKE-encrypt the password to the bridge key (credkey.Seal) with
+//     info = credkey.Info(connector_id, issuer) and
+//     aad  = credkey.AAD(jti, login), login exactly as it goes in the body.
+//  3. Build the JSON body with kid, enc and ct (base64url, no padding).
+//  4. Sign a verifyx-bridge+jwt (ES256) over method, path and the SHA-256 of
+//     that exact body, with the same jti (package reqauth's claim profile).
+//  5. POST the body with "Authorization: Bearer <token>".
+//
+// It is used by the bridge's tests and for local trials; the agent itself
+// never imports it.
+package testclient
+
+import (
+	"bytes"
+	"context"
+	"crypto/ecdsa"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"time"
+
+	jose "github.com/go-jose/go-jose/v4"
+	"github.com/go-jose/go-jose/v4/jwt"
+
+	"github.com/Tanver-Hasan/verifyx-agentd/internal/bridge/credkey"
+	"github.com/Tanver-Hasan/verifyx-agentd/internal/bridge/reqauth"
+)
+
+// Client calls a bridge as the tenant Worker would.
+type Client struct {
+	// BaseURL is the bridge's URL, e.g. "http://127.0.0.1:7391".
+	BaseURL     string
+	Issuer      string
+	ConnectorID string
+	// SigningKey and KeyID are the tenant's ES256 token-signing key and the
+	// kid under which the issuer's JWKS publishes it.
+	SigningKey *ecdsa.PrivateKey
+	KeyID      string
+	HTTP       *http.Client
+}
+
+// Password is the request body's password object.
+type Password struct {
+	KID  string `json:"kid"`
+	Enc  string `json:"enc"`
+	CT   string `json:"ct"`
+	KEM  uint16 `json:"kem"`
+	KDF  uint16 `json:"kdf"`
+	AEAD uint16 `json:"aead"`
+}
+
+// Request is the request body.
+type Request struct {
+	Login           string   `json:"login"`
+	LoginAttributes []string `json:"login_attributes,omitempty"`
+	Password        Password `json:"password"`
+	Attributes      []string `json:"attributes,omitempty"`
+	Groups          string   `json:"groups,omitempty"`
+}
+
+// Input is one verification.
+type Input struct {
+	Login           string
+	Password        string
+	LoginAttributes []string
+	Attributes      []string
+	Groups          string
+	// BridgeKey is the bridge's published public key (from the control
+	// plane, never from the tunnel).
+	BridgeKey credkey.PublicKey
+}
+
+// NewJTI returns a random request token id.
+func NewJTI() string {
+	var b [16]byte
+	_, _ = rand.Read(b[:])
+	return hex.EncodeToString(b[:])
+}
+
+// Body builds the encrypted request body for jti.
+func (c *Client) Body(in Input, jti string) ([]byte, error) {
+	info, err := credkey.Info(c.ConnectorID, c.Issuer)
+	if err != nil {
+		return nil, err
+	}
+	aad, err := credkey.AAD(jti, in.Login)
+	if err != nil {
+		return nil, err
+	}
+	enc, ct, err := credkey.Seal(in.BridgeKey.Public, info, aad, []byte(in.Password))
+	if err != nil {
+		return nil, err
+	}
+	b64 := base64.RawURLEncoding.EncodeToString
+	return json.Marshal(Request{
+		Login: in.Login, LoginAttributes: in.LoginAttributes, Attributes: in.Attributes, Groups: in.Groups,
+		Password: Password{KID: in.BridgeKey.KID, Enc: b64(enc), CT: b64(ct), KEM: credkey.KEMID, KDF: credkey.KDFID, AEAD: credkey.AEADID},
+	})
+}
+
+// Token signs the request token for one request.
+func (c *Client) Token(method, path string, body []byte, jti string) (string, error) {
+	sig, err := jose.NewSigner(jose.SigningKey{Algorithm: jose.ES256, Key: c.SigningKey},
+		(&jose.SignerOptions{}).WithType(reqauth.TokenType).WithHeader("kid", c.KeyID))
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(body)
+	now := time.Now()
+	return jwt.Signed(sig).Claims(map[string]any{
+		"iss":         c.Issuer,
+		"aud":         reqauth.AudiencePrefix + c.ConnectorID,
+		"iat":         now.Unix(),
+		"exp":         now.Add(60 * time.Second).Unix(),
+		"jti":         jti,
+		"htm":         method,
+		"htu_path":    path,
+		"body_sha256": base64.RawURLEncoding.EncodeToString(sum[:]),
+	}).Serialize()
+}
+
+// VerifyCredentials performs one POST /v1/verify-credentials and returns
+// the HTTP status and response body.
+func (c *Client) VerifyCredentials(ctx context.Context, in Input) (int, []byte, error) {
+	const path = "/v1/verify-credentials"
+	jti := NewJTI()
+	body, err := c.Body(in, jti)
+	if err != nil {
+		return 0, nil, err
+	}
+	tok, err := c.Token(http.MethodPost, path, body, jti)
+	if err != nil {
+		return 0, nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.BaseURL+path, bytes.NewReader(body))
+	if err != nil {
+		return 0, nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+tok)
+	req.Header.Set("Content-Type", "application/json")
+	hc := c.HTTP
+	if hc == nil {
+		hc = &http.Client{Timeout: 30 * time.Second}
+	}
+	resp, err := hc.Do(req)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer resp.Body.Close()
+	b, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return 0, nil, fmt.Errorf("read response: %w", err)
+	}
+	return resp.StatusCode, b, nil
+}

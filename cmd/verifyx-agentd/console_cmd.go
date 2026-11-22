@@ -26,6 +26,7 @@ import (
 
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/allowlist"
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/bridge"
+	"github.com/Tanver-Hasan/verifyx-agentd/internal/bridge/credkey"
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/console"
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/statusapi"
 )
@@ -162,8 +163,11 @@ func cmdEvents(args []string, out io.Writer) error {
 // validation and service account, without widening the status listener.
 // Results go to this terminal only.
 func cmdDirectory(args []string, out io.Writer) error {
+	if len(args) > 0 && args[0] == "verify" {
+		return cmdDirectoryVerify(args[1:], out)
+	}
 	if len(args) == 0 || (args[0] != "test" && args[0] != "lookup") {
-		return &exitError{code: 2, msg: "usage: verifyx-agentd directory test|lookup --bridge-config <path> ..."}
+		return &exitError{code: 2, msg: "usage: verifyx-agentd directory test|lookup|verify --bridge-config <path> ..."}
 	}
 	sub := args[0]
 	fs := flag.NewFlagSet("directory "+sub, flag.ContinueOnError)
@@ -266,6 +270,7 @@ func cmdConfig(args []string, out io.Writer) error {
 		return err
 	}
 	e := cfg.Effective()
+	v := cfg.VerifySettings()
 	rows := [][2]string{
 		{"bridge config file", *bridgeConfig},
 		{"listen", e.Listen},
@@ -281,6 +286,14 @@ func cmdConfig(args []string, out io.Writer) error {
 		{"bind password", e.LDAP.BindPasswordSource},
 		{"ldap.base_dn", e.LDAP.BaseDN},
 		{"ldap.allowed_attributes", strings.Join(e.LDAP.AllowedAttributes, ", ")},
+		{"login_attributes", orNotSet(strings.Join(v.LoginAttributes, ", "))},
+		{"user_filter", v.UserFilter},
+		{"default_attributes", strings.Join(v.DefaultAttributes, ", ")},
+		{"group_name_attribute", v.GroupNameAttribute},
+		{"nested_group_limit", fmt.Sprint(v.NestedGroupLimit)},
+		{"auth", fmt.Sprintf("max_failures %d, failure_window %s, cooldown %s, max_concurrent %d, rate_per_minute %d",
+			v.MaxFailures, v.FailureWindow, v.Cooldown, v.MaxConcurrent, v.RatePerMinute)},
+		{"hpke", fmt.Sprintf("previous_key_grace %s; key file %s", v.PreviousKeyGrace, filepath.Join(filepath.Dir(path), credkey.FileName))},
 	}
 	for _, r := range rows {
 		fmt.Fprintf(out, "%-24s %s\n", r[0]+":", r[1])

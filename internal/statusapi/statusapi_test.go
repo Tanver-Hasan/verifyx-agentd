@@ -176,7 +176,7 @@ func TestOnlyGETAndOnlyKnownPaths(t *testing.T) {
 			t.Errorf("%s: CORS header present", m)
 		}
 	}
-	for _, p := range []string{"/", "/v1/health", "/v1/search", "/status/", "/debug/pprof/", "/metrics"} {
+	for _, p := range []string{"/", "/v1/health", "/v1/search", "/v1/verify-credentials", "/status/", "/debug/pprof/", "/metrics"} {
 		if code, _, _ := r.request(t, http.MethodGet, p, "", r.creds.Token); code != http.StatusNotFound {
 			t.Errorf("GET %s = %d", p, code)
 		}

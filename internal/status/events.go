@@ -63,6 +63,11 @@ var allowedEventFields = map[string]bool{
 	// the action's inputs.
 	"action":  true,
 	"outcome": true,
+	// Credential checks: a fixed result code, a boolean and a fixed kind.
+	// Never the login, DN or attributes.
+	"result":         true,
+	"user_found":     true,
+	"directory_kind": true,
 }
 
 // AllowedEventField reports whether key may be stored in an Event's Fields.

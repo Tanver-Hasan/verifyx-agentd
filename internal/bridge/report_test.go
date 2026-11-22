@@ -15,6 +15,13 @@ type fakeReporter struct {
 	auth    []string // "allow" or the deny reason
 	health  []bool
 	fetches [][2]any
+	results []string
+}
+
+func (r *fakeReporter) BridgeAuthentication(result string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.results = append(r.results, result)
 }
 
 func (r *fakeReporter) BridgeAuth(allowed bool, reason string) {

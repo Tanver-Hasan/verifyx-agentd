@@ -22,6 +22,7 @@ import (
 
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/allowlist"
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/bridge"
+	"github.com/Tanver-Hasan/verifyx-agentd/internal/bridge/credkey"
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/bundle"
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/config"
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/console"
@@ -67,6 +68,8 @@ func main() {
 		err = cmdEvents(os.Args[2:], os.Stdout)
 	case "directory":
 		err = cmdDirectory(os.Args[2:], os.Stdout)
+	case "bridge":
+		err = cmdBridge(os.Args[2:], os.Stdout)
 	case "config":
 		err = cmdConfig(os.Args[2:], os.Stdout)
 	case "version", "--version", "-v":
@@ -113,6 +116,9 @@ Usage:
   verifyx-agentd events [--state <path>] [--level <level>] [--event <text>] [--json]
   verifyx-agentd directory test   --bridge-config <path> [--filter <ldap filter>] [--scope base|one|sub]
   verifyx-agentd directory lookup --bridge-config <path> --attribute <name> --value <login>
+  verifyx-agentd directory verify --bridge-config <path> --login <value> [--password-file <path|->]
+                        [--groups none|direct|nested] [--attributes a,b] [--json]
+  verifyx-agentd bridge key show|rotate [--state <path>] [--bridge-config <path>] [--json]
   verifyx-agentd config show [--bridge-config <path>] [--state <path>]
   verifyx-agentd version`)
 }
@@ -254,6 +260,7 @@ func cmdRun(args []string) error {
 	var serveBridge func(context.Context) error
 	var bcfg *bridge.Config
 	var bridgeSrv *bridge.Server
+	var bridgeKeys *credkey.Ring
 	if *bridgeConfig != "" {
 		bcfg, err = bridge.LoadConfig(*bridgeConfig)
 		if err != nil {
@@ -262,7 +269,16 @@ func cmdRun(args []string) error {
 		if bcfg.ConnectorID != state.ConnectorID {
 			return errors.New("bridge config: connector_id does not match the enrolled connector")
 		}
-		srv, err := bridge.New(bcfg, bridge.Deps{Logger: slog.Default(), Version: version, Reporter: reg})
+		// The password-encryption key lives beside the state file, never in
+		// the bridge config; it is created on first use.
+		ring, err := credkey.LoadOrCreate(filepath.Join(filepath.Dir(path), credkey.FileName),
+			credkey.Options{Grace: time.Duration(bcfg.HPKE.PreviousKeyGrace)})
+		if err != nil {
+			return fmt.Errorf("bridge key: %w", err)
+		}
+		bridgeKeys = ring
+		reportBridgeKeys(reg, ring)
+		srv, err := bridge.New(bcfg, bridge.Deps{Logger: slog.Default(), Version: version, Reporter: reg, Keys: ring})
 		if err != nil {
 			return fmt.Errorf("bridge: %w", err)
 		}
@@ -283,8 +299,18 @@ func cmdRun(args []string) error {
 	sender := heartbeat.New(state.ControlPlane, state.ConnectorID, state.AgentToken, version, 30*time.Second)
 	sender.SetReporter(reg)
 	go sender.Run(hbCtx, func() heartbeat.Payload {
-		// The full health report, clamped to the control plane's contract.
-		return heartbeat.Payload{Health: healthreport.Build(reg.Snapshot())}
+		// The full health report, clamped to the control plane's contract,
+		// and the bridge's HPKE public keys (re-read first, so a rotation by
+		// "bridge key rotate" is published within one interval).
+		p := heartbeat.Payload{Health: healthreport.Build(reg.Snapshot())}
+		if bridgeKeys != nil {
+			if err := bridgeKeys.Refresh(); err != nil {
+				slog.Error("bridge key refresh failed", "event", "agentd_bridge_key_refresh_failed", "error_kind", "key_file")
+			}
+			reportBridgeKeys(reg, bridgeKeys)
+			p.BridgeKeys = heartbeatKeys(bridgeKeys.Keys())
+		}
+		return p
 	})
 
 	// cloudflared's version (for status) and readiness (every 15 s).
@@ -305,7 +331,8 @@ func cmdRun(args []string) error {
 			RunChecks: func(ctx context.Context) []doctor.Report {
 				return doctor.Run(ctx, doctor.Options{
 					Cloudflared: sup.Binary(), ControlPlane: state.ControlPlane, ConnectorID: state.ConnectorID,
-					Bridge: bcfg, WithSecrets: bcfg != nil,
+					StateDir: filepath.Dir(path),
+					Bridge:   bcfg, WithSecrets: bcfg != nil,
 				})
 			},
 			WriteBundle: func(ctx context.Context, w io.Writer) error {
@@ -496,6 +523,7 @@ func cmdDoctor(args []string) error {
 	}
 	opts := doctor.Options{Cloudflared: *cloudflared, BridgeConfig: *bridgeConfig, WithSecrets: true}
 	if path, err := statePathOrDefault(*statePath); err == nil {
+		opts.StateDir = filepath.Dir(path)
 		if pub, err := config.LoadPublic(path); err == nil {
 			opts.ControlPlane = pub.ControlPlane
 			opts.ConnectorID = pub.ConnectorID

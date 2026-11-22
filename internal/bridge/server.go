@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/bridge/ldapconn"
@@ -21,6 +22,7 @@ import (
 const (
 	routeHealth      = "/v1/health"
 	routeSearch      = "/v1/search"
+	routeVerify      = "/v1/verify-credentials"
 	maxResponseBytes = 4 << 20
 	shutdownTimeout  = 10 * time.Second
 )
@@ -43,6 +45,9 @@ type Deps struct {
 	// Reporter, when not nil, receives authorisation decisions, directory
 	// health results and JWKS fetch outcomes.
 	Reporter Reporter
+	// Keys opens passwords for POST /v1/verify-credentials. Nil leaves that
+	// route answering 503 not_configured (the local tools do not need it).
+	Keys PasswordKeys
 }
 
 // Reporter receives the bridge's health signals. reason is the reqauth
@@ -52,13 +57,22 @@ type Reporter interface {
 	BridgeAuth(allowed bool, reason string)
 	BridgeLDAPHealth(reachable bool)
 	BridgeJWKSFetch(ok bool, keys int)
+	// BridgeAuthentication counts one completed credential check by result
+	// code (one of VerifyResults).
+	BridgeAuthentication(result string)
+}
+
+// PasswordKeys opens an HPKE-encrypted password (*credkey.Ring).
+type PasswordKeys interface {
+	Open(kid string, enc, ct, info, aad []byte) ([]byte, error)
 }
 
 type nopReporter struct{}
 
-func (nopReporter) BridgeAuth(bool, string)   {}
-func (nopReporter) BridgeLDAPHealth(bool)     {}
-func (nopReporter) BridgeJWKSFetch(bool, int) {}
+func (nopReporter) BridgeAuth(bool, string)     {}
+func (nopReporter) BridgeLDAPHealth(bool)       {}
+func (nopReporter) BridgeJWKSFetch(bool, int)   {}
+func (nopReporter) BridgeAuthentication(string) {}
 
 // Server is the directory bridge HTTP server.
 type Server struct {
@@ -70,6 +84,13 @@ type Server struct {
 	allow   map[string]string
 	now     func() time.Time
 	report  Reporter
+
+	keys     PasswordKeys
+	cred     ldapconn.CredentialDirectory
+	gate     *rateGate
+	throttle *failureThrottle
+	kindMu   sync.Mutex
+	kind     string
 }
 
 // New builds a Server from a loaded configuration. It does not listen or
@@ -117,7 +138,13 @@ func New(cfg *Config, deps Deps) (*Server, error) {
 	if version == "" {
 		version = "dev"
 	}
-	return &Server{cfg: cfg, log: log, version: version, dir: dir, auth: auth, allow: allow, now: now, report: report}, nil
+	s := &Server{cfg: cfg, log: log, version: version, dir: dir, auth: auth, allow: allow, now: now, report: report, keys: deps.Keys}
+	if cd, ok := dir.(ldapconn.CredentialDirectory); ok {
+		s.cred = cd
+	}
+	s.gate = newRateGate(cfg.Auth.MaxConcurrent, cfg.Auth.RatePerMinute, now)
+	s.throttle = newFailureThrottle(cfg.Auth.MaxFailures, time.Duration(cfg.Auth.FailureWindow), time.Duration(cfg.Auth.Cooldown), now)
+	return s, nil
 }
 
 // OpenCursors reports the directory client's open paged searches (0 when
@@ -217,12 +244,14 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 	log := s.log.With("request_id", reqID)
 
-	var handler func(context.Context, http.ResponseWriter, *slog.Logger, string, []byte)
+	var handler func(context.Context, http.ResponseWriter, *slog.Logger, string, *reqauth.Verified)
 	switch {
 	case r.Method == http.MethodGet && r.URL.Path == routeHealth:
 		handler = s.handleHealth
 	case r.Method == http.MethodPost && r.URL.Path == routeSearch:
 		handler = s.handleSearch
+	case r.Method == http.MethodPost && r.URL.Path == routeVerify:
+		handler = s.handleVerify
 	}
 	if handler == nil {
 		writeError(rec, http.StatusNotFound, "not_found", reqID)
@@ -238,7 +267,7 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	} else {
 		s.report.BridgeAuth(true, "")
 		log = log.With("jti", verified.JTI, "kid", verified.KeyID)
-		handler(r.Context(), rec, log, reqID, verified.Body)
+		handler(r.Context(), rec, log, reqID, verified)
 	}
 	log.Info("bridge_request",
 		"method", r.Method,
@@ -290,7 +319,7 @@ type healthLDAP struct {
 	ServerName string `json:"server_name"`
 }
 
-func (s *Server) handleHealth(ctx context.Context, w http.ResponseWriter, log *slog.Logger, _ string, _ []byte) {
+func (s *Server) handleHealth(ctx context.Context, w http.ResponseWriter, log *slog.Logger, _ string, _ *reqauth.Verified) {
 	resp := healthResponse{
 		Status:        "ok",
 		BridgeVersion: s.version,

@@ -62,6 +62,9 @@ docker run -d --name verifyx-agentd --restart unless-stopped \
 | `verifyx-agentd events [--level <level>] [--event <text>]` | Prints the running agent's recent events, newest first. |
 | `verifyx-agentd directory test --bridge-config <file> [--filter <filter>]` | Runs one LDAP search the way the bridge would (same rules, same service account) and prints the first entries. |
 | `verifyx-agentd directory lookup --bridge-config <file> --attribute <name> --value <login>` | Looks up one user by a sign-in attribute and prints the attributes the bridge would return. |
+| `verifyx-agentd directory verify --bridge-config <file> --login <name> [--password-file <file> or -]` | Checks a user's password the way a VerifyX sign-in would: finds the user, binds as them, and prints the result code, attributes and groups. **It performs a real bind, so a wrong password counts toward the account's lockout policy.** It prompts for the password without echo; when standard input is not a terminal pass `--password-file -`. Exits 0 for `ok`, 1 for any other result. |
+| `verifyx-agentd bridge key show [--json]` | Prints the bridge's password-encryption public key, key id, suite and creation time (never the private key). |
+| `verifyx-agentd bridge key rotate` | Makes a new password-encryption key. The previous key keeps working for `hpke.previous_key_grace` (24 h by default), then it is deleted. A running agent publishes the new key on its next heartbeat. |
 | `verifyx-agentd config show [--bridge-config <file>]` | Prints the bridge configuration in force, with the bind DN and password shown only as set or not set. |
 | `verifyx-agentd version` | Prints the version. |
 
@@ -111,9 +114,43 @@ Off unless you pass a bridge config. When on, it:
 - listens on a loopback address only;
 - accepts only requests carrying a short-lived token signed by your VerifyX tenant, verified against the tenant's published keys, bound to this connector and to the exact request;
 - connects to your directory with LDAPS, or with LDAP followed immediately by StartTLS. There is no cleartext mode and no option to skip certificate checks;
-- searches only under the base DN you configure and returns only attributes on your allow-list.
+- searches only under the base DN you configure and returns only attributes on your allow-list;
+- checks sign-in passwords (`POST /v1/verify-credentials`): VerifyX encrypts each password to a key that only this agent holds (HPKE, RFC 9180), so the tunnel and cloudflared never see it. The agent finds the user with the service account, binds as that user over TLS, and returns a result code, the user's allowed attributes and groups. After `auth.max_failures` wrong passwords in a row it pauses that user without contacting the directory, so set it below your directory's lockout threshold.
 
-Use a dedicated, read-only directory account that is not an administrator. The bridge currently serves health checks and searches only.
+Use a dedicated, read-only directory account that is not an administrator.
+
+The password-encryption key is created on first start as `bridge-hpke.key` beside the state file (owner-only). Its public half goes to VerifyX with the heartbeat, over the agent's own HTTPS connection, never through the tunnel. Rotate it with `verifyx-agentd bridge key rotate`.
+
+Example bridge config (JSON; unknown fields are an error):
+
+```json
+{
+  "issuer": "https://acme.verifyx.example",
+  "connector_id": "conn_abc",
+  "ldap": {
+    "url": "ldaps://dc1.corp.example:636",
+    "ca_file": "/etc/verifyx/ad-ca.pem",
+    "bind_dn": "CN=svc-verifyx,OU=Service,DC=corp,DC=example",
+    "bind_password_file": "/etc/verifyx/bind.pw",
+    "base_dn": "DC=corp,DC=example"
+  },
+  "login_attributes": ["userPrincipalName", "sAMAccountName", "mail"],
+  "user_filter": "(&(objectCategory=person)(objectClass=user))",
+  "default_attributes": ["userPrincipalName", "sAMAccountName", "mail", "givenName", "sn", "displayName"],
+  "group_name_attribute": "cn",
+  "nested_group_limit": 500,
+  "auth": {
+    "max_failures": 5,
+    "failure_window": "15m",
+    "cooldown": "15m",
+    "max_concurrent": 8,
+    "rate_per_minute": 120
+  },
+  "hpke": { "previous_key_grace": "24h" }
+}
+```
+
+Everything after `ldap` is optional and shown with its default. For OpenLDAP and other directories without `objectCategory`, use a `user_filter` such as `(|(objectClass=inetOrgPerson)(objectClass=posixAccount))`; `nested` groups are then answered with direct groups. Login attributes must be on `ldap.allowed_attributes` and be one of `userPrincipalName`, `sAMAccountName`, `mail`, `uid` or `cn`.
 
 ## Build from source
 

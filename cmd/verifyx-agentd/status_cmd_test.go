@@ -181,6 +181,8 @@ func TestStatusTextShowsEveryDependency(t *testing.T) {
 		"heartbeat     attention   1 consecutive failure(s), last error connect_failed, last success never, health report unknown",
 		"routes        ok          2 route(s) (agent 1, first_party 1)",
 		"bridge        attention   127.0.0.1:7391, ldaps dc1, ldap unreachable",
+		"bridge key    attention   none yet",
+		"sign-ins      ok          0 check(s)",
 	} {
 		if !strings.Contains(text, want) {
 			t.Errorf("missing %q in:\n%s", want, text)
@@ -190,7 +192,7 @@ func TestStatusTextShowsEveryDependency(t *testing.T) {
 	if !found {
 		t.Fatalf("no next steps:\n%s", text)
 	}
-	if n := strings.Count(deps, "\n"); n != 6 {
+	if n := strings.Count(deps, "\n"); n != 8 {
 		t.Fatalf("%d dependency lines:\n%s", n, text)
 	}
 	for _, code := range []string{status.ReasonHeartbeatFailing, status.ReasonLDAPUnreachable} {

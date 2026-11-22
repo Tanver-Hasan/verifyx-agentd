@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"io"
 	"log/slog"
@@ -13,6 +14,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Tanver-Hasan/verifyx-agentd/internal/bridge"
+	"github.com/Tanver-Hasan/verifyx-agentd/internal/bridge/credkey"
+	"github.com/Tanver-Hasan/verifyx-agentd/internal/bridge/ldaptest"
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/config"
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/doctor"
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/status"
@@ -31,8 +35,12 @@ const (
 	fakeLogSecret   = "FAKE-LOGGED-SECRET-0e"
 )
 
+// fakeHPKEKey is a recognisable private key in the state directory's
+// bridge-hpke.key; the bundle must never read that file.
+var fakeHPKEKey = base64.RawURLEncoding.EncodeToString([]byte("FAKE-HPKE-PRIVATE-KEY-0000000000"))
+
 var allSecrets = []string{fakeTunnelToken, fakeAgentToken, fakeBindPWFile, fakeBindPWEnv, fakeBindDN, fakeBaseDN,
-	"FAKE-BIND-DN-SECRET", "FAKE-BASE-DN-SECRET", fakeProxyCred, fakeLogSecret}
+	"FAKE-BIND-DN-SECRET", "FAKE-BASE-DN-SECRET", fakeProxyCred, fakeLogSecret, fakeHPKEKey}
 
 type fixture struct {
 	statePath  string
@@ -48,6 +56,10 @@ func newFixture(t *testing.T, passwordFromEnv bool) fixture {
 		ConnectorID: "conn_abc", TunnelToken: fakeTunnelToken, AgentToken: fakeAgentToken,
 		ControlPlane: "https://127.0.0.1:1",
 	}); err != nil {
+		t.Fatal(err)
+	}
+	keyDoc := `{"version":1,"suite":{"kem":32,"kdf":1,"aead":3},"current":{"private_key":"` + fakeHPKEKey + `","created_at":"2026-11-01T00:00:00Z"}}`
+	if err := os.WriteFile(filepath.Join(filepath.Dir(statePath), credkey.FileName), []byte(keyDoc), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	pwFile := filepath.Join(dir, "bind.pw")
@@ -199,6 +211,15 @@ func TestBundleWithRunningAgentHasNoSecrets(t *testing.T) {
 			if err := json.Unmarshal(files["doctor.json"], &doc); err != nil || len(doc.Checks) == 0 {
 				t.Fatalf("doctor.json = %s", files["doctor.json"])
 			}
+			sawKey := false
+			for _, c := range doc.Checks {
+				if c.Name == "bridge_hpke_key" {
+					sawKey = c.Status == doctor.StatusOK && strings.Contains(c.Detail, "not read")
+				}
+			}
+			if !sawKey {
+				t.Fatalf("bridge_hpke_key check missing or read the key: %s", files["doctor.json"])
+			}
 			for _, c := range doc.Checks {
 				if (c.Name == "ldap_bind" || c.Name == "ldap_base_dn") && c.Status != doctor.StatusSkipped {
 					t.Fatalf("%s ran in the bundle: %+v", c.Name, c)
@@ -264,4 +285,89 @@ func keys(m map[string][]byte) []string {
 		out = append(out, k)
 	}
 	return out
+}
+
+// A credential check with recognisable fake login, password and DN leaves
+// none of them in the captured logs, the event ring, the status snapshot or
+// the support bundle.
+func TestSignInSecretsReachNoLogEventSnapshotOrBundle(t *testing.T) {
+	const (
+		fakeLogin = "FAKE-SIGNIN-LOGIN-a1@corp.example"
+		fakePass  = "FAKE-SIGNIN-PASSWORD-b2"
+		fakeDN    = "CN=FAKE-SIGNIN-DN-c3,OU=People," + ldaptest.BaseDN
+	)
+	ls, err := ldaptest.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ls.ADFixture(0)
+	ls.Add(&ldaptest.Entry{DN: fakeDN, Password: fakePass, Attrs: map[string][][]byte{
+		"objectClass": {[]byte("user")}, "objectCategory": {[]byte("person")}, "mail": {[]byte(fakeLogin)},
+	}})
+	if err := ls.Start("127.0.0.1:0"); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ls.Close() })
+	dir := t.TempDir()
+	ca := filepath.Join(dir, "ca.pem")
+	pw := filepath.Join(dir, "svc.pw")
+	_ = os.WriteFile(ca, ls.CAPEM, 0o600)
+	_ = os.WriteFile(pw, []byte(ldaptest.ServicePass), 0o600)
+	raw, _ := json.Marshal(map[string]any{
+		"issuer": "https://127.0.0.1:1", "connector_id": "conn_abc",
+		"ldap": map[string]any{"url": "ldaps://" + ls.Addr(), "ca_file": ca, "bind_dn": ldaptest.ServiceDN,
+			"bind_password_file": pw, "base_dn": ldaptest.BaseDN},
+	})
+	cfg, err := bridge.ParseConfig(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg := status.New(status.Config{Version: "9.9.9", ConnectorID: "conn_abc", ControlPlane: "https://127.0.0.1:1"})
+	var logs bytes.Buffer
+	log := slog.New(reg.LogHandler(slog.NewJSONHandler(&logs, nil)))
+	srv, err := bridge.New(cfg, bridge.Deps{Logger: log, Reporter: reg})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	for _, p := range []string{fakePass, "FAKE-SIGNIN-WRONG-d4"} {
+		if _, err := srv.VerifyCredentials(context.Background(), bridge.VerifyRequest{Login: fakeLogin, Password: []byte(p)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if reg.Snapshot().Bridge.Authentications.Total != 2 {
+		t.Fatalf("checks not counted: %+v", reg.Snapshot().Bridge.Authentications)
+	}
+	events, _ := json.Marshal(reg.Events())
+	snap, _ := json.Marshal(reg.Snapshot())
+	var buf bytes.Buffer
+	f := newFixture(t, false)
+	if err := Write(context.Background(), &buf, Options{Version: "9.9.9", StatePath: f.statePath, BridgeConfig: f.bridgePath,
+		Cloudflared: filepath.Join(t.TempDir(), "none"), Source: reg, Doctor: doctor.Options{SkipEgress: true}}); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(events, []byte("bridge_verify_credentials")) || !bytes.Contains(events, []byte(`"result"`)) {
+		t.Fatalf("per-attempt event missing from the ring: %s", events)
+	}
+	zr, err := zip.NewReader(bytes.NewReader(buf.Bytes()), int64(buf.Len()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	contents := map[string][]byte{"logs": logs.Bytes(), "events": events, "snapshot": snap}
+	for _, zf := range zr.File {
+		rc, _ := zf.Open()
+		b, _ := io.ReadAll(rc)
+		_ = rc.Close()
+		contents["bundle/"+zf.Name] = b
+	}
+	if !bytes.Contains(contents["bundle/events.jsonl"], []byte("bridge_verify_credentials")) {
+		t.Fatalf("bundle events miss the check: %s", contents["bundle/events.jsonl"])
+	}
+	for _, s := range []string{fakeLogin, fakePass, "FAKE-SIGNIN", "FAKE-SIGNIN-DN", "FAKE-SIGNIN-WRONG"} {
+		for name, b := range contents {
+			if bytes.Contains(b, []byte(s)) {
+				t.Errorf("%q found in %s", s, name)
+			}
+		}
+	}
 }

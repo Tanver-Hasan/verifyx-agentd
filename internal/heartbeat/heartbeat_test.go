@@ -339,3 +339,27 @@ func TestBridgeHealthJSON(t *testing.T) {
 		t.Fatalf("on = %s", on)
 	}
 }
+
+func TestBridgeKeysShapeAndBound(t *testing.T) {
+	cp := newControlPlane(t)
+	s, _ := newSender(cp.srv.URL)
+	na := int64(1_800_086_400)
+	keys := []BridgeKey{
+		{KID: "kid-new", KEM: 32, KDF: 1, AEAD: 3, PublicKey: "pub-new", CreatedAt: 1_800_000_000},
+		{KID: "kid-old", KEM: 32, KDF: 1, AEAD: 3, PublicKey: "pub-old", CreatedAt: 1_700_000_000, NotAfter: &na},
+		{KID: "kid-extra", KEM: 32, KDF: 1, AEAD: 3, PublicKey: "pub-extra", CreatedAt: 1},
+	}
+	s.send(context.Background(), Payload{BridgeKeys: keys})
+	s.send(context.Background(), Payload{})
+	cp.mu.Lock()
+	defer cp.mu.Unlock()
+	want := `{"version":"1.4.0","bridge_keys":[` +
+		`{"kid":"kid-new","kem":32,"kdf":1,"aead":3,"public_key":"pub-new","created_at":1800000000,"not_after":null},` +
+		`{"kid":"kid-old","kem":32,"kdf":1,"aead":3,"public_key":"pub-old","created_at":1700000000,"not_after":1800086400}]}`
+	if string(cp.bodies[0]) != want {
+		t.Fatalf("body = %s", cp.bodies[0])
+	}
+	if strings.Contains(string(cp.bodies[1]), "bridge_keys") {
+		t.Fatalf("bridge_keys sent without keys: %s", cp.bodies[1])
+	}
+}

@@ -37,6 +37,22 @@
 <tbody>{{range .DenyReasons}}<tr><th scope="row"><code>{{.Key}}</code></th><td>{{.Value}}</td></tr>{{end}}</tbody>
 </table>{{end}}
 </section>
+<section aria-labelledby="signin-h">
+<h2 id="signin-h">Sign-in with directory passwords</h2>
+<p>VerifyX sends each password encrypted to this agent's key; the agent checks it with a bind as the user. To try a sign-in, use <code>verifyx-agentd directory verify --login &lt;name&gt;</code> on this host: it performs a real bind, which counts toward the account's lockout policy.</p>
+<table class="kv"><tbody>
+<tr><th scope="row">Encryption key</th><td>{{if .State.HPKEKey.KID}}<code>{{.State.HPKEKey.KID}}</code>, created {{when .State.HPKEKey.CreatedAt}} ({{.KeyAge}} old){{if .State.HPKEKey.PreviousKID}}; previous key <code>{{.State.HPKEKey.PreviousKID}}</code> still accepted until {{when .State.HPKEKey.PreviousNotAfter}}{{end}}{{else}}none yet{{end}}</td></tr>
+<tr><th scope="row">Login attributes</th><td>{{if .Verify.Enabled}}{{range $i, $a := .Verify.LoginAttributes}}{{if $i}}, {{end}}<code>{{$a}}</code>{{end}}{{else}}none (sign-in is off: no login attribute is on the allow-list){{end}}</td></tr>
+<tr><th scope="row">Failed-attempt limit</th><td>{{.Verify.MaxFailures}} wrong passwords within {{.Verify.FailureWindow}} pause that user for {{.Verify.Cooldown}} without contacting the directory (keep it below the directory's lockout threshold)</td></tr>
+<tr><th scope="row">Load limits</th><td>{{.Verify.MaxConcurrent}} at a time, {{.Verify.RatePerMinute}} a minute</td></tr>
+<tr><th scope="row">Checks since the agent started</th><td>{{.State.Authentications.Total}}</td></tr>
+</tbody></table>
+{{if .AuthResults}}<table>
+<caption>Checks by result</caption>
+<thead><tr><th scope="col">Result</th><th scope="col">Count</th></tr></thead>
+<tbody>{{range .AuthResults}}<tr><th scope="row"><code>{{.Key}}</code></th><td>{{.Value}}</td></tr>{{end}}</tbody>
+</table>{{end}}
+</section>
 <section aria-labelledby="attr-h">
 <h2 id="attr-h">Attribute allow-list</h2>
 <p>Searches may filter on and return only these attributes:</p>

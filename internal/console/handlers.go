@@ -414,6 +414,9 @@ type directoryView struct {
 	Cert            *certResult
 	State           status.Bridge
 	DenyReasons     []row
+	Verify          bridge.VerifySettings
+	AuthResults     []row
+	KeyAge          string
 	LoginAttributes []string
 	Filter          string
 	Scope           string
@@ -441,6 +444,14 @@ func (s *Server) directoryView() directoryView {
 		v.DenyReasons = append(v.DenyReasons, row{reason, strconv.FormatUint(n, 10)})
 	}
 	sort.Slice(v.DenyReasons, func(i, j int) bool { return v.DenyReasons[i].Key < v.DenyReasons[j].Key })
+	v.Verify = d.VerifySettings()
+	for code, n := range v.State.Authentications.ByResult {
+		v.AuthResults = append(v.AuthResults, row{code, strconv.FormatUint(n, 10)})
+	}
+	sort.Slice(v.AuthResults, func(i, j int) bool { return v.AuthResults[i].Key < v.AuthResults[j].Key })
+	if k := v.State.HPKEKey.CreatedAt; k != nil {
+		v.KeyAge = humanAge(s.now().Sub(*k))
+	}
 	return v
 }
 
@@ -800,4 +811,18 @@ func (s *Server) handleBundleDownload(w http.ResponseWriter, r *http.Request, _ 
 	w.Header().Set("Content-Length", strconv.Itoa(buf.Len()))
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(buf.Bytes())
+}
+
+// humanAge renders a key age as days, hours or minutes.
+func humanAge(d time.Duration) string {
+	switch {
+	case d >= 48*time.Hour:
+		return strconv.Itoa(int(d.Hours()/24)) + " days"
+	case d >= 2*time.Hour:
+		return strconv.Itoa(int(d.Hours())) + " hours"
+	case d >= 0:
+		return strconv.Itoa(int(d.Minutes())) + " minutes"
+	default:
+		return "0 minutes"
+	}
 }
