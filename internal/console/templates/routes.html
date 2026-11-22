@@ -1,0 +1,21 @@
+{{define "content"}}{{with .Body}}
+<p>The routes the control plane allows this connector to reach, as last synced. A route the control plane has not declared is denied.</p>
+<table class="kv"><tbody>
+<tr><th scope="row">Last sync</th><td>{{when .State.LastSyncSuccessAt}}</td></tr>
+<tr><th scope="row">Last sync attempt</th><td>{{when .State.LastSyncAttemptAt}}{{if .State.LastSyncErrorKind}} (failed: {{.State.LastSyncErrorKind}}){{end}}</td></tr>
+<tr><th scope="row">Denying all routes</th><td>{{if .State.FailClosed}}<span class="badge bad"><span aria-hidden="true">✕</span> yes</span> because: {{.State.FailClosedReason}}{{else}}no{{end}}</td></tr>
+</tbody></table>
+<form method="post" action="/routes/sync">
+<input type="hidden" name="csrf" value="{{$.CSRF}}">
+<button type="submit">Sync now</button>
+</form>
+{{if .Routes}}<div class="scroll"><table>
+<caption>{{len .Routes}} allowed route(s)</caption>
+<thead><tr><th scope="col">Name</th><th scope="col">Kind</th><th scope="col">Upstream</th><th scope="col">Methods</th><th scope="col">Paths</th></tr></thead>
+<tbody>
+{{range .Routes}}<tr><th scope="row">{{.Name}}</th><td>{{.Kind}}</td><td><code>{{.Upstream}}</code></td><td>{{.Methods}}</td><td>{{.Paths}}</td></tr>
+{{end}}</tbody>
+</table></div>
+{{else}}<p>No routes are allowed{{if .State.FailClosed}}: the list was emptied to deny every route{{end}}.</p>
+{{end}}<p class="cli">Command line: <code>verifyx-agentd routes</code></p>
+{{end}}{{end}}

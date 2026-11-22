@@ -54,9 +54,15 @@ docker run -d --name verifyx-agentd --restart unless-stopped \
 | --- | --- |
 | `verifyx-agentd enroll --token <tunnel-token> --control-plane <url>` | Registers this host for the connector and writes the state file. Credentials are stored, never printed. |
 | `verifyx-agentd doctor [--json]` | Checks outbound connectivity (UDP and TCP 7844, QUIC), the cloudflared version, HTTPS to the control plane, clock skew, which proxy each destination uses, and, with `--bridge-config`, the bridge config, the issuer's keys, and the LDAP connection, certificate, bind and base DN. Exits 1 if any check fails. |
-| `verifyx-agentd run` | Starts cloudflared, the heartbeat, route sync and the local status listener. Add `--bridge-config <file>` to enable the directory bridge. |
+| `verifyx-agentd run` | Starts cloudflared, the heartbeat, route sync and the local status listener. Add `--bridge-config <file>` to enable the directory bridge, and `--console-listen 127.0.0.1:7394` for the local admin console. |
 | `verifyx-agentd status [--json]` | Shows the running agent's health: one line each for the tunnel, the heartbeat, the routes and the bridge, plus the overall state (`ok`, `degraded` or `down`) and the reasons. Exits 0 when `ok`, 1 when `degraded` or `down`, 2 when no running agent can be reached. |
 | `verifyx-agentd bundle [--output <file.zip>]` | Writes a support bundle (version, status, doctor results, recent events, the redacted bridge config, and environment facts). It contains no tokens or passwords. Review it before you share it. |
+| `verifyx-agentd console url` | Prints the local admin console's address and its current one-time sign-in code (see [Local admin console](#local-admin-console)). |
+| `verifyx-agentd routes [--json]` | Lists the route allow-list as last synced. |
+| `verifyx-agentd events [--level <level>] [--event <text>]` | Prints the running agent's recent events, newest first. |
+| `verifyx-agentd directory test --bridge-config <file> [--filter <filter>]` | Runs one LDAP search the way the bridge would (same rules, same service account) and prints the first entries. |
+| `verifyx-agentd directory lookup --bridge-config <file> --attribute <name> --value <login>` | Looks up one user by a sign-in attribute and prints the attributes the bridge would return. |
+| `verifyx-agentd config show [--bridge-config <file>]` | Prints the bridge configuration in force, with the bind DN and password shown only as set or not set. |
 | `verifyx-agentd version` | Prints the version. |
 
 Run any command with `--help` for its flags.
@@ -78,6 +84,14 @@ The agent also gives cloudflared a loopback metrics address (a free port by defa
 | `VERIFYX_AGENTD_STATE` | Path of the state file. It holds the tunnel token and the agent credential; keep it readable only by the account that runs the agent. |
 | `VERIFYX_CLOUDFLARED` | Path of the cloudflared binary. |
 | `VERIFYX_BRIDGE_CONFIG` | Path of the directory bridge config (same as `--bridge-config`). |
+
+### Local admin console
+
+`run --console-listen 127.0.0.1:7394` (or `VERIFYX_CONSOLE_LISTEN`) starts a small web console on that loopback address. It is off by default. It shows the overview, runs the checks, lists routes, shows the directory connection and its test tools, the configuration, recent events, and builds the support bundle. Every screen has a command-line equivalent, so a host without a browser loses nothing.
+
+To sign in, run `verifyx-agentd console url` as an account that can read the agent's state directory. It prints the address and a one-time code. Enter the code on the sign-in page. Each code works once; a new one is written for the next sign-in, and all sessions end when the agent restarts. To reach the console from another machine, forward the port over SSH (`ssh -L 7394:127.0.0.1:7394 <host>`) and open `http://127.0.0.1:7394/`.
+
+The console needs no JavaScript and loads nothing from the network. It cannot change the configuration, and it never shows a token, a password or the bind DN.
 
 ## Network requirements
 

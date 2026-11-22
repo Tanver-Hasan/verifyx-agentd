@@ -144,7 +144,15 @@ func (s *Server) parseSearch(body []byte) (ldapconn.SearchRequest, map[string]bo
 	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
 		return zero, nil, reject("trailing_data")
 	}
+	return s.validateSearch(in)
+}
 
+// validateSearch applies every search rule (base DN confinement, scope,
+// filter length and walk, attribute allow-list and options, page size,
+// cursor shape) to a decoded request. The HTTP handler and Query both use
+// it; there is no other path to the directory.
+func (s *Server) validateSearch(in searchRequestBody) (ldapconn.SearchRequest, map[string]bool, error) {
+	var zero ldapconn.SearchRequest
 	base := s.cfg.LDAP.BaseDN
 	if in.BaseDN != nil {
 		dn, err := ldap.ParseDN(*in.BaseDN)

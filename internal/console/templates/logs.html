@@ -1,0 +1,23 @@
+{{define "content"}}{{with .Body}}
+<p>Recent agent events, newest first. Only a fixed set of fields is kept; tokens, passwords, filters and DNs never reach this list.</p>
+<form method="get" action="/logs" class="filters">
+<label for="level">Level</label>
+<select id="level" name="level">
+<option value=""{{if eq .Level ""}} selected{{end}}>all</option>
+{{range .LevelOptions}}<option value="{{.}}"{{if eq . $.Body.Level}} selected{{end}}>{{.}}</option>
+{{end}}</select>
+<label for="event">Event name contains</label>
+<input id="event" name="event" type="text" value="{{.Event}}" maxlength="64" pattern="[a-z0-9_]*" spellcheck="false">
+<button type="submit">Filter</button>
+</form>
+{{if .Rows}}<div class="scroll"><table>
+<caption>{{.Total}} event(s), page {{.Page}} of {{.Pages}}</caption>
+<thead><tr><th scope="col">Time (UTC)</th><th scope="col">Level</th><th scope="col">Event</th><th scope="col">Fields</th></tr></thead>
+<tbody>
+{{range .Rows}}<tr><td>{{at .Time}}</td><td>{{.Level}}</td><th scope="row"><code>{{.Event}}</code></th><td><code>{{.Fields}}</code></td></tr>
+{{end}}</tbody>
+</table></div>
+{{else}}<p>No events match.</p>
+{{end}}<nav aria-label="Pages" class="pager">{{if .PrevURL}}<a href="{{.PrevURL}}">Newer</a>{{end}} {{if .NextURL}}<a href="{{.NextURL}}">Older</a>{{end}}</nav>
+<p class="cli">Command line: <code>verifyx-agentd events --level warn --event heartbeat</code></p>
+{{end}}{{end}}

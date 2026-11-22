@@ -1,0 +1,58 @@
+package status
+
+// Explanation turns an overall reason code into plain words for people: what
+// is wrong and what to do next. The status command and the local console
+// both use it, so the wording lives in one place.
+type Explanation struct {
+	// Summary says what is wrong, in one sentence.
+	Summary string
+	// Action says what to do next, in one sentence.
+	Action string
+}
+
+var explanations = map[string]Explanation{
+	ReasonTunnelStopped: {
+		Summary: "The tunnel is stopped, so VerifyX cannot reach anything through this connector.",
+		Action:  "Restart the agent. If it stops again, read the agent log for agentd_tunnel_exited events.",
+	},
+	ReasonTunnelNotRunning: {
+		Summary: "cloudflared is starting or restarting after it exited.",
+		Action:  "Wait a minute. If it keeps restarting, run doctor and read the last exit reason on the tunnel line.",
+	},
+	ReasonTunnelNotReady: {
+		Summary: "cloudflared is running but has no connection to the Cloudflare edge.",
+		Action:  "Run doctor and allow outbound TCP and UDP 7844 to Cloudflare; QUIC must not be blocked.",
+	},
+	ReasonTunnelReadinessUnknown: {
+		Summary: "The agent could not read cloudflared's readiness endpoint, so it cannot tell whether the tunnel is connected.",
+		Action:  "Check that cloudflared is 2025.7.0 or later and that nothing else uses its metrics port.",
+	},
+	ReasonHeartbeatFailing: {
+		Summary: "Heartbeats to the VerifyX control plane are failing, so the console may show this connector as offline.",
+		Action:  "Run doctor to check HTTPS to the control plane, the proxy settings and the clock.",
+	},
+	ReasonRoutesFailClosed: {
+		Summary: "The route allow-list was emptied to deny every route, because it was revoked, invalid or unreadable.",
+		Action:  "Check the connector in the VerifyX console; re-enroll if it was revoked or deleted.",
+	},
+	ReasonLDAPUnreachable: {
+		Summary: "The directory bridge could not bind to or read the directory on its last health check.",
+		Action:  "Run doctor with the bridge config to check the LDAP connection, certificate and service account.",
+	},
+	ReasonJWKSUnavailable: {
+		Summary: "The directory bridge could not fetch its issuer's signing keys, so it denies every request.",
+		Action:  "Allow outbound HTTPS to the tenant issuer and run doctor with the bridge config.",
+	},
+}
+
+// Explain returns the explanation for a reason code. An unknown code gets a
+// generic explanation that still names it.
+func Explain(code string) Explanation {
+	if e, ok := explanations[code]; ok {
+		return e
+	}
+	return Explanation{
+		Summary: "The agent reported " + code + ".",
+		Action:  "Run doctor and check the agent log.",
+	}
+}

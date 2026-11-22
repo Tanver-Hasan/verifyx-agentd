@@ -186,8 +186,17 @@ func TestStatusTextShowsEveryDependency(t *testing.T) {
 			t.Errorf("missing %q in:\n%s", want, text)
 		}
 	}
-	if n := strings.Count(text, "\n"); n != 6 {
-		t.Fatalf("%d lines:\n%s", n, text)
+	deps, steps, found := strings.Cut(text, "\nnext steps:\n")
+	if !found {
+		t.Fatalf("no next steps:\n%s", text)
+	}
+	if n := strings.Count(deps, "\n"); n != 6 {
+		t.Fatalf("%d dependency lines:\n%s", n, text)
+	}
+	for _, code := range []string{status.ReasonHeartbeatFailing, status.ReasonLDAPUnreachable} {
+		if !strings.Contains(steps, code+": "+status.Explain(code).Summary) || !strings.Contains(steps, status.Explain(code).Action) {
+			t.Errorf("next steps miss %s:\n%s", code, steps)
+		}
 	}
 }
 

@@ -146,3 +146,32 @@ cloudflared's metrics listener serves `/metrics`, `/ready`, a config endpoint an
 
 - `internal/supervisor/run_test.go`
 - `internal/tunnelhealth/tunnelhealth_test.go`
+## T8. The local admin console is used to read secrets, drive the directory, or change the agent
+
+**Severity:** high · **Status:** mitigated
+
+The console runs in the same process as the directory service account and the tunnel token. Comparable local consoles have been unauthenticated on loopback and leaked a bind password, let a configuration edit become code execution on restart, accepted cross-site form posts, exposed an export as a GET with side effects, been reachable from web pages by DNS rebinding, and written secrets to logs. Loopback alone is not authentication: any local account, and any web page through a local browser, can reach a loopback port.
+
+### Controls
+
+- Off by default; its own loopback listener and handler, separate from the bridge and the status listener. It never serves `/v1/*`, `/status` or `/events`, and neither of the others serves a console path. (`internal/console/console.go`, `internal/console/http.go`, `cmd/verifyx-agentd/main.go`)
+- Authentication is proof of local privilege with no password database. At every start a random 256-bit one-time code is written, with the console address, to `console.token` beside the state file (owner-only; on Windows the state directory's ACL). It is exchanged once through a POST form for a session, and a fresh code immediately replaces it, so the file never holds a used code. Reading the state directory already gives the tunnel token, so the console grants that account nothing new, and there is no password to store, guess or leak. The code is never accepted in a URL. (`internal/console/console.go`)
+- Sessions: a random 256-bit id in an `HttpOnly; SameSite=Strict; Path=/` cookie named per port, stored only as a SHA-256 digest, 15 minutes idle and 8 hours absolute, at most 4 (the least recently used is evicted), all gone on restart. There is no `Secure` flag because the console is plain HTTP on loopback, where a Secure cookie would never be sent back. Sign-in is rate limited: 5 wrong codes within a minute lock sign-in for a minute, even for the right code. Comparisons are constant time. (`internal/console/console.go`)
+- DNS rebinding and cross-site requests: the Host header must be exactly `127.0.0.1:<port>`, `[::1]:<port>` or `localhost:<port>`. Every non-GET needs a same-origin signal and the session's synchronizer token. `Sec-Fetch-Site` must be `same-origin` or `none`, or, when it is absent, `Origin` must be absent or equal `http://<Host>`. `same-site` is refused because another localhost port is same-site, and a cookie is not port-scoped. `Origin: null` is accepted only with `Sec-Fetch-Site: same-origin` or `none`, because Chromium sends it for same-origin form posts under `Referrer-Policy: no-referrer`. The sign-in form uses a double-submit token. GET handlers change nothing; the bundle download is a POST. (`internal/console/http.go`)
+- Every response carries a CSP with no script source (`default-src 'none'; style-src 'self'; img-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'`), plus `X-Frame-Options: DENY`, `nosniff`, `Referrer-Policy: no-referrer`, `Cache-Control: no-store`, CORP and COOP same-origin. There are no CORS headers. The pages use no script and load nothing from the network. All output goes through `html/template` escaping, and no value is marked safe. (`internal/console/http.go`, `internal/console/templates/`)
+- Read-only by design: no configuration editing, import or export, no file-path input, no feature that runs a command, script or hook. The actions are route sync, checks, directory test and lookup, certificate read, bundle, sign-in and sign-out. They are rate limited and time limited, and each is logged as `agentd_console_action` with its name and outcome only. (`internal/console/handlers.go`)
+- Secrets are never rendered. The configuration screen shows the bind DN as set or not set and the bind password only as "file" or "environment variable <NAME>". Tokens, session ids, codes, JWTs, and filters or DNs from bridge traffic do not reach any page. The base DN is shown, because the console is authenticated and local and the administrator configured it and needs to see it. The support bundle, which leaves the host, still replaces it with a marker. (`internal/bridge/query.go`, `internal/console/templates/config.html`)
+- The directory tools call `bridge.Server.Query` and `Lookup`, which run the same validation as `POST /v1/search` (base DN confinement, attribute allow-list, filter walk, caps). They read one page and never open a cursor. A looked-up value is escaped per RFC 4515 and never concatenated raw. Results and inputs are shown only in the response and never logged. There is no password test. (`internal/bridge/query.go`, `internal/bridge/search.go`)
+
+### Gaps
+
+- Any local account that can read the state directory can sign in. That is by design.
+- Another web application on 127.0.0.1 visited in the same browser receives the console cookie, because cookies are not port-scoped. It cannot use it for a cross-site request (same-site requests are refused and the synchronizer token is required), but a malicious local web server could replay it within the session lifetime. Use a separate browser profile, or sign out.
+- Legacy browsers that send neither `Sec-Fetch-Site` nor `Origin` (for example Internet Explorer 11) rely on the synchronizer token, `SameSite` where supported, and Host pinning. A legacy browser that sends `Origin: null` without `Sec-Fetch-Site` is refused.
+- Without TLS, anything that can read loopback traffic on the host can read a session. That requires local administrator access.
+
+### Tests
+
+- `internal/console/console_test.go` covers code rotation and reuse, rate limit, expiry, the session bound, Host pinning, the CSRF matrix, headers, escaping, secret absence on every GET page, action logging without inputs, filter escaping, the bundle without secrets, and well-formed pages.
+- `cmd/verifyx-agentd/console_cmd_test.go`
+- `internal/bridge/query_test.go`

@@ -59,6 +59,10 @@ var allowedEventFields = map[string]bool{
 	"consecutive_failures": true,
 	"version":              true,
 	"kind":                 true,
+	// Console actions: a fixed action name and a fixed outcome code. Never
+	// the action's inputs.
+	"action":  true,
+	"outcome": true,
 }
 
 // AllowedEventField reports whether key may be stored in an Event's Fields.

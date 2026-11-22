@@ -87,8 +87,21 @@ func ago(t *time.Time, now time.Time) string {
 	return d.String() + " ago"
 }
 
-// writeStatusText prints one line per dependency: name, state, detail.
+// writeStatusText prints one line per dependency (name, state, detail), then
+// what each overall reason means and what to do about it.
 func writeStatusText(w io.Writer, s *status.Snapshot, now time.Time) {
+	writeDependencyLines(w, s, now)
+	if len(s.Overall.Reasons) == 0 {
+		return
+	}
+	fmt.Fprintln(w, "\nnext steps:")
+	for _, code := range s.Overall.Reasons {
+		e := status.Explain(code)
+		fmt.Fprintf(w, "  %s: %s\n    %s\n", code, e.Summary, e.Action)
+	}
+}
+
+func writeDependencyLines(w io.Writer, s *status.Snapshot, now time.Time) {
 	line := func(name, state, detail string) {
 		fmt.Fprintf(w, "%-13s %-11s %s\n", name, state, detail)
 	}

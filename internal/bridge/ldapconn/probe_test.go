@@ -72,3 +72,25 @@ func TestReadBase(t *testing.T) {
 		t.Fatal("cursor opened")
 	}
 }
+
+func TestSinglePageNeverOpensACursor(t *testing.T) {
+	f, roots := pagedFixture(t)
+	c := client(t, f.addr(), ModeLDAPS, roots)
+	req := pagedRequest()
+	req.SinglePage = true
+	res, err := c.Search(context.Background(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Entries) != 1 || !res.More || res.Cursor != "" {
+		t.Fatalf("result = %+v", res)
+	}
+	if c.OpenCursors() != 0 {
+		t.Fatal("a single-page search opened a cursor")
+	}
+	waitFor(t, "connection closed", func() bool { return f.openConns() == 0 })
+	req.Cursor = newCursorID()
+	if _, err := c.Search(context.Background(), req); !errors.Is(err, ErrCursorMismatch) {
+		t.Fatalf("single page with a cursor = %v", err)
+	}
+}

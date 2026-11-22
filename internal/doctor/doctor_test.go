@@ -17,6 +17,8 @@ import (
 	"time"
 
 	jose "github.com/go-jose/go-jose/v4"
+
+	"github.com/Tanver-Hasan/verifyx-agentd/internal/bridge"
 )
 
 // issuer serves a JWKS over TLS; its TLS port doubles as an "LDAPS" server
@@ -248,5 +250,28 @@ func TestBridgeDependentChecksSkipped(t *testing.T) {
 func TestLegacyReportWithoutStatus(t *testing.T) {
 	if !(Report{OK: false}).Failed() || (Report{OK: true}).Failed() {
 		t.Fatal("Failed() must fall back to OK")
+	}
+}
+
+// TestPreloadedBridgeConfig: the running agent's config (whose password
+// variable is already cleared) still lets the bind check run.
+func TestPreloadedBridgeConfig(t *testing.T) {
+	srv := issuer(t, nil)
+	t.Setenv("VERIFYX_DOCTOR_PRELOAD_PW", "preload-secret")
+	cfg, err := bridge.LoadConfig(bridgeConfig(t, srv, srv.Listener.Addr().String(), "VERIFYX_DOCTOR_PRELOAD_PW"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, set := os.LookupEnv("VERIFYX_DOCTOR_PRELOAD_PW"); set {
+		t.Fatal("LoadConfig did not clear the variable")
+	}
+	m := byName(Run(context.Background(), Options{SkipEgress: true, Bridge: cfg, WithSecrets: true, HTTPClient: srv.Client()}))
+	if m["bridge_config"].Status != StatusOK || m["ldap_tls"].Status != StatusOK {
+		t.Fatalf("config = %+v tls = %+v", m["bridge_config"], m["ldap_tls"])
+	}
+	// The bind runs (and fails against a server that is not LDAP) instead
+	// of failing to find the password.
+	if r := m["ldap_bind"]; r.Status != StatusFail || strings.Contains(r.Detail, "password") {
+		t.Fatalf("bind = %+v", r)
 	}
 }

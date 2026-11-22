@@ -40,6 +40,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Tanver-Hasan/verifyx-agentd/internal/localfile"
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/loopback"
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/status"
 )
@@ -94,7 +95,7 @@ type Server struct {
 	log       *slog.Logger
 	tokenPath string
 	tokenHash [32]byte
-	hosts     map[string]bool
+	hostOK    func(string) bool
 }
 
 // NewServer generates a fresh token, writes status.token into stateDir, and
@@ -111,50 +112,21 @@ func NewServer(ln net.Listener, stateDir string, src Source, log *slog.Logger) (
 	token := hex.EncodeToString(raw[:])
 	addr := ln.Addr().String()
 	path := filepath.Join(stateDir, TokenFileName)
-	if err := writeCredentials(path, Credentials{Addr: addr, Token: token}); err != nil {
+	doc, err := json.Marshal(Credentials{Addr: addr, Token: token})
+	if err != nil {
 		return nil, err
 	}
-	_, port, _ := net.SplitHostPort(addr)
+	if err := localfile.WriteOwnerOnly(path, doc); err != nil {
+		return nil, fmt.Errorf("status token: %w", err)
+	}
 	return &Server{
 		ln:        ln,
 		src:       src,
 		log:       log,
 		tokenPath: path,
 		tokenHash: sha256.Sum256([]byte(token)),
-		hosts: map[string]bool{
-			"127.0.0.1:" + port: true,
-			"[::1]:" + port:     true,
-			"localhost:" + port: true,
-		},
+		hostOK:    loopback.HostChecker(addr),
 	}, nil
-}
-
-// writeCredentials writes the file atomically with owner-only permissions.
-func writeCredentials(path string, c Credentials) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return fmt.Errorf("status token: %w", err)
-	}
-	raw, err := json.Marshal(c)
-	if err != nil {
-		return err
-	}
-	tmp := path + ".tmp"
-	_ = os.Remove(tmp)
-	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-	if err != nil {
-		return fmt.Errorf("status token: %w", err)
-	}
-	_, werr := f.Write(raw)
-	cerr := f.Close()
-	if werr != nil || cerr != nil {
-		_ = os.Remove(tmp)
-		return fmt.Errorf("status token: write failed")
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
-		return fmt.Errorf("status token: %w", err)
-	}
-	return nil
 }
 
 // Addr is the listener's address.
@@ -197,7 +169,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h := w.Header()
 	h.Set("Cache-Control", "no-store")
 	h.Set("X-Content-Type-Options", "nosniff")
-	if !s.hosts[r.Host] {
+	if !s.hostOK(r.Host) {
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden_host"})
 		return
 	}

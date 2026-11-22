@@ -66,8 +66,18 @@ type Options struct {
 	// Doctor is passed to doctor.Run; the bundle sets ControlPlane,
 	// ConnectorID and BridgeConfig, and forces WithSecrets false.
 	Doctor doctor.Options
+	// Source, when set, supplies status.json and events.jsonl directly
+	// (the agent's own registry, for a bundle built by the console)
+	// instead of asking the status listener.
+	Source Source
 	// Now overrides the clock (tests).
 	Now func() time.Time
+}
+
+// Source is the running agent's status, read in process.
+type Source interface {
+	Snapshot() status.Snapshot
+	Events() []status.Event
 }
 
 // WriteFile writes the bundle to path with owner-only permissions. An
@@ -120,8 +130,19 @@ func Write(ctx context.Context, w io.Writer, opts Options) error {
 		{"version.txt", func() []byte {
 			return fmt.Appendf(nil, "verifyx-agentd %s\nbundle created %s\n", opts.Version, stamp.Format(time.RFC3339))
 		}},
-		{"status.json", func() []byte { return statusJSON(ctx, opts.StatePath) }},
-		{"events.jsonl", func() []byte { return eventsJSONL(ctx, opts.StatePath) }},
+		{"status.json", func() []byte {
+			if opts.Source != nil {
+				s := opts.Source.Snapshot()
+				return jsonDoc(&s)
+			}
+			return statusJSON(ctx, opts.StatePath)
+		}},
+		{"events.jsonl", func() []byte {
+			if opts.Source != nil {
+				return encodeEvents(opts.Source.Events())
+			}
+			return eventsJSONL(ctx, opts.StatePath)
+		}},
 		{"doctor.json", func() []byte { return doctorJSON(ctx, opts, pub) }},
 		{"environment.txt", func() []byte { return environment(ctx, opts, pub, stateErr) }},
 	}
@@ -209,6 +230,12 @@ func eventsJSONL(ctx context.Context, statePath string) []byte {
 	if err != nil {
 		return fmt.Appendf(nil, "{\"note\":%q}\n", "no events: "+reachError(err))
 	}
+	return encodeEvents(events)
+}
+
+// encodeEvents writes one JSON line per event, keeping only allow-listed
+// fields.
+func encodeEvents(events []status.Event) []byte {
 	var buf bytes.Buffer
 	for _, e := range events {
 		fields := map[string]any{}
@@ -235,6 +262,7 @@ func doctorJSON(ctx context.Context, opts Options, pub *config.Public) []byte {
 	d := opts.Doctor
 	d.Cloudflared = opts.Cloudflared
 	d.BridgeConfig = opts.BridgeConfig
+	d.Bridge = nil // never a loaded config: it would hold the bind password
 	d.WithSecrets = false
 	if pub != nil {
 		d.ControlPlane = pub.ControlPlane

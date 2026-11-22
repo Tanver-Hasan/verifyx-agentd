@@ -79,6 +79,11 @@ type SearchRequest struct {
 	// ErrResultTooLarge.
 	MaxEntries int
 	MaxBytes   int
+	// SinglePage reads only the first page and never opens a cursor: the
+	// connection is closed and SearchResult.More reports whether the server
+	// had more. Diagnostic tools (the local console, the directory CLI) use
+	// it so they never hold a paged search open.
+	SinglePage bool
 }
 
 // Attribute is one attribute as returned by the server.
@@ -98,6 +103,9 @@ type Entry struct {
 type SearchResult struct {
 	Entries []Entry
 	Cursor  string
+	// More is set instead of Cursor for a SinglePage search that had more
+	// pages.
+	More bool
 }
 
 // Directory is the set of LDAP operations the bridge handlers use.
@@ -429,6 +437,9 @@ func (c *Client) Ping(ctx context.Context) error {
 // cursor's connection. The connection is closed after the last page and on
 // any error.
 func (c *Client) Search(ctx context.Context, req SearchRequest) (*SearchResult, error) {
+	if req.SinglePage && req.Cursor != "" {
+		return nil, ErrCursorMismatch
+	}
 	if req.Cursor != "" {
 		return c.continueSearch(ctx, req)
 	}
@@ -443,8 +454,9 @@ func (c *Client) Search(ctx context.Context, req SearchRequest) (*SearchResult, 
 		_ = conn.Close()
 		return nil, err
 	}
-	if len(cookie) == 0 {
+	if len(cookie) == 0 || req.SinglePage {
 		_ = conn.Close()
+		res.More = len(cookie) > 0
 		return res, nil
 	}
 	id, err := c.cursors.add(conn, fingerprint(req), cookie)

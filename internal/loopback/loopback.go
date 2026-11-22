@@ -26,6 +26,24 @@ func ValidateListen(listen string) error {
 	return nil
 }
 
+// HostChecker returns the DNS-rebinding check for a loopback listener bound
+// to listenAddr: it accepts a Host header only when it is exactly
+// 127.0.0.1:<port>, [::1]:<port> or localhost:<port> for the listener's own
+// port. Anything else (another name that resolves to 127.0.0.1, another
+// port, no port, different case) is refused.
+func HostChecker(listenAddr string) func(host string) bool {
+	_, port, err := net.SplitHostPort(listenAddr)
+	if err != nil || port == "" || port == "0" {
+		return func(string) bool { return false }
+	}
+	allowed := map[string]bool{
+		"127.0.0.1:" + port: true,
+		"[::1]:" + port:     true,
+		"localhost:" + port: true,
+	}
+	return func(host string) bool { return allowed[host] }
+}
+
 // IsLoopbackAddr reports whether a is a TCP address on a loopback IP. Use it
 // on a listener's real address: "localhost" is resolved when listening, and
 // the result is what must be checked.

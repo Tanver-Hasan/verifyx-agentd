@@ -1,0 +1,42 @@
+{{define "layout"}}<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+{{if .Refresh}}<meta http-equiv="refresh" content="{{.Refresh}}">
+{{end}}<title>{{.Title}} - verifyx-agentd console</title>
+<link rel="stylesheet" href="/static/console.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="top">
+<p class="brand">verifyx-agentd console</p>
+{{if .Authed}}<div class="who">
+<span>Connector <code>{{.Connector}}</code></span>
+<span class="badge {{stateClass .Overall.State}}"><span aria-hidden="true">{{stateSymbol .Overall.State}}</span> Overall: {{.Overall.State}}</span>
+<form method="post" action="/logout" class="inline"><input type="hidden" name="csrf" value="{{.CSRF}}"><button type="submit">Sign out</button></form>
+</div>{{end}}
+</header>
+{{if .Authed}}<nav aria-label="Main">
+<ul>
+<li><a href="/"{{if eq .Nav "overview"}} aria-current="page"{{end}}>Overview</a></li>
+<li><a href="/checks"{{if eq .Nav "checks"}} aria-current="page"{{end}}>Checks</a></li>
+<li><a href="/routes"{{if eq .Nav "routes"}} aria-current="page"{{end}}>Routes</a></li>
+{{if .Directory}}<li><a href="/directory"{{if eq .Nav "directory"}} aria-current="page"{{end}}>Directory</a></li>
+{{end}}<li><a href="/config"{{if eq .Nav "config"}} aria-current="page"{{end}}>Configuration</a></li>
+<li><a href="/logs"{{if eq .Nav "logs"}} aria-current="page"{{end}}>Logs</a></li>
+<li><a href="/bundle"{{if eq .Nav "bundle"}} aria-current="page"{{end}}>Support bundle</a></li>
+</ul>
+</nav>
+{{end}}<main id="main">
+<h1>{{.Title}}</h1>
+{{if .Notice}}<p class="notice {{if .NoticeBad}}bad{{else}}ok{{end}}" role="status">{{.Notice}}</p>
+{{end}}{{template "content" .}}
+</main>
+<footer>
+<p>This console is local to this host and read-only except for the actions on its pages. Every page has a command-line equivalent.</p>
+</footer>
+</body>
+</html>
+{{end}}

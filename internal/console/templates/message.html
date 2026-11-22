@@ -1,0 +1,3 @@
+{{define "content"}}{{with .Body}}<p>{{.Detail}}</p>{{end}}
+{{if .Authed}}<p><a href="/">Go to the overview</a></p>{{else}}<p><a href="/login">Go to the sign-in page</a></p>{{end}}
+{{end}}

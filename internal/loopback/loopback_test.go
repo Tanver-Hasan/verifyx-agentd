@@ -18,6 +18,23 @@ func TestValidateListen(t *testing.T) {
 	}
 }
 
+func TestHostChecker(t *testing.T) {
+	ok := HostChecker("127.0.0.1:7394")
+	for _, h := range []string{"127.0.0.1:7394", "[::1]:7394", "localhost:7394"} {
+		if !ok(h) {
+			t.Errorf("%q refused", h)
+		}
+	}
+	for _, h := range []string{"", "127.0.0.1", "127.0.0.1:7393", "evil.example:7394", "LOCALHOST:7394", "localhost.:7394", "127.0.0.2:7394", "0x7f.1:7394", "[::ffff:127.0.0.1]:7394"} {
+		if ok(h) {
+			t.Errorf("%q accepted", h)
+		}
+	}
+	if HostChecker("bad")("localhost:0") || HostChecker("127.0.0.1:0")("127.0.0.1:0") {
+		t.Fatal("unbound or invalid listener accepted a host")
+	}
+}
+
 func TestIsLoopbackAddr(t *testing.T) {
 	if !IsLoopbackAddr(&net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 1}) {
 		t.Fatal("127.0.0.1 rejected")

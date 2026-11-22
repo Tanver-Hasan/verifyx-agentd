@@ -16,12 +16,15 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/allowlist"
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/bridge"
+	"github.com/Tanver-Hasan/verifyx-agentd/internal/bundle"
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/config"
+	"github.com/Tanver-Hasan/verifyx-agentd/internal/console"
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/doctor"
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/enroll"
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/heartbeat"
@@ -55,6 +58,16 @@ func main() {
 		err = cmdDoctor(os.Args[2:])
 	case "bundle":
 		err = cmdBundle(os.Args[2:])
+	case "console":
+		err = cmdConsole(os.Args[2:], os.Stdout)
+	case "routes":
+		err = cmdRoutes(os.Args[2:], os.Stdout)
+	case "events":
+		err = cmdEvents(os.Args[2:], os.Stdout)
+	case "directory":
+		err = cmdDirectory(os.Args[2:], os.Stdout)
+	case "config":
+		err = cmdConfig(os.Args[2:], os.Stdout)
 	case "version", "--version", "-v":
 		fmt.Println("verifyx-agentd", version)
 	default:
@@ -89,11 +102,17 @@ Usage:
   verifyx-agentd enroll --token-file <path|-> [--control-plane <url>] [--state <path>]
   verifyx-agentd enroll --token <tunnel-token> [--control-plane <url>] [--state <path>]
   verifyx-agentd run    [--state <path>] [--cloudflared <path>] [--bridge-config <path>]
-                        [--status-listen <addr>] [--tunnel-metrics <addr|auto>]
+                        [--status-listen <addr>] [--tunnel-metrics <addr|auto>] [--console-listen <addr>]
   verifyx-agentd status [--state <path>] [--json]
   verifyx-agentd doctor [--cloudflared <path>] [--state <path>] [--control-plane <url>]
                         [--bridge-config <path>] [--json]
   verifyx-agentd bundle [--output <file.zip>] [--force] [--state <path>] [--bridge-config <path>]
+  verifyx-agentd console url [--state <path>]
+  verifyx-agentd routes [--state <path>] [--json]
+  verifyx-agentd events [--state <path>] [--level <level>] [--event <text>] [--json]
+  verifyx-agentd directory test   --bridge-config <path> [--filter <ldap filter>] [--scope base|one|sub]
+  verifyx-agentd directory lookup --bridge-config <path> --attribute <name> --value <login>
+  verifyx-agentd config show [--bridge-config <path>] [--state <path>]
   verifyx-agentd version`)
 }
 
@@ -146,6 +165,7 @@ func cmdRun(args []string) error {
 	bridgeConfig := fs.String("bridge-config", os.Getenv("VERIFYX_BRIDGE_CONFIG"), "directory bridge config file (JSON); empty leaves the bridge off")
 	statusListen := fs.String("status-listen", statusapi.DefaultListen, "loopback address of the local status listener; empty disables it")
 	tunnelMetrics := fs.String("tunnel-metrics", supervisor.MetricsAuto, "loopback address for cloudflared's metrics listener, or auto for a free port")
+	consoleListen := fs.String("console-listen", os.Getenv("VERIFYX_CONSOLE_LISTEN"), "loopback address of the local admin console (for example 127.0.0.1:7394); empty leaves it off")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -206,7 +226,7 @@ func cmdRun(args []string) error {
 
 	// Initial route sync (best effort — the refresh loop retries).
 	syncCtx, syncCancel := context.WithTimeout(ctx, 20*time.Second)
-	syncRoutes(syncCtx, store, state, reg)
+	_ = syncRoutes(syncCtx, store, state, reg)
 	syncCancel()
 
 	// Heartbeat + route refresh loop.
@@ -221,7 +241,7 @@ func cmdRun(args []string) error {
 				return
 			case <-ticker.C:
 				fetchCtx, cancel := context.WithTimeout(hbCtx, 20*time.Second)
-				syncRoutes(fetchCtx, store, state, reg)
+				_ = syncRoutes(fetchCtx, store, state, reg)
 				cancel()
 			}
 		}
@@ -238,8 +258,10 @@ func cmdRun(args []string) error {
 	// load, or names another connector, stops the run rather than starting
 	// without the bridge the operator asked for.
 	var serveBridge func(context.Context) error
+	var bcfg *bridge.Config
+	var bridgeSrv *bridge.Server
 	if *bridgeConfig != "" {
-		bcfg, err := bridge.LoadConfig(*bridgeConfig)
+		bcfg, err = bridge.LoadConfig(*bridgeConfig)
 		if err != nil {
 			return fmt.Errorf("bridge config: %w", err)
 		}
@@ -250,6 +272,7 @@ func cmdRun(args []string) error {
 		if err != nil {
 			return fmt.Errorf("bridge: %w", err)
 		}
+		bridgeSrv = srv
 		reg.EnableBridge(status.BridgeInfo{
 			Listen:         bcfg.Listen,
 			LDAPTLSMode:    bcfg.LDAP.TLSMode(),
@@ -269,6 +292,39 @@ func cmdRun(args []string) error {
 	}()
 	go tunnelhealth.Poll(hbCtx, sup.MetricsAddr, tunnelhealth.DefaultInitialDelay, tunnelhealth.DefaultInterval,
 		func(r tunnelhealth.Result) { reg.TunnelReadiness(r.Ready, r.Connections, r.ErrorKind) })
+
+	// Local admin console: off unless --console-listen is set.
+	if *consoleListen != "" {
+		deps := console.Deps{
+			Status:     reg,
+			Routes:     store.Snapshot,
+			SyncRoutes: func(ctx context.Context) error { return syncRoutes(ctx, store, state, reg) },
+			RunChecks: func(ctx context.Context) []doctor.Report {
+				return doctor.Run(ctx, doctor.Options{
+					Cloudflared: sup.Binary(), ControlPlane: state.ControlPlane, ConnectorID: state.ConnectorID,
+					Bridge: bcfg, WithSecrets: bcfg != nil,
+				})
+			},
+			WriteBundle: func(ctx context.Context, w io.Writer) error {
+				return bundle.Write(ctx, w, bundle.Options{
+					Version: version, StatePath: path, BridgeConfig: *bridgeConfig, Cloudflared: sup.Binary(), Source: reg,
+				})
+			},
+			Settings: console.Settings{
+				Version: version, StatePath: path, BridgeConfigPath: *bridgeConfig, Cloudflared: sup.Binary(),
+				StatusListen: *statusListen, TunnelMetrics: *tunnelMetrics,
+			},
+			Logger: slog.Default(),
+		}
+		if bridgeSrv != nil { // never a typed nil in the interface
+			deps.Directory = bridgeSrv
+		}
+		stopConsole, err := startConsole(ctx, *consoleListen, filepath.Dir(path), deps)
+		if err != nil {
+			return fmt.Errorf("%w (unset --console-listen / VERIFYX_CONSOLE_LISTEN to disable it)", err)
+		}
+		defer stopConsole()
+	}
 
 	slog.Info("agent starting", "event", "agentd_starting", "connector_id", state.ConnectorID, "version", version)
 	return runServices(ctx, sup.Run, serveBridge, bridgeShutdownWait)
@@ -293,6 +349,33 @@ func startStatusListener(ctx context.Context, addr, stateDir string, reg *status
 		defer close(done)
 		if err := srv.Serve(sctx); err != nil {
 			slog.Error("status listener stopped", "event", "agentd_status_listener_failed", "error", err.Error())
+		}
+	}()
+	return func() {
+		cancel()
+		<-done
+	}, nil
+}
+
+// startConsole listens on addr (loopback only), writes console.token into
+// stateDir and serves the console until ctx is cancelled. The returned stop
+// function shuts it down, removes the token file and waits.
+func startConsole(ctx context.Context, addr, stateDir string, deps console.Deps) (func(), error) {
+	ln, err := console.Listen(ctx, addr)
+	if err != nil {
+		return nil, err
+	}
+	srv, err := console.New(ln, stateDir, deps)
+	if err != nil {
+		_ = ln.Close()
+		return nil, err
+	}
+	cctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if err := srv.Serve(cctx); err != nil {
+			slog.Error("console stopped", "event", "agentd_console_listener_failed", "error", err.Error())
 		}
 	}()
 	return func() {
@@ -374,10 +457,16 @@ func runServices(ctx context.Context, supervise, serveBridge func(context.Contex
 
 // syncRoutes refreshes the allow-list and logs the outcome. Fetch itself
 // decides whether a failure empties the list (fail closed) or keeps it.
-func syncRoutes(ctx context.Context, store *allowlist.Store, state *config.State, reg *status.Registry) {
+// routeSyncMu serialises route syncs: the refresh loop and the console's
+// "Sync now" use the same path.
+var routeSyncMu sync.Mutex
+
+func syncRoutes(ctx context.Context, store *allowlist.Store, state *config.State, reg *status.Registry) error {
+	routeSyncMu.Lock()
+	defer routeSyncMu.Unlock()
 	err := store.Fetch(ctx, state.ControlPlane, state.ConnectorID, state.AgentToken)
 	if err != nil && errors.Is(ctx.Err(), context.Canceled) {
-		return // stopping: not a sync result
+		return err // stopping: not a sync result
 	}
 	reg.RouteSync(allowlist.ErrorKind(err))
 	reportRouteState(reg, store)
@@ -385,10 +474,11 @@ func syncRoutes(ctx context.Context, store *allowlist.Store, state *config.State
 		slog.Warn("route allow-list sync failed", "event", "agentd_routes_sync_failed",
 			"connector_id", state.ConnectorID, "routes", store.Count(),
 			"error_kind", allowlist.ErrorKind(err), "error", err.Error())
-		return
+		return err
 	}
 	slog.Info("route allow-list synced", "event", "agentd_routes_synced",
 		"connector_id", state.ConnectorID, "routes", store.Count())
+	return nil
 }
 
 func cmdDoctor(args []string) error {

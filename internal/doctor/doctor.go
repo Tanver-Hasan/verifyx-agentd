@@ -86,6 +86,11 @@ type Options struct {
 	ConnectorID string
 	// BridgeConfig is the bridge config path; "" skips the bridge checks.
 	BridgeConfig string
+	// Bridge is an already loaded bridge config, used instead of reading
+	// BridgeConfig. The running agent passes its own: the bind password
+	// variable was cleared from the environment when it was loaded. With
+	// WithSecrets it must come from bridge.LoadConfig.
+	Bridge *bridge.Config
 	// WithSecrets allows checks that need the bind password (bind and
 	// base-DN read). The support bundle runs without it, so the password is
 	// never read; those checks are then skipped.
@@ -120,7 +125,7 @@ func Run(ctx context.Context, opts Options) []Report {
 		}
 	}
 	reports = append(reports, controlPlaneChecks(ctx, opts)...)
-	if opts.BridgeConfig != "" {
+	if opts.BridgeConfig != "" || opts.Bridge != nil {
 		reports = append(reports, bridgeChecks(ctx, opts)...)
 	}
 	return reports
@@ -378,9 +383,12 @@ func bridgeChecks(ctx context.Context, opts Options) []Report {
 	var cfg *bridge.Config
 	cfgReport := timed(func() Report {
 		var err error
-		if opts.WithSecrets {
+		switch {
+		case opts.Bridge != nil:
+			cfg = opts.Bridge
+		case opts.WithSecrets:
 			cfg, err = bridge.LoadConfig(opts.BridgeConfig)
-		} else {
+		default:
 			cfg, err = bridge.LoadConfigWithoutSecrets(opts.BridgeConfig)
 		}
 		if err != nil {

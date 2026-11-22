@@ -1,0 +1,28 @@
+{{define "content"}}{{with .Body}}
+<section aria-labelledby="overall-h">
+<h2 id="overall-h">Overall state: <span class="badge {{stateClass .Snap.Overall.State}}"><span aria-hidden="true">{{stateSymbol .Snap.Overall.State}}</span> {{.Snap.Overall.State}}</span></h2>
+{{if .Reasons}}<ul class="reasons">
+{{range .Reasons}}<li><p><strong>{{.Summary}}</strong> <span class="muted">({{.Code}})</span></p><p>What to do: {{.Action}}</p></li>
+{{end}}</ul>
+{{else}}<p>Everything the agent checks is working.</p>
+{{end}}</section>
+<section aria-labelledby="agent-h">
+<h2 id="agent-h">Agent</h2>
+<table class="kv"><tbody>
+<tr><th scope="row">Version</th><td>{{.Snap.Agent.Version}} ({{.Snap.Agent.OS}}/{{.Snap.Agent.Arch}})</td></tr>
+<tr><th scope="row">Up for</th><td>{{uptime .Snap.Agent.UptimeSeconds}} (since {{at .Snap.Agent.StartedAt}})</td></tr>
+<tr><th scope="row">Connector</th><td><code>{{.Snap.Agent.ConnectorID}}</code></td></tr>
+<tr><th scope="row">Control plane</th><td>{{.Snap.Agent.ControlPlaneHost}}</td></tr>
+</tbody></table>
+</section>
+<div class="cards">
+{{range .Cards}}<section class="card" aria-label="{{.Name}}">
+<h2>{{.Name}} <span class="badge {{stateClass .State}}"><span aria-hidden="true">{{stateSymbol .State}}</span> {{.State}}</span></h2>
+<table class="kv"><tbody>
+{{range .Rows}}<tr><th scope="row">{{.Key}}</th><td>{{.Value}}</td></tr>
+{{end}}</tbody></table>
+</section>
+{{end}}</div>
+<p class="muted">Snapshot taken {{at .Snap.GeneratedAt}}. Refresh this page automatically: <a href="/?refresh=10">every 10 seconds</a>, <a href="/?refresh=30">30 seconds</a>, <a href="/?refresh=60">60 seconds</a>, or <a href="/">off</a>.</p>
+<p class="cli">Command line: <code>verifyx-agentd status</code> (add <code>--json</code> for the full snapshot).</p>
+{{end}}{{end}}
