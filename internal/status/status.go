@@ -1,0 +1,593 @@
+// Package status is the running agent's single source of truth about its own
+// health. Components report into a Registry; the Registry produces one
+// Snapshot for the status CLI, the status listener, the support bundle and
+// (later) the local admin console and the heartbeat. It also keeps a bounded
+// ring of recent structured log events (see EventRing and Registry.LogHandler).
+//
+// The package imports only the standard library. Components do not import
+// it: each declares the small reporter interface it needs (for example
+// heartbeat.Reporter, supervisor.Reporter, bridge.Reporter) with primitive
+// arguments, and *Registry satisfies all of them. cmd/verifyx-agentd is the
+// only place that wires them together.
+//
+// # Snapshot (JSON, stable snake_case names)
+//
+//	generated_at                      time the snapshot was taken (RFC 3339, UTC)
+//	overall.state                     "ok" | "degraded" | "down"
+//	overall.reasons                   reason codes, [] when ok (see below)
+//	agent.version                     agent version
+//	agent.os, agent.arch              runtime.GOOS / runtime.GOARCH
+//	agent.pid                         process id
+//	agent.started_at                  process start (registry creation)
+//	agent.uptime_seconds              whole seconds since started_at
+//	agent.connector_id                enrolled connector id
+//	agent.control_plane_host          host[:port] of the control plane URL only
+//	agent.state_path                  path of the state file (path only)
+//	control_plane.last_heartbeat_attempt_at   null until the first attempt
+//	control_plane.last_heartbeat_success_at   null until the first success
+//	control_plane.last_http_status    last HTTP status, 0 when no response
+//	control_plane.consecutive_failures
+//	control_plane.last_error_kind     short code ("timeout", "connect_failed", "http_status", ...), "" after a success
+//	routes.count                      routes currently allowed
+//	routes.count_by_kind              {"agent": n, "first_party": n}
+//	routes.last_sync_attempt_at, routes.last_sync_success_at
+//	routes.last_sync_error_kind       short code, "" after a success
+//	routes.fail_closed                true when the list was emptied to deny all
+//	routes.fail_closed_reason         "load_failed" | "unauthorized" | "forbidden" | "not_found" | "invalid_response" | ""
+//	tunnel.state                      "starting" | "running" | "backing_off" | "stopped"
+//	tunnel.restart_count              cloudflared restarts since the agent started
+//	tunnel.last_exit_reason           "exit_code_<n>" | "exited_cleanly" | "killed" | "start_failed" | ""
+//	tunnel.cloudflared_version        e.g. "2026.6.0", "" if unknown
+//	tunnel.metrics_address            loopback address of cloudflared's metrics listener
+//	tunnel.ready                      true | false | null (unknown) from cloudflared /ready
+//	tunnel.connections                edge connections reported by /ready
+//	tunnel.last_metrics_read_at       last successful /ready read
+//	tunnel.last_metrics_error_kind    "unreachable" | "malformed" | "unexpected_status" | ... | ""
+//	bridge.enabled, bridge.listen, bridge.ldap_tls_mode, bridge.ldap_server_name
+//	bridge.ldap_reachable             true | false | null (no health check yet)
+//	bridge.ldap_checked_at
+//	bridge.open_cursors               open paged searches
+//	bridge.jwks.last_fetch_at, bridge.jwks.last_fetch_ok (null before the first fetch),
+//	bridge.jwks.last_success_at, bridge.jwks.key_count
+//	bridge.requests.authorized, bridge.requests.denied,
+//	bridge.requests.denied_by_reason  {"<reqauth reason code>": n}
+//
+// # Overall rules (Evaluate)
+//
+// down, when the tunnel cannot carry traffic:
+//
+//	tunnel_stopped        tunnel.state is "stopped"
+//	tunnel_not_running    tunnel.state is "starting" or "backing_off"
+//	tunnel_not_ready      tunnel.state is "running" and tunnel.ready is false
+//
+// degraded, when the tunnel may work but something the operator relies on
+// does not:
+//
+//	tunnel_readiness_unknown  tunnel.state is "running" and tunnel.ready is null
+//	heartbeat_failing         control_plane.consecutive_failures >= HeartbeatFailureThreshold,
+//	                          or no heartbeat has succeeded yet and the last one failed
+//	routes_fail_closed        routes.fail_closed
+//	ldap_unreachable          bridge.enabled and bridge.ldap_reachable is false
+//	jwks_unavailable          bridge.enabled and bridge.jwks.last_fetch_ok is false
+//
+// ok otherwise. Any down reason makes the state down; reasons of both kinds
+// are listed, down reasons first.
+package status
+
+import (
+	"net/url"
+	"os"
+	"runtime"
+	"sync"
+	"time"
+)
+
+// Overall states.
+const (
+	OverallOK       = "ok"
+	OverallDegraded = "degraded"
+	OverallDown     = "down"
+)
+
+// Tunnel supervisor states.
+const (
+	TunnelStarting   = "starting"
+	TunnelRunning    = "running"
+	TunnelBackingOff = "backing_off"
+	TunnelStopped    = "stopped"
+)
+
+// Route kinds counted in routes.count_by_kind.
+const (
+	RouteKindAgent      = "agent"
+	RouteKindFirstParty = "first_party"
+)
+
+// Reason codes in overall.reasons.
+const (
+	ReasonTunnelStopped          = "tunnel_stopped"
+	ReasonTunnelNotRunning       = "tunnel_not_running"
+	ReasonTunnelNotReady         = "tunnel_not_ready"
+	ReasonTunnelReadinessUnknown = "tunnel_readiness_unknown"
+	ReasonHeartbeatFailing       = "heartbeat_failing"
+	ReasonRoutesFailClosed       = "routes_fail_closed"
+	ReasonLDAPUnreachable        = "ldap_unreachable"
+	ReasonJWKSUnavailable        = "jwks_unavailable"
+)
+
+// HeartbeatFailureThreshold is how many consecutive failed heartbeats (one
+// per 30 s interval) make the agent degraded.
+const HeartbeatFailureThreshold = 2
+
+// maxDenyReasons bounds bridge.requests.denied_by_reason; further distinct
+// reasons are counted under "other".
+const maxDenyReasons = 32
+
+// Snapshot is the agent's state at one moment. See the package comment for
+// the meaning of every field.
+type Snapshot struct {
+	GeneratedAt  time.Time    `json:"generated_at"`
+	Overall      Overall      `json:"overall"`
+	Agent        Agent        `json:"agent"`
+	ControlPlane ControlPlane `json:"control_plane"`
+	Routes       Routes       `json:"routes"`
+	Tunnel       Tunnel       `json:"tunnel"`
+	Bridge       Bridge       `json:"bridge"`
+}
+
+// Overall is the summary state and the reason codes behind it.
+type Overall struct {
+	State   string   `json:"state"`
+	Reasons []string `json:"reasons"`
+}
+
+// Agent describes this process.
+type Agent struct {
+	Version          string    `json:"version"`
+	OS               string    `json:"os"`
+	Arch             string    `json:"arch"`
+	PID              int       `json:"pid"`
+	StartedAt        time.Time `json:"started_at"`
+	UptimeSeconds    int64     `json:"uptime_seconds"`
+	ConnectorID      string    `json:"connector_id"`
+	ControlPlaneHost string    `json:"control_plane_host"`
+	StatePath        string    `json:"state_path"`
+}
+
+// ControlPlane is the heartbeat's view of the control plane.
+type ControlPlane struct {
+	LastAttemptAt       *time.Time `json:"last_heartbeat_attempt_at"`
+	LastSuccessAt       *time.Time `json:"last_heartbeat_success_at"`
+	LastHTTPStatus      int        `json:"last_http_status"`
+	ConsecutiveFailures int        `json:"consecutive_failures"`
+	LastErrorKind       string     `json:"last_error_kind"`
+}
+
+// Routes is the route allow-list's state.
+type Routes struct {
+	Count             int            `json:"count"`
+	CountByKind       map[string]int `json:"count_by_kind"`
+	LastSyncAttemptAt *time.Time     `json:"last_sync_attempt_at"`
+	LastSyncSuccessAt *time.Time     `json:"last_sync_success_at"`
+	LastSyncErrorKind string         `json:"last_sync_error_kind"`
+	FailClosed        bool           `json:"fail_closed"`
+	FailClosedReason  string         `json:"fail_closed_reason"`
+}
+
+// Tunnel is the cloudflared supervisor's and readiness poller's state.
+type Tunnel struct {
+	State                string     `json:"state"`
+	RestartCount         int        `json:"restart_count"`
+	LastExitReason       string     `json:"last_exit_reason"`
+	CloudflaredVersion   string     `json:"cloudflared_version"`
+	MetricsAddress       string     `json:"metrics_address"`
+	Ready                *bool      `json:"ready"`
+	Connections          int        `json:"connections"`
+	LastMetricsReadAt    *time.Time `json:"last_metrics_read_at"`
+	LastMetricsErrorKind string     `json:"last_metrics_error_kind"`
+}
+
+// Bridge is the directory bridge's state.
+type Bridge struct {
+	Enabled        bool       `json:"enabled"`
+	Listen         string     `json:"listen"`
+	LDAPTLSMode    string     `json:"ldap_tls_mode"`
+	LDAPServerName string     `json:"ldap_server_name"`
+	LDAPReachable  *bool      `json:"ldap_reachable"`
+	LDAPCheckedAt  *time.Time `json:"ldap_checked_at"`
+	OpenCursors    int        `json:"open_cursors"`
+	JWKS           JWKS       `json:"jwks"`
+	Requests       Requests   `json:"requests"`
+}
+
+// JWKS is the bridge's issuer key cache state.
+type JWKS struct {
+	LastFetchAt   *time.Time `json:"last_fetch_at"`
+	LastFetchOK   *bool      `json:"last_fetch_ok"`
+	LastSuccessAt *time.Time `json:"last_success_at"`
+	KeyCount      int        `json:"key_count"`
+}
+
+// Requests counts bridge authorisation decisions since the agent started.
+type Requests struct {
+	Authorized     uint64            `json:"authorized"`
+	Denied         uint64            `json:"denied"`
+	DeniedByReason map[string]uint64 `json:"denied_by_reason"`
+}
+
+// RouteState is what the route allow-list reports after a load or sync.
+type RouteState struct {
+	Count            int
+	CountByKind      map[string]int
+	FailClosed       bool
+	FailClosedReason string
+}
+
+// BridgeInfo is the bridge's static configuration shown in the snapshot.
+type BridgeInfo struct {
+	Listen         string
+	LDAPTLSMode    string
+	LDAPServerName string
+}
+
+// Config configures a Registry.
+type Config struct {
+	Version     string
+	ConnectorID string
+	// ControlPlane is the control plane base URL; only its host is kept.
+	ControlPlane string
+	StatePath    string
+	// EventCapacity bounds the event ring (default DefaultEventCapacity).
+	EventCapacity int
+	// Now overrides the clock (tests).
+	Now func() time.Time
+}
+
+// Registry collects component reports. All methods are safe for concurrent
+// use. The zero value is not usable; call New.
+type Registry struct {
+	now    func() time.Time
+	events *EventRing
+
+	mu          sync.Mutex
+	agent       Agent
+	cp          ControlPlane
+	cpEverOK    bool
+	routes      Routes
+	tunnel      Tunnel
+	bridge      Bridge
+	cursorGauge func() int
+}
+
+// New returns a Registry for this process. The tunnel starts in "starting".
+func New(cfg Config) *Registry {
+	now := cfg.Now
+	if now == nil {
+		now = time.Now
+	}
+	capacity := cfg.EventCapacity
+	if capacity <= 0 {
+		capacity = DefaultEventCapacity
+	}
+	return &Registry{
+		now:    now,
+		events: NewEventRing(capacity),
+		agent: Agent{
+			Version:          cfg.Version,
+			OS:               runtime.GOOS,
+			Arch:             runtime.GOARCH,
+			PID:              os.Getpid(),
+			StartedAt:        now().UTC(),
+			ConnectorID:      cfg.ConnectorID,
+			ControlPlaneHost: hostOnly(cfg.ControlPlane),
+			StatePath:        cfg.StatePath,
+		},
+		routes: Routes{CountByKind: emptyKinds()},
+		tunnel: Tunnel{State: TunnelStarting},
+		bridge: Bridge{Requests: Requests{DeniedByReason: map[string]uint64{}}},
+	}
+}
+
+// hostOnly keeps host[:port] of a URL and drops scheme, credentials, path
+// and query.
+func hostOnly(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return ""
+	}
+	return u.Host
+}
+
+func emptyKinds() map[string]int {
+	return map[string]int{RouteKindAgent: 0, RouteKindFirstParty: 0}
+}
+
+func (r *Registry) stamp() *time.Time {
+	t := r.now().UTC()
+	return &t
+}
+
+func boolPtr(b bool) *bool { return &b }
+
+// HeartbeatResult records one heartbeat: errKind is "" for a success (HTTP
+// 200), otherwise a short code; httpStatus is 0 when there was no response.
+// It implements heartbeat.Reporter.
+func (r *Registry) HeartbeatResult(httpStatus int, errKind string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	at := r.stamp()
+	r.cp.LastAttemptAt = at
+	r.cp.LastHTTPStatus = httpStatus
+	if errKind == "" {
+		r.cp.LastSuccessAt = at
+		r.cp.ConsecutiveFailures = 0
+		r.cp.LastErrorKind = ""
+		r.cpEverOK = true
+		return
+	}
+	r.cp.ConsecutiveFailures++
+	r.cp.LastErrorKind = errKind
+}
+
+// RouteSync records one route sync attempt: errKind is "" for a success.
+func (r *Registry) RouteSync(errKind string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	at := r.stamp()
+	r.routes.LastSyncAttemptAt = at
+	r.routes.LastSyncErrorKind = errKind
+	if errKind == "" {
+		r.routes.LastSyncSuccessAt = at
+	}
+}
+
+// RouteStateChanged records the allow-list's current contents.
+func (r *Registry) RouteStateChanged(s RouteState) {
+	kinds := emptyKinds()
+	for k, n := range s.CountByKind {
+		kinds[k] = n
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.routes.Count = s.Count
+	r.routes.CountByKind = kinds
+	r.routes.FailClosed = s.FailClosed
+	r.routes.FailClosedReason = ""
+	if s.FailClosed {
+		r.routes.FailClosedReason = s.FailClosedReason
+	}
+}
+
+// TunnelState records a supervisor transition. exitReason is set with
+// "backing_off"; metricsAddr with "starting". A "starting" that follows
+// "backing_off" counts as a restart, and every "starting" resets readiness
+// to unknown. It implements supervisor.Reporter.
+func (r *Registry) TunnelState(state, exitReason, metricsAddr string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if state == TunnelStarting {
+		if r.tunnel.State == TunnelBackingOff {
+			r.tunnel.RestartCount++
+		}
+		r.tunnel.Ready = nil
+		r.tunnel.Connections = 0
+		if metricsAddr != "" {
+			r.tunnel.MetricsAddress = metricsAddr
+		}
+	}
+	if exitReason != "" {
+		r.tunnel.LastExitReason = exitReason
+	}
+	r.tunnel.State = state
+}
+
+// TunnelReadiness records one read of cloudflared's /ready endpoint. ready
+// is nil when it could not be determined; errKind is "" on a clean read.
+func (r *Registry) TunnelReadiness(ready *bool, connections int, errKind string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if ready == nil {
+		r.tunnel.Ready = nil
+	} else {
+		r.tunnel.Ready = boolPtr(*ready)
+	}
+	r.tunnel.Connections = connections
+	r.tunnel.LastMetricsErrorKind = errKind
+	if errKind == "" {
+		r.tunnel.LastMetricsReadAt = r.stamp()
+	}
+}
+
+// SetCloudflaredVersion records the cloudflared version (e.g. "2026.6.0").
+func (r *Registry) SetCloudflaredVersion(v string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.tunnel.CloudflaredVersion = v
+}
+
+// EnableBridge marks the directory bridge as configured. openCursors, when
+// not nil, is called (without the registry lock held) on every snapshot.
+func (r *Registry) EnableBridge(info BridgeInfo, openCursors func() int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.bridge.Enabled = true
+	r.bridge.Listen = info.Listen
+	r.bridge.LDAPTLSMode = info.LDAPTLSMode
+	r.bridge.LDAPServerName = info.LDAPServerName
+	r.cursorGauge = openCursors
+}
+
+// BridgeAuth records one bridge authorisation decision. reason is the
+// reqauth reason code for a denial. It implements bridge.Reporter.
+func (r *Registry) BridgeAuth(allowed bool, reason string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if allowed {
+		r.bridge.Requests.Authorized++
+		return
+	}
+	r.bridge.Requests.Denied++
+	if reason == "" {
+		reason = "unknown"
+	}
+	byReason := r.bridge.Requests.DeniedByReason
+	if _, known := byReason[reason]; !known && len(byReason) >= maxDenyReasons {
+		reason = "other"
+	}
+	byReason[reason]++
+}
+
+// BridgeLDAPHealth records the result of a directory health check. It
+// implements bridge.Reporter.
+func (r *Registry) BridgeLDAPHealth(reachable bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.bridge.LDAPReachable = boolPtr(reachable)
+	r.bridge.LDAPCheckedAt = r.stamp()
+}
+
+// BridgeJWKSFetch records one fetch of the issuer's JWKS. It implements
+// bridge.Reporter.
+func (r *Registry) BridgeJWKSFetch(ok bool, keys int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	at := r.stamp()
+	r.bridge.JWKS.LastFetchAt = at
+	r.bridge.JWKS.LastFetchOK = boolPtr(ok)
+	if ok {
+		r.bridge.JWKS.LastSuccessAt = at
+		r.bridge.JWKS.KeyCount = keys
+	}
+}
+
+// Events returns the event ring's contents, oldest first.
+func (r *Registry) Events() []Event { return r.events.Events() }
+
+// Ring returns the registry's event ring.
+func (r *Registry) Ring() *EventRing { return r.events }
+
+// Snapshot returns a deep copy of the current state with overall computed.
+func (r *Registry) Snapshot() Snapshot {
+	r.mu.Lock()
+	now := r.now().UTC()
+	s := Snapshot{
+		GeneratedAt:  now,
+		Agent:        r.agent,
+		ControlPlane: copyControlPlane(r.cp),
+		Routes:       copyRoutes(r.routes),
+		Tunnel:       copyTunnel(r.tunnel),
+		Bridge:       copyBridge(r.bridge),
+	}
+	everOK := r.cpEverOK
+	gauge := r.cursorGauge
+	r.mu.Unlock()
+
+	if gauge != nil {
+		s.Bridge.OpenCursors = gauge()
+	}
+	s.Agent.UptimeSeconds = int64(now.Sub(s.Agent.StartedAt) / time.Second)
+	s.Overall = evaluate(&s, everOK)
+	return s
+}
+
+// Evaluate computes the overall state of s by the rules in the package
+// comment. A snapshot from Registry.Snapshot already carries it; Evaluate
+// lets a reader (for example the CLI) recompute it from a decoded snapshot.
+// Without the registry's history it treats "no success yet" as
+// last_heartbeat_success_at being null.
+func Evaluate(s Snapshot) Overall {
+	return evaluate(&s, s.ControlPlane.LastSuccessAt != nil)
+}
+
+func evaluate(s *Snapshot, heartbeatEverOK bool) Overall {
+	var down, degraded []string
+	switch s.Tunnel.State {
+	case TunnelStopped:
+		down = append(down, ReasonTunnelStopped)
+	case TunnelRunning:
+		switch {
+		case s.Tunnel.Ready == nil:
+			degraded = append(degraded, ReasonTunnelReadinessUnknown)
+		case !*s.Tunnel.Ready:
+			down = append(down, ReasonTunnelNotReady)
+		}
+	default: // starting, backing_off, or unknown
+		down = append(down, ReasonTunnelNotRunning)
+	}
+	cp := s.ControlPlane
+	if cp.ConsecutiveFailures >= HeartbeatFailureThreshold || (!heartbeatEverOK && cp.ConsecutiveFailures > 0) {
+		degraded = append(degraded, ReasonHeartbeatFailing)
+	}
+	if s.Routes.FailClosed {
+		degraded = append(degraded, ReasonRoutesFailClosed)
+	}
+	if s.Bridge.Enabled {
+		if s.Bridge.LDAPReachable != nil && !*s.Bridge.LDAPReachable {
+			degraded = append(degraded, ReasonLDAPUnreachable)
+		}
+		if s.Bridge.JWKS.LastFetchOK != nil && !*s.Bridge.JWKS.LastFetchOK {
+			degraded = append(degraded, ReasonJWKSUnavailable)
+		}
+	}
+	reasons := append(append([]string{}, down...), degraded...)
+	switch {
+	case len(down) > 0:
+		return Overall{State: OverallDown, Reasons: reasons}
+	case len(degraded) > 0:
+		return Overall{State: OverallDegraded, Reasons: reasons}
+	default:
+		return Overall{State: OverallOK, Reasons: reasons}
+	}
+}
+
+func copyTime(t *time.Time) *time.Time {
+	if t == nil {
+		return nil
+	}
+	c := *t
+	return &c
+}
+
+func copyBool(b *bool) *bool {
+	if b == nil {
+		return nil
+	}
+	return boolPtr(*b)
+}
+
+func copyControlPlane(c ControlPlane) ControlPlane {
+	c.LastAttemptAt = copyTime(c.LastAttemptAt)
+	c.LastSuccessAt = copyTime(c.LastSuccessAt)
+	return c
+}
+
+func copyRoutes(r Routes) Routes {
+	kinds := make(map[string]int, len(r.CountByKind))
+	for k, v := range r.CountByKind {
+		kinds[k] = v
+	}
+	r.CountByKind = kinds
+	r.LastSyncAttemptAt = copyTime(r.LastSyncAttemptAt)
+	r.LastSyncSuccessAt = copyTime(r.LastSyncSuccessAt)
+	return r
+}
+
+func copyTunnel(t Tunnel) Tunnel {
+	t.Ready = copyBool(t.Ready)
+	t.LastMetricsReadAt = copyTime(t.LastMetricsReadAt)
+	return t
+}
+
+func copyBridge(b Bridge) Bridge {
+	b.LDAPReachable = copyBool(b.LDAPReachable)
+	b.LDAPCheckedAt = copyTime(b.LDAPCheckedAt)
+	b.JWKS.LastFetchAt = copyTime(b.JWKS.LastFetchAt)
+	b.JWKS.LastFetchOK = copyBool(b.JWKS.LastFetchOK)
+	b.JWKS.LastSuccessAt = copyTime(b.JWKS.LastSuccessAt)
+	reasons := make(map[string]uint64, len(b.Requests.DeniedByReason))
+	for k, v := range b.Requests.DeniedByReason {
+		reasons[k] = v
+	}
+	b.Requests.DeniedByReason = reasons
+	return b
+}

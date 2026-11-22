@@ -1,15 +1,32 @@
-// Package doctor runs the enrollment-time egress precheck: cloudflared needs
-// outbound UDP and TCP 7844 to the Cloudflare edge, and Workers VPC requires
-// the QUIC transport.
+// Package doctor runs the agent's preflight checks: cloudflared needs
+// outbound UDP and TCP 7844 to the Cloudflare edge (Workers VPC requires the
+// QUIC transport), the agent needs HTTPS to the control plane with a sane
+// clock, and an enabled directory bridge needs its issuer JWKS and a
+// verified, bindable LDAP connection.
+//
+// Every check reports a name, a status (ok, warn, fail, skipped), its
+// duration, a short detail without secrets, and a one-line hint when it is
+// not ok. A failed check does not stop later independent checks; a check
+// that depends on a failed one is skipped with the reason.
 package doctor
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"log/slog"
 	"net"
+	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"strings"
 	"time"
+
+	"github.com/Tanver-Hasan/verifyx-agentd/internal/bridge"
+	"github.com/Tanver-Hasan/verifyx-agentd/internal/bridge/ldapconn"
+	"github.com/Tanver-Hasan/verifyx-agentd/internal/bridge/reqauth"
+	"github.com/Tanver-Hasan/verifyx-agentd/internal/egress"
 )
 
 var edgeHosts = []string{
@@ -19,34 +36,120 @@ var edgeHosts = []string{
 
 const edgePort = "7844"
 
-// Report is the result of one precheck.
+// Check statuses.
+const (
+	StatusOK      = "ok"
+	StatusWarn    = "warn"
+	StatusFail    = "fail"
+	StatusSkipped = "skipped"
+)
+
+// Clock skew thresholds against the control plane's Date header. The fail
+// threshold is the bridge's maximum token lifetime.
+const (
+	SkewWarn = 30 * time.Second
+	SkewFail = reqauth.MaxLifetime
+)
+
+// CertExpiryWarn is how close to expiry the directory certificate may be
+// before the TLS check warns.
+const CertExpiryWarn = 30 * 24 * time.Hour
+
+// Report is the result of one check. OK is false only for a failed check
+// (kept for compatibility); Status carries the full verdict.
 type Report struct {
-	Name   string `json:"name"`
-	OK     bool   `json:"ok"`
-	Detail string `json:"detail"`
+	Name       string `json:"name"`
+	OK         bool   `json:"ok"`
+	Status     string `json:"status"`
+	DurationMS int64  `json:"duration_ms"`
+	Detail     string `json:"detail"`
+	Hint       string `json:"hint,omitempty"`
 }
 
-// Run executes all checks and returns reports. Exit-worthy failures are those
-// with OK=false.
-func Run(cloudflaredPath string) []Report {
+// Failed reports whether r is a failed check. A Report without Status (from
+// an older caller) is judged by OK.
+func (r Report) Failed() bool {
+	if r.Status == "" {
+		return !r.OK
+	}
+	return r.Status == StatusFail
+}
+
+// Options selects the checks.
+type Options struct {
+	// Cloudflared is the binary path ("" resolves like run does).
+	Cloudflared string
+	// ControlPlane is the control plane base URL; "" skips its checks.
+	ControlPlane string
+	// ConnectorID is the enrolled connector, compared with the bridge
+	// config's connector_id when both are known.
+	ConnectorID string
+	// BridgeConfig is the bridge config path; "" skips the bridge checks.
+	BridgeConfig string
+	// WithSecrets allows checks that need the bind password (bind and
+	// base-DN read). The support bundle runs without it, so the password is
+	// never read; those checks are then skipped.
+	WithSecrets bool
+	// SkipEgress skips the cloudflared and port-7844 checks (tests).
+	SkipEgress bool
+	// HTTPClient overrides the control plane and JWKS client (tests). Nil
+	// uses the agent's proxy-aware client.
+	HTTPClient *http.Client
+	// Now overrides the clock (tests).
+	Now func() time.Time
+}
+
+// Run executes the checks selected by opts in a fixed order.
+func Run(ctx context.Context, opts Options) []Report {
+	if opts.Now == nil {
+		opts.Now = time.Now
+	}
 	var reports []Report
-
-	// 1. Transport binary present and new enough for Workers VPC (>= 2025.7.0).
-	reports = append(reports, checkTransport(cloudflaredPath))
-
-	// 2. TCP 7844 egress to both edge regions (HTTP/2 fallback transport).
-	for _, host := range edgeHosts {
-		reports = append(reports, checkTCP(host))
+	if !opts.SkipEgress {
+		// 1. Transport binary present and new enough for Workers VPC (>= 2025.7.0).
+		reports = append(reports, timed(func() Report { return checkTransport(opts.Cloudflared) }))
+		// 2. TCP 7844 egress to both edge regions (HTTP/2 fallback transport).
+		for _, host := range edgeHosts {
+			reports = append(reports, timed(func() Report { return checkTCP(host) }))
+		}
+		// 3. UDP 7844 reachability. A UDP "connect" cannot confirm delivery, so this
+		//    check validates the socket can be created and DNS resolves; QUIC itself
+		//    is verified by cloudflared at run time. Reported as advisory.
+		for _, host := range edgeHosts {
+			reports = append(reports, timed(func() Report { return checkUDPAdvisory(host) }))
+		}
 	}
-
-	// 3. UDP 7844 reachability. A UDP "connect" cannot confirm delivery, so this
-	//    check validates the socket can be created and DNS resolves; QUIC itself
-	//    is verified by cloudflared at run time. Reported as advisory.
-	for _, host := range edgeHosts {
-		reports = append(reports, checkUDPAdvisory(host))
+	reports = append(reports, controlPlaneChecks(ctx, opts)...)
+	if opts.BridgeConfig != "" {
+		reports = append(reports, bridgeChecks(ctx, opts)...)
 	}
-
 	return reports
+}
+
+// finish fills Status/OK from either field.
+func finish(r Report) Report {
+	if r.Status == "" {
+		r.Status = StatusOK
+		if !r.OK {
+			r.Status = StatusFail
+		}
+	}
+	r.OK = r.Status != StatusFail
+	if r.Status == StatusOK {
+		r.Hint = ""
+	}
+	return r
+}
+
+func timed(f func() Report) Report {
+	start := time.Now()
+	r := f()
+	r.DurationMS = time.Since(start).Milliseconds()
+	return finish(r)
+}
+
+func skipped(name, why string) Report {
+	return finish(Report{Name: name, Status: StatusSkipped, Detail: why})
 }
 
 func checkTransport(path string) Report {
@@ -64,7 +167,8 @@ func checkTransport(path string) Report {
 	out, err := exec.Command(path, "--version").Output()
 	if err != nil {
 		return Report{Name: "connector transport", OK: false,
-			Detail: fmt.Sprintf("binary %q not runnable: %v", path, err)}
+			Detail: fmt.Sprintf("binary %q not runnable: %v", path, err),
+			Hint:   "install cloudflared 2025.7.0 or later, or pass --cloudflared / VERIFYX_CLOUDFLARED"}
 	}
 	version := strings.TrimSpace(string(out))
 	// Transport --version prints e.g. "cloudflared version 2025.7.0 (built ...)"
@@ -73,7 +177,7 @@ func checkTransport(path string) Report {
 	if !ok {
 		detail += " — Workers VPC requires transport >= 2025.7.0"
 	}
-	return Report{Name: "connector transport", OK: ok, Detail: detail}
+	return Report{Name: "connector transport", OK: ok, Detail: detail, Hint: "upgrade cloudflared to 2025.7.0 or later"}
 }
 
 // versionAtLeast reports whether the first x.y.z version found in `have`
@@ -103,7 +207,8 @@ func checkTCP(host string) Report {
 	addr := net.JoinHostPort(host, edgePort)
 	conn, err := net.DialTimeout("tcp", addr, 5*time.Second)
 	if err != nil {
-		return Report{Name: "tcp_7844:" + host, OK: false, Detail: err.Error()}
+		return Report{Name: "tcp_7844:" + host, OK: false, Detail: err.Error(),
+			Hint: "allow outbound TCP 7844 to Cloudflare"}
 	}
 	_ = conn.Close()
 	return Report{Name: "tcp_7844:" + host, OK: true, Detail: "reachable"}
@@ -113,9 +218,281 @@ func checkUDPAdvisory(host string) Report {
 	addr := net.JoinHostPort(host, edgePort)
 	conn, err := net.DialTimeout("udp", addr, 3*time.Second)
 	if err != nil {
-		return Report{Name: "udp_7844:" + host, OK: false, Detail: err.Error()}
+		return Report{Name: "udp_7844:" + host, OK: false, Detail: err.Error(),
+			Hint: "allow outbound UDP 7844 to Cloudflare (QUIC is required)"}
 	}
 	_ = conn.Close()
 	return Report{Name: "udp_7844:" + host, OK: true,
 		Detail: "socket ok (QUIC delivery verified by cloudflared at run time)"}
+}
+
+// httpClient is opts.HTTPClient or the agent's client, never following
+// redirects.
+func httpClient(opts Options, timeout time.Duration) *http.Client {
+	c := egress.Client(timeout)
+	if opts.HTTPClient != nil {
+		cp := *opts.HTTPClient
+		c = &cp
+		if c.Timeout == 0 {
+			c.Timeout = timeout
+		}
+	}
+	c.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return c
+}
+
+// proxyReport says which proxy (if any) the agent's HTTP clients would use
+// for target, without proxy credentials.
+func proxyReport(name, target string) Report {
+	return timed(func() Report {
+		p, err := egress.ProxyFor(target)
+		switch {
+		case err != nil:
+			return Report{Name: name, Status: StatusWarn, Detail: err.Error(),
+				Hint: "fix HTTPS_PROXY / HTTP_PROXY / NO_PROXY"}
+		case p == "":
+			return Report{Name: name, Status: StatusOK, Detail: "direct (no proxy applies)"}
+		default:
+			return Report{Name: name, Status: StatusOK, Detail: "via proxy " + p}
+		}
+	})
+}
+
+// innerError drops *url.Error's "Get \"<url>\":" prefix so details carry no
+// URL.
+func innerError(err error) string {
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		err = ue.Err
+	}
+	return err.Error()
+}
+
+func controlPlaneChecks(ctx context.Context, opts Options) []Report {
+	const (
+		nameHTTPS = "control_plane_https"
+		nameClock = "clock_skew"
+		nameProxy = "proxy:control_plane"
+	)
+	if opts.ControlPlane == "" {
+		why := "no control plane URL (enroll first, or pass --control-plane)"
+		return []Report{skipped(nameHTTPS, why), skipped(nameClock, why), skipped(nameProxy, why)}
+	}
+	u, err := url.Parse(opts.ControlPlane)
+	if err != nil || u.Host == "" || u.User != nil || (u.Scheme != "https" && u.Scheme != "http") {
+		bad := finish(Report{Name: nameHTTPS, Status: StatusFail, Detail: "control plane URL is not a valid http(s) URL",
+			Hint: "re-enroll with --control-plane https://<host>"})
+		return []Report{bad, skipped(nameClock, "control plane URL is invalid"), skipped(nameProxy, "control plane URL is invalid")}
+	}
+	target := (&url.URL{Scheme: u.Scheme, Host: u.Host, Path: u.Path}).String()
+	proxy := proxyReport(nameProxy, target)
+
+	var serverDate time.Time
+	var sentAt time.Time
+	https := timed(func() Report {
+		// An unauthenticated GET of the base URL: any HTTP status proves
+		// reachability and TLS; no credential is sent.
+		reqCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, target, nil)
+		if err != nil {
+			return Report{Name: nameHTTPS, Status: StatusFail, Detail: "cannot build request"}
+		}
+		sentAt = opts.Now()
+		res, err := httpClient(opts, 15*time.Second).Do(req)
+		if err != nil {
+			return Report{Name: nameHTTPS, Status: StatusFail,
+				Detail: egress.ErrorKind(err) + ": " + innerError(err),
+				Hint:   "allow outbound HTTPS to " + u.Hostname() + "; a TLS-inspecting proxy breaks the agent"}
+		}
+		defer res.Body.Close()
+		if d, err := http.ParseTime(res.Header.Get("Date")); err == nil {
+			serverDate = d
+		}
+		if res.TLS == nil {
+			return Report{Name: nameHTTPS, Status: StatusWarn,
+				Detail: fmt.Sprintf("HTTP %d from %s without TLS", res.StatusCode, u.Host),
+				Hint:   "use an https:// control plane URL"}
+		}
+		return Report{Name: nameHTTPS, Status: StatusOK,
+			Detail: fmt.Sprintf("HTTP %d from %s over %s", res.StatusCode, u.Host, tlsVersion(res.TLS.Version))}
+	})
+
+	var clock Report
+	switch {
+	case https.Status == StatusFail:
+		clock = skipped(nameClock, "control plane unreachable")
+	case serverDate.IsZero():
+		clock = finish(Report{Name: nameClock, Status: StatusWarn, Detail: "the control plane sent no Date header",
+			Hint: "check the host clock against an NTP source"})
+	default:
+		clock = finish(clockReport(nameClock, sentAt, serverDate))
+	}
+	return []Report{https, clock, proxy}
+}
+
+func clockReport(name string, local, server time.Time) Report {
+	skew := local.Sub(server)
+	abs := skew
+	if abs < 0 {
+		abs = -abs
+	}
+	dir := "ahead of"
+	if skew < 0 {
+		dir = "behind"
+	}
+	detail := fmt.Sprintf("local clock is %s %s the control plane", abs.Truncate(time.Second), dir)
+	switch {
+	case abs > SkewFail:
+		return Report{Name: name, Status: StatusFail, Detail: detail,
+			Hint: "synchronise the clock (NTP): bridge tokens live at most 120 s"}
+	case abs > SkewWarn:
+		return Report{Name: name, Status: StatusWarn, Detail: detail,
+			Hint: "synchronise the clock (NTP); skew above 30 s can reject bridge tokens"}
+	default:
+		return Report{Name: name, Status: StatusOK, Detail: detail}
+	}
+}
+
+func tlsVersion(v uint16) string {
+	switch v {
+	case 0x0303:
+		return "TLS 1.2"
+	case 0x0304:
+		return "TLS 1.3"
+	default:
+		return fmt.Sprintf("TLS 0x%04x", v)
+	}
+}
+
+func bridgeChecks(ctx context.Context, opts Options) []Report {
+	const (
+		nameConfig = "bridge_config"
+		nameProxy  = "proxy:jwks"
+		nameJWKS   = "bridge_jwks"
+		nameTCP    = "ldap_tcp"
+		nameTLS    = "ldap_tls"
+		nameBind   = "ldap_bind"
+		nameBase   = "ldap_base_dn"
+	)
+	var cfg *bridge.Config
+	cfgReport := timed(func() Report {
+		var err error
+		if opts.WithSecrets {
+			cfg, err = bridge.LoadConfig(opts.BridgeConfig)
+		} else {
+			cfg, err = bridge.LoadConfigWithoutSecrets(opts.BridgeConfig)
+		}
+		if err != nil {
+			return Report{Name: nameConfig, Status: StatusFail, Detail: err.Error(),
+				Hint: "fix the bridge config file named by --bridge-config / VERIFYX_BRIDGE_CONFIG"}
+		}
+		if opts.ConnectorID != "" && cfg.ConnectorID != opts.ConnectorID {
+			return Report{Name: nameConfig, Status: StatusFail, Detail: "connector_id does not match the enrolled connector",
+				Hint: "set connector_id to the enrolled connector's id"}
+		}
+		detail := fmt.Sprintf("valid; listen %s, ldap %s to %s", cfg.Listen, cfg.LDAP.TLSMode(), cfg.LDAP.EffectiveServerName())
+		if !opts.WithSecrets {
+			detail += " (bind password not read)"
+		}
+		return Report{Name: nameConfig, Status: StatusOK, Detail: detail}
+	})
+	if cfgReport.Status == StatusFail {
+		why := "bridge config is invalid"
+		return []Report{cfgReport, skipped(nameProxy, why), skipped(nameJWKS, why), skipped(nameTCP, why),
+			skipped(nameTLS, why), skipped(nameBind, why), skipped(nameBase, why)}
+	}
+	reports := []Report{cfgReport, proxyReport(nameProxy, cfg.Issuer)}
+
+	reports = append(reports, timed(func() Report {
+		jctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		n, err := reqauth.FetchJWKS(jctx, cfg.Issuer, httpClient(opts, 5*time.Second))
+		if err != nil {
+			return Report{Name: nameJWKS, Status: StatusFail, Detail: egress.ErrorKind(err) + ": " + innerError(err),
+				Hint: "allow outbound HTTPS to the tenant issuer; the bridge denies every request without its keys"}
+		}
+		host := cfg.Issuer
+		if u, err := url.Parse(cfg.Issuer); err == nil {
+			host = u.Host
+		}
+		return Report{Name: nameJWKS, Status: StatusOK, Detail: fmt.Sprintf("%d ES256 key(s) from %s", n, host)}
+	}))
+
+	dc := cfg.DirectoryConfig(slog.New(slog.DiscardHandler))
+	tcp := timed(func() Report {
+		d := net.Dialer{Timeout: dc.DialTimeout}
+		conn, err := d.DialContext(ctx, "tcp", dc.Address)
+		if err != nil {
+			return Report{Name: nameTCP, Status: StatusFail, Detail: egress.ErrorKind(err) + ": " + err.Error(),
+				Hint: "allow TCP from this host to the directory (proxies are not used for LDAP)"}
+		}
+		_ = conn.Close()
+		return Report{Name: nameTCP, Status: StatusOK, Detail: "connected to " + dc.Address}
+	})
+	reports = append(reports, tcp)
+	if tcp.Status == StatusFail {
+		return append(reports, skipped(nameTLS, "no TCP connection"), skipped(nameBind, "no TCP connection"),
+			skipped(nameBase, "no TCP connection"))
+	}
+
+	tlsCheck := timed(func() Report {
+		info, err := ldapconn.ProbeTLS(ctx, dc)
+		if err != nil {
+			return Report{Name: nameTLS, Status: StatusFail, Detail: innerError(err),
+				Hint: "check ldap.ca_file and ldap.server_name match the directory certificate"}
+		}
+		left := info.NotAfter.Sub(opts.Now())
+		detail := fmt.Sprintf("%s; subject %q, issuer %q, expires %s (%d days)", info.Version, info.Subject, info.Issuer,
+			info.NotAfter.UTC().Format("2006-01-02"), int(left.Hours()/24))
+		if left < CertExpiryWarn {
+			return Report{Name: nameTLS, Status: StatusWarn, Detail: detail,
+				Hint: "renew the directory certificate before it expires"}
+		}
+		return Report{Name: nameTLS, Status: StatusOK, Detail: detail}
+	})
+	reports = append(reports, tlsCheck)
+	switch {
+	case tlsCheck.Status == StatusFail:
+		return append(reports, skipped(nameBind, "TLS handshake failed"), skipped(nameBase, "TLS handshake failed"))
+	case !opts.WithSecrets:
+		why := "not run without the bind password (support bundle)"
+		return append(reports, skipped(nameBind, why), skipped(nameBase, why))
+	}
+
+	var bindErr, readErr error
+	bind := timed(func() Report {
+		dc.ConnectAttempts = 1
+		client, err := ldapconn.New(dc)
+		if err != nil {
+			bindErr = err
+			return Report{Name: nameBind, Status: StatusFail, Detail: err.Error()}
+		}
+		defer client.Close()
+		err = client.ReadBase(ctx, cfg.LDAP.BaseDN)
+		switch {
+		case err == nil, errors.Is(err, ldapconn.ErrSearchFailed):
+			readErr = err
+			return Report{Name: nameBind, Status: StatusOK, Detail: "service account bind accepted"}
+		case errors.Is(err, ldapconn.ErrBindFailed):
+			bindErr = err
+			return Report{Name: nameBind, Status: StatusFail, Detail: "the directory rejected the service account credentials",
+				Hint: "check ldap.bind_dn and the bind password; the bridge never retries a rejected bind"}
+		default:
+			bindErr = err
+			return Report{Name: nameBind, Status: StatusFail, Detail: "directory unavailable during bind",
+				Hint: "check the directory is up and accepts binds over TLS"}
+		}
+	})
+	reports = append(reports, bind)
+	if bindErr != nil {
+		return append(reports, skipped(nameBase, "bind failed"))
+	}
+	return append(reports, finish(func() Report {
+		if readErr != nil {
+			return Report{Name: nameBase, Status: StatusFail, Detail: "the base DN could not be read",
+				Hint: "check ldap.base_dn exists and the service account may read it"}
+		}
+		return Report{Name: nameBase, Status: StatusOK, Detail: "base DN readable"}
+	}()))
 }

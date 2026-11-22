@@ -53,11 +53,25 @@ docker run -d --name verifyx-agentd --restart unless-stopped \
 | Command | What it does |
 | --- | --- |
 | `verifyx-agentd enroll --token <tunnel-token> --control-plane <url>` | Registers this host for the connector and writes the state file. Credentials are stored, never printed. |
-| `verifyx-agentd doctor` | Checks outbound connectivity (UDP and TCP 7844, QUIC) and the cloudflared version. |
-| `verifyx-agentd run` | Starts cloudflared, the heartbeat and route sync. Add `--bridge-config <file>` to enable the directory bridge. |
+| `verifyx-agentd doctor [--json]` | Checks outbound connectivity (UDP and TCP 7844, QUIC), the cloudflared version, HTTPS to the control plane, clock skew, which proxy each destination uses, and, with `--bridge-config`, the bridge config, the issuer's keys, and the LDAP connection, certificate, bind and base DN. Exits 1 if any check fails. |
+| `verifyx-agentd run` | Starts cloudflared, the heartbeat, route sync and the local status listener. Add `--bridge-config <file>` to enable the directory bridge. |
+| `verifyx-agentd status [--json]` | Shows the running agent's health: one line each for the tunnel, the heartbeat, the routes and the bridge, plus the overall state (`ok`, `degraded` or `down`) and the reasons. Exits 0 when `ok`, 1 when `degraded` or `down`, 2 when no running agent can be reached. |
+| `verifyx-agentd bundle [--output <file.zip>]` | Writes a support bundle (version, status, doctor results, recent events, the redacted bridge config, and environment facts). It contains no tokens or passwords. Review it before you share it. |
 | `verifyx-agentd version` | Prints the version. |
 
 Run any command with `--help` for its flags.
+
+### Health endpoints
+
+`run` starts a status listener on `127.0.0.1:7393` (change it with `--status-listen`; an empty value turns it off). It never listens on another interface.
+
+| Endpoint | Auth | Answer |
+| --- | --- | --- |
+| `GET /healthz` | none | 200 while the process is up. |
+| `GET /readyz` | none | 200 when the overall state is `ok`, otherwise 503. The body holds only the state and reason codes. Use it for systemd, Docker or Kubernetes probes. |
+| `GET /status`, `GET /events` | token | The full snapshot and recent events. `verifyx-agentd status` reads the token from `status.token` beside the state file, so only an account that can read the state directory can query it. |
+
+The agent also gives cloudflared a loopback metrics address (a free port by default; set one with `--tunnel-metrics 127.0.0.1:<port>`) and reads cloudflared's `/ready` endpoint every 15 seconds. That is how `status` knows whether the tunnel has an edge connection.
 
 | Environment variable | Meaning |
 | --- | --- |
@@ -71,6 +85,8 @@ Outbound only:
 
 - TCP and UDP 7844 to Cloudflare (the tunnel; QUIC is required);
 - HTTPS 443 to the VerifyX control plane.
+
+The agent's HTTPS clients (enrollment, heartbeat, route sync, and the bridge's key fetch) use `HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY`. `doctor` shows which proxy each destination uses. LDAP connections never use a proxy.
 
 A proxy that inspects TLS on these connections will break the agent.
 

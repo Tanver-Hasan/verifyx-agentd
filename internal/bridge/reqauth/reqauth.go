@@ -52,6 +52,8 @@ import (
 
 	jose "github.com/go-jose/go-jose/v4"
 	"github.com/go-jose/go-jose/v4/jwt"
+
+	"github.com/Tanver-Hasan/verifyx-agentd/internal/egress"
 )
 
 // Profile constants.
@@ -97,6 +99,10 @@ type Config struct {
 	JWKSMinRefreshInterval time.Duration
 	// ReplayCacheSize bounds remembered jti values (default 10000).
 	ReplayCacheSize int
+	// OnJWKSFetch, when not nil, is called after every JWKS fetch attempt
+	// with whether it succeeded and the number of usable keys. It runs with
+	// the key cache locked and must not block.
+	OnJWKSFetch func(ok bool, keys int)
 }
 
 // Verifier checks request tokens.
@@ -132,15 +138,7 @@ func New(cfg Config) (*Verifier, error) {
 	if now == nil {
 		now = time.Now
 	}
-	client := &http.Client{Timeout: 5 * time.Second}
-	if cfg.HTTPClient != nil {
-		c := *cfg.HTTPClient
-		if c.Timeout == 0 {
-			c.Timeout = 5 * time.Second
-		}
-		client = &c
-	}
-	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	client := jwksClient(cfg.HTTPClient)
 	ttl := cfg.JWKSCacheTTL
 	if ttl <= 0 {
 		ttl = defaultCacheTTL
@@ -163,9 +161,42 @@ func New(cfg Config) (*Verifier, error) {
 			ttl:      ttl,
 			minFetch: minFetch,
 			now:      now,
+			onFetch:  cfg.OnJWKSFetch,
 		},
 		replay: newReplayCache(size),
 	}, nil
+}
+
+// jwksClient returns the client for JWKS fetches: base (or a proxy-aware
+// default) with a 5 s timeout when none is set, and redirects refused.
+func jwksClient(base *http.Client) *http.Client {
+	client := egress.Client(5 * time.Second)
+	if base != nil {
+		c := *base
+		if c.Timeout == 0 {
+			c.Timeout = 5 * time.Second
+		}
+		client = &c
+	}
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return client
+}
+
+// FetchJWKS fetches the issuer's JWKS once, exactly as the verifier does
+// (https issuer only, no redirects, size cap, P-256 signing keys only), and
+// returns the number of usable keys. It is for diagnostics; it keeps no
+// state. client may be nil.
+func FetchJWKS(ctx context.Context, issuer string, client *http.Client) (int, error) {
+	u, err := url.Parse(issuer)
+	if err != nil || u.Scheme != "https" || u.Host == "" {
+		return 0, errors.New("reqauth: issuer must be an https URL")
+	}
+	c := &jwksCache{url: strings.TrimSuffix(issuer, "/") + JWKSPath, client: jwksClient(client)}
+	keys, err := c.fetch(ctx)
+	if err != nil {
+		return 0, err
+	}
+	return len(keys), nil
 }
 
 type bindingClaims struct {

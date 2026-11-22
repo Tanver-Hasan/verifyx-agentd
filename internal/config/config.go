@@ -46,6 +46,30 @@ func Load(path string) (*State, error) {
 	return &state, nil
 }
 
+// Public is the non-secret part of the state file.
+type Public struct {
+	ConnectorID  string `json:"connector_id"`
+	ControlPlane string `json:"control_plane"`
+}
+
+// LoadPublic reads only the connector id and control plane URL from the
+// state file. The tunnel token and agent credential are never decoded into a
+// value: the decoder skips them, and the raw bytes are zeroed before
+// returning. Diagnostics and the support bundle use it instead of Load.
+func LoadPublic(path string) (*Public, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read state %s: %w", path, err)
+	}
+	defer clear(raw)
+	var pub Public
+	if err := json.Unmarshal(raw, &pub); err != nil {
+		// The decoder's error names a type or an offset, never a value.
+		return nil, fmt.Errorf("parse state %s: invalid JSON", path)
+	}
+	return &pub, nil
+}
+
 // Save writes the state file atomically with owner-only permissions.
 func Save(path string, state *State) error {
 	dir := filepath.Dir(path)

@@ -10,6 +10,8 @@ import (
 	"log/slog"
 	"net/http"
 	"time"
+
+	"github.com/Tanver-Hasan/verifyx-agentd/internal/egress"
 )
 
 // Payload is the heartbeat body sent to {controlPlane}/connectors/{id}/heartbeat.
@@ -30,6 +32,14 @@ type Sender struct {
 	version      string
 	interval     time.Duration
 	client       *http.Client
+	reporter     Reporter
+}
+
+// Reporter receives the outcome of every heartbeat: errKind is "" when the
+// control plane recorded it (HTTP 200), otherwise a short code ("timeout",
+// "connect_failed", "http_status", ...); httpStatus is 0 without a response.
+type Reporter interface {
+	HeartbeatResult(httpStatus int, errKind string)
 }
 
 func New(controlPlane, connectorID, agentToken, version string, interval time.Duration) *Sender {
@@ -39,9 +49,12 @@ func New(controlPlane, connectorID, agentToken, version string, interval time.Du
 		agentToken:   agentToken,
 		version:      version,
 		interval:     interval,
-		client:       &http.Client{Timeout: 15 * time.Second},
+		client:       egress.Client(15 * time.Second),
 	}
 }
+
+// SetReporter sets the outcome reporter. Call it before Run.
+func (s *Sender) SetReporter(r Reporter) { s.reporter = r }
 
 // Run sends one heartbeat immediately, then on every interval tick. observe is
 // called before each send for the current counts; the sender fills Version.
@@ -63,7 +76,11 @@ func (s *Sender) Run(ctx context.Context, observe func() Payload) {
 		if changed(current.Routes, last.Routes) {
 			payload.Routes = current.Routes
 		}
-		if s.send(ctx, payload) {
+		status, errKind := s.send(ctx, payload)
+		if s.reporter != nil && ctx.Err() == nil {
+			s.reporter.HeartbeatResult(status, errKind)
+		}
+		if errKind == "" {
 			if payload.Agents != nil {
 				last.Agents = payload.Agents
 			}
@@ -92,35 +109,37 @@ func changed(current, last *int) bool {
 	return last == nil || *current != *last
 }
 
-// send posts one heartbeat and reports whether the control plane recorded it.
-func (s *Sender) send(ctx context.Context, payload Payload) bool {
+// send posts one heartbeat. It returns the HTTP status (0 without a
+// response) and an error kind, "" when the control plane recorded it.
+func (s *Sender) send(ctx context.Context, payload Payload) (int, string) {
 	body, err := json.Marshal(payload)
 	if err != nil {
 		slog.Error("heartbeat marshal failed", "event", "agentd_heartbeat_failed", "connector_id", s.connectorID, "error", err.Error())
-		return false
+		return 0, "internal"
 	}
 	url := fmt.Sprintf("%s/connectors/%s/heartbeat", trimSlash(s.controlPlane), s.connectorID)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
 		slog.Error("heartbeat request failed", "event", "agentd_heartbeat_failed", "connector_id", s.connectorID, "error", err.Error())
-		return false
+		return 0, "internal"
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+s.agentToken)
 	res, err := s.client.Do(req)
 	if err != nil {
+		kind := egress.ErrorKind(err)
 		if ctx.Err() == nil {
-			slog.Warn("heartbeat failed", "event", "agentd_heartbeat_failed", "connector_id", s.connectorID, "error", err.Error())
+			slog.Warn("heartbeat failed", "event", "agentd_heartbeat_failed", "connector_id", s.connectorID, "error_kind", kind, "error", err.Error())
 		}
-		return false
+		return 0, kind
 	}
 	defer res.Body.Close()
 	_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, 1<<16))
 	if res.StatusCode != http.StatusOK {
 		slog.Warn("heartbeat rejected", "event", "agentd_heartbeat_rejected", "connector_id", s.connectorID, "status", res.StatusCode)
-		return false
+		return res.StatusCode, "http_status"
 	}
-	return true
+	return res.StatusCode, ""
 }
 
 func trimSlash(s string) string {

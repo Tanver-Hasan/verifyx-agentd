@@ -24,6 +24,7 @@ type jwksCache struct {
 	ttl      time.Duration
 	minFetch time.Duration
 	now      func() time.Time
+	onFetch  func(ok bool, keys int)
 
 	mu          sync.Mutex
 	keys        map[string]*ecdsa.PublicKey
@@ -66,6 +67,9 @@ func (c *jwksCache) refresh(ctx context.Context, now time.Time) {
 	c.lastAttempt = now
 	c.fetches++
 	keys, err := c.fetch(ctx)
+	if c.onFetch != nil {
+		c.onFetch(err == nil, len(keys))
+	}
 	if err != nil {
 		return
 	}

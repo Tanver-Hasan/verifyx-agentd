@@ -40,7 +40,25 @@ type Deps struct {
 	JWKSClient *http.Client
 	// Now overrides the clock (tests).
 	Now func() time.Time
+	// Reporter, when not nil, receives authorisation decisions, directory
+	// health results and JWKS fetch outcomes.
+	Reporter Reporter
 }
+
+// Reporter receives the bridge's health signals. reason is the reqauth
+// reason code of a denial; it never carries request data. Implementations
+// must not block.
+type Reporter interface {
+	BridgeAuth(allowed bool, reason string)
+	BridgeLDAPHealth(reachable bool)
+	BridgeJWKSFetch(ok bool, keys int)
+}
+
+type nopReporter struct{}
+
+func (nopReporter) BridgeAuth(bool, string)   {}
+func (nopReporter) BridgeLDAPHealth(bool)     {}
+func (nopReporter) BridgeJWKSFetch(bool, int) {}
 
 // Server is the directory bridge HTTP server.
 type Server struct {
@@ -51,6 +69,7 @@ type Server struct {
 	auth    *reqauth.Verifier
 	allow   map[string]string
 	now     func() time.Time
+	report  Reporter
 }
 
 // New builds a Server from a loaded configuration. It does not listen or
@@ -68,29 +87,23 @@ func New(cfg *Config, deps Deps) (*Server, error) {
 	if now == nil {
 		now = time.Now
 	}
+	var report Reporter = nopReporter{}
+	if deps.Reporter != nil {
+		report = deps.Reporter
+	}
 	auth, err := reqauth.New(reqauth.Config{
 		Issuer:      cfg.Issuer,
 		ConnectorID: cfg.ConnectorID,
 		HTTPClient:  deps.JWKSClient,
 		Now:         now,
+		OnJWKSFetch: report.BridgeJWKSFetch,
 	})
 	if err != nil {
 		return nil, err
 	}
 	dir := deps.Directory
 	if dir == nil {
-		client, err := ldapconn.New(ldapconn.Config{
-			Address:          cfg.LDAP.address,
-			Mode:             cfg.LDAP.tlsMode,
-			ServerName:       cfg.LDAP.serverName,
-			RootCAs:          cfg.LDAP.rootCAs,
-			BindDN:           cfg.LDAP.BindDN,
-			BindPassword:     cfg.LDAP.bindPassword,
-			DialTimeout:      time.Duration(cfg.Timeouts.Dial),
-			TLSTimeout:       time.Duration(cfg.Timeouts.TLSHandshake),
-			OperationTimeout: time.Duration(cfg.Timeouts.Operation),
-			Logger:           log,
-		})
+		client, err := ldapconn.New(cfg.DirectoryConfig(log))
 		if err != nil {
 			return nil, err
 		}
@@ -104,7 +117,16 @@ func New(cfg *Config, deps Deps) (*Server, error) {
 	if version == "" {
 		version = "dev"
 	}
-	return &Server{cfg: cfg, log: log, version: version, dir: dir, auth: auth, allow: allow, now: now}, nil
+	return &Server{cfg: cfg, log: log, version: version, dir: dir, auth: auth, allow: allow, now: now, report: report}, nil
+}
+
+// OpenCursors reports the directory client's open paged searches (0 when
+// the directory does not track them).
+func (s *Server) OpenCursors() int {
+	if c, ok := s.dir.(interface{ OpenCursors() int }); ok {
+		return c.OpenCursors()
+	}
+	return 0
 }
 
 // Handler returns the bridge HTTP handler.
@@ -211,8 +233,10 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			reason = ae.Reason
 		}
 		log.Warn("bridge_auth_denied", "reason", reason, "path", r.URL.Path)
+		s.report.BridgeAuth(false, reason)
 		writeError(rec, http.StatusUnauthorized, "unauthorized", reqID)
 	} else {
+		s.report.BridgeAuth(true, "")
 		log = log.With("jti", verified.JTI, "kid", verified.KeyID)
 		handler(r.Context(), rec, log, reqID, verified.Body)
 	}
@@ -280,6 +304,9 @@ func (s *Server) handleHealth(ctx context.Context, w http.ResponseWriter, log *s
 		log.Warn("bridge_health_degraded", "error_kind", errorKind(err))
 		resp.Status = "degraded"
 		resp.LDAP.Reachable = false
+	}
+	if ctx.Err() == nil { // a caller that went away says nothing about the directory
+		s.report.BridgeLDAPHealth(resp.LDAP.Reachable)
 	}
 	writeJSON(w, http.StatusOK, resp)
 }

@@ -1,0 +1,312 @@
+package status
+
+import (
+	"encoding/json"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+type clock struct {
+	mu sync.Mutex
+	t  time.Time
+}
+
+func (c *clock) now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.t
+}
+
+func (c *clock) advance(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.t = c.t.Add(d)
+}
+
+func newTestRegistry() (*Registry, *clock) {
+	c := &clock{t: time.Date(2026, 11, 22, 10, 0, 0, 0, time.UTC)}
+	r := New(Config{
+		Version:      "1.2.3",
+		ConnectorID:  "conn_abc",
+		ControlPlane: "https://user:pw@api.verify.example:8443/base?q=1",
+		StatePath:    "/state/state.json",
+		Now:          c.now,
+	})
+	return r, c
+}
+
+func readyTunnel(r *Registry) {
+	r.TunnelState(TunnelStarting, "", "127.0.0.1:20241")
+	r.TunnelState(TunnelRunning, "", "")
+	r.TunnelReadiness(boolPtr(true), 4, "")
+}
+
+func TestSnapshotAgentFields(t *testing.T) {
+	r, c := newTestRegistry()
+	c.advance(90 * time.Second)
+	s := r.Snapshot()
+	if s.Agent.Version != "1.2.3" || s.Agent.ConnectorID != "conn_abc" || s.Agent.StatePath != "/state/state.json" {
+		t.Fatalf("agent = %+v", s.Agent)
+	}
+	if s.Agent.ControlPlaneHost != "api.verify.example:8443" {
+		t.Fatalf("control plane host = %q (must be host only)", s.Agent.ControlPlaneHost)
+	}
+	if s.Agent.UptimeSeconds != 90 || s.Agent.PID == 0 || s.Agent.OS == "" {
+		t.Fatalf("agent = %+v", s.Agent)
+	}
+}
+
+func TestSnapshotJSONNamesAreStable(t *testing.T) {
+	r, _ := newTestRegistry()
+	raw, err := json.Marshal(r.Snapshot())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &top); err != nil {
+		t.Fatalf("%s: %v", raw, err)
+	}
+	if _, ok := top["generated_at"]; !ok || len(top) != 7 {
+		t.Fatalf("top-level keys: %s", raw)
+	}
+	doc := map[string]map[string]any{}
+	for k, v := range top {
+		if k == "generated_at" {
+			continue
+		}
+		var section map[string]any
+		if err := json.Unmarshal(v, &section); err != nil {
+			t.Fatalf("%s: %v", k, err)
+		}
+		doc[k] = section
+	}
+	want := map[string][]string{
+		"overall":       {"state", "reasons"},
+		"agent":         {"version", "os", "arch", "pid", "started_at", "uptime_seconds", "connector_id", "control_plane_host", "state_path"},
+		"control_plane": {"last_heartbeat_attempt_at", "last_heartbeat_success_at", "last_http_status", "consecutive_failures", "last_error_kind"},
+		"routes":        {"count", "count_by_kind", "last_sync_attempt_at", "last_sync_success_at", "last_sync_error_kind", "fail_closed", "fail_closed_reason"},
+		"tunnel":        {"state", "restart_count", "last_exit_reason", "cloudflared_version", "metrics_address", "ready", "connections", "last_metrics_read_at", "last_metrics_error_kind"},
+		"bridge":        {"enabled", "listen", "ldap_tls_mode", "ldap_server_name", "ldap_reachable", "ldap_checked_at", "open_cursors", "jwks", "requests"},
+	}
+	for section, keys := range want {
+		got, ok := doc[section]
+		if !ok {
+			t.Fatalf("missing section %q in %s", section, raw)
+		}
+		for _, k := range keys {
+			if _, ok := got[k]; !ok {
+				t.Errorf("%s.%s missing", section, k)
+			}
+		}
+		if len(got) != len(keys) {
+			t.Errorf("%s has %d keys, want %d: %v", section, len(got), len(keys), got)
+		}
+	}
+	if !strings.Contains(string(raw), `"reasons":[`) {
+		t.Fatalf("reasons must be a list, never null: %s", raw)
+	}
+}
+
+func TestOverallRules(t *testing.T) {
+	cases := []struct {
+		name    string
+		setup   func(r *Registry)
+		state   string
+		reasons []string
+	}{
+		{"fresh agent: tunnel not yet running", func(*Registry) {}, OverallDown, []string{ReasonTunnelNotRunning}},
+		{"tunnel ready", readyTunnel, OverallOK, nil},
+		{"tunnel running, readiness unknown", func(r *Registry) {
+			r.TunnelState(TunnelRunning, "", "")
+		}, OverallDegraded, []string{ReasonTunnelReadinessUnknown}},
+		{"tunnel not ready", func(r *Registry) {
+			r.TunnelState(TunnelRunning, "", "")
+			r.TunnelReadiness(boolPtr(false), 0, "")
+		}, OverallDown, []string{ReasonTunnelNotReady}},
+		{"tunnel backing off", func(r *Registry) {
+			readyTunnel(r)
+			r.TunnelState(TunnelBackingOff, "exit_code_1", "")
+		}, OverallDown, []string{ReasonTunnelNotRunning}},
+		{"tunnel stopped", func(r *Registry) { r.TunnelState(TunnelStopped, "", "") }, OverallDown, []string{ReasonTunnelStopped}},
+		{"first heartbeat failed", func(r *Registry) {
+			readyTunnel(r)
+			r.HeartbeatResult(0, "connect_failed")
+		}, OverallDegraded, []string{ReasonHeartbeatFailing}},
+		{"one failure after success is tolerated", func(r *Registry) {
+			readyTunnel(r)
+			r.HeartbeatResult(200, "")
+			r.HeartbeatResult(503, "http_status")
+		}, OverallOK, nil},
+		{"threshold failures after success", func(r *Registry) {
+			readyTunnel(r)
+			r.HeartbeatResult(200, "")
+			for range HeartbeatFailureThreshold {
+				r.HeartbeatResult(503, "http_status")
+			}
+		}, OverallDegraded, []string{ReasonHeartbeatFailing}},
+		{"recovered heartbeat", func(r *Registry) {
+			readyTunnel(r)
+			r.HeartbeatResult(0, "timeout")
+			r.HeartbeatResult(0, "timeout")
+			r.HeartbeatResult(200, "")
+		}, OverallOK, nil},
+		{"routes fail closed", func(r *Registry) {
+			readyTunnel(r)
+			r.RouteStateChanged(RouteState{FailClosed: true, FailClosedReason: "unauthorized"})
+		}, OverallDegraded, []string{ReasonRoutesFailClosed}},
+		{"bridge ldap unreachable", func(r *Registry) {
+			readyTunnel(r)
+			r.EnableBridge(BridgeInfo{Listen: "127.0.0.1:7391"}, nil)
+			r.BridgeLDAPHealth(false)
+		}, OverallDegraded, []string{ReasonLDAPUnreachable}},
+		{"bridge ldap unchecked is not degraded", func(r *Registry) {
+			readyTunnel(r)
+			r.EnableBridge(BridgeInfo{Listen: "127.0.0.1:7391"}, nil)
+		}, OverallOK, nil},
+		{"bridge jwks fetch failed", func(r *Registry) {
+			readyTunnel(r)
+			r.EnableBridge(BridgeInfo{}, nil)
+			r.BridgeJWKSFetch(false, 0)
+		}, OverallDegraded, []string{ReasonJWKSUnavailable}},
+		{"ldap health ignored when bridge disabled", func(r *Registry) {
+			readyTunnel(r)
+			r.BridgeLDAPHealth(false)
+		}, OverallOK, nil},
+		{"down and degraded together, down first", func(r *Registry) {
+			r.TunnelState(TunnelRunning, "", "")
+			r.TunnelReadiness(boolPtr(false), 0, "")
+			r.HeartbeatResult(0, "dns")
+			r.RouteStateChanged(RouteState{FailClosed: true, FailClosedReason: "invalid_response"})
+		}, OverallDown, []string{ReasonTunnelNotReady, ReasonHeartbeatFailing, ReasonRoutesFailClosed}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r, _ := newTestRegistry()
+			tc.setup(r)
+			got := r.Snapshot().Overall
+			if got.State != tc.state || !slices.Equal(got.Reasons, append([]string{}, tc.reasons...)) {
+				t.Fatalf("overall = %+v, want %s %v", got, tc.state, tc.reasons)
+			}
+			if again := Evaluate(r.Snapshot()); again.State != got.State {
+				t.Fatalf("Evaluate on a snapshot = %+v, registry = %+v", again, got)
+			}
+		})
+	}
+}
+
+func TestTunnelRestartsAndReadinessReset(t *testing.T) {
+	r, _ := newTestRegistry()
+	readyTunnel(r)
+	r.TunnelState(TunnelBackingOff, "exit_code_1", "")
+	r.TunnelState(TunnelStarting, "", "127.0.0.1:20999")
+	s := r.Snapshot().Tunnel
+	if s.RestartCount != 1 || s.LastExitReason != "exit_code_1" || s.Ready != nil || s.Connections != 0 || s.MetricsAddress != "127.0.0.1:20999" {
+		t.Fatalf("tunnel = %+v", s)
+	}
+	r.TunnelReadiness(nil, 0, "unreachable")
+	if s := r.Snapshot().Tunnel; s.LastMetricsErrorKind != "unreachable" || s.Ready != nil || s.LastMetricsReadAt == nil {
+		t.Fatalf("tunnel = %+v", s)
+	}
+}
+
+func TestHeartbeatAndRouteBookkeeping(t *testing.T) {
+	r, c := newTestRegistry()
+	r.HeartbeatResult(200, "")
+	c.advance(30 * time.Second)
+	r.HeartbeatResult(502, "http_status")
+	cp := r.Snapshot().ControlPlane
+	if cp.ConsecutiveFailures != 1 || cp.LastHTTPStatus != 502 || cp.LastErrorKind != "http_status" ||
+		cp.LastSuccessAt == nil || cp.LastAttemptAt == nil || !cp.LastAttemptAt.After(*cp.LastSuccessAt) {
+		t.Fatalf("control plane = %+v", cp)
+	}
+	r.RouteSync("")
+	r.RouteStateChanged(RouteState{Count: 3, CountByKind: map[string]int{"agent": 2, "first_party": 1}})
+	r.RouteSync("http_503")
+	rt := r.Snapshot().Routes
+	if rt.Count != 3 || rt.CountByKind["agent"] != 2 || rt.CountByKind["first_party"] != 1 || rt.LastSyncErrorKind != "http_503" || rt.LastSyncSuccessAt == nil {
+		t.Fatalf("routes = %+v", rt)
+	}
+	r.RouteStateChanged(RouteState{FailClosed: true, FailClosedReason: "not_found"})
+	if rt := r.Snapshot().Routes; !rt.FailClosed || rt.FailClosedReason != "not_found" || rt.CountByKind["agent"] != 0 {
+		t.Fatalf("routes = %+v", rt)
+	}
+}
+
+func TestBridgeCountersAndGauge(t *testing.T) {
+	r, _ := newTestRegistry()
+	open := 0
+	r.EnableBridge(BridgeInfo{Listen: "127.0.0.1:7391", LDAPTLSMode: "ldaps", LDAPServerName: "dc1"}, func() int { return open })
+	r.BridgeAuth(true, "")
+	r.BridgeAuth(false, "bad_aud")
+	r.BridgeAuth(false, "bad_aud")
+	r.BridgeAuth(false, "")
+	for i := range maxDenyReasons + 5 {
+		r.BridgeAuth(false, "reason_"+strings.Repeat("x", i))
+	}
+	r.BridgeJWKSFetch(true, 2)
+	r.BridgeJWKSFetch(false, 0)
+	open = 3
+	b := r.Snapshot().Bridge
+	if !b.Enabled || b.Listen != "127.0.0.1:7391" || b.OpenCursors != 3 || b.Requests.Authorized != 1 {
+		t.Fatalf("bridge = %+v", b)
+	}
+	if b.Requests.Denied != uint64(3+maxDenyReasons+5) || b.Requests.DeniedByReason["bad_aud"] != 2 || b.Requests.DeniedByReason["unknown"] != 1 {
+		t.Fatalf("requests = %+v", b.Requests)
+	}
+	if len(b.Requests.DeniedByReason) > maxDenyReasons+1 || b.Requests.DeniedByReason["other"] == 0 {
+		t.Fatalf("deny reasons not bounded: %d", len(b.Requests.DeniedByReason))
+	}
+	if b.JWKS.KeyCount != 2 || b.JWKS.LastFetchOK == nil || *b.JWKS.LastFetchOK || b.JWKS.LastSuccessAt == nil {
+		t.Fatalf("jwks = %+v", b.JWKS)
+	}
+}
+
+func TestSnapshotIsACopy(t *testing.T) {
+	r, _ := newTestRegistry()
+	r.EnableBridge(BridgeInfo{}, nil)
+	r.BridgeAuth(false, "bad_sig")
+	r.RouteStateChanged(RouteState{Count: 1, CountByKind: map[string]int{"agent": 1}})
+	s := r.Snapshot()
+	s.Bridge.Requests.DeniedByReason["bad_sig"] = 99
+	s.Routes.CountByKind["agent"] = 99
+	again := r.Snapshot()
+	if again.Bridge.Requests.DeniedByReason["bad_sig"] != 1 || again.Routes.CountByKind["agent"] != 1 {
+		t.Fatal("snapshot shares maps with the registry")
+	}
+}
+
+// TestRegistryConcurrentUse is meant for -race.
+func TestRegistryConcurrentUse(t *testing.T) {
+	r, _ := newTestRegistry()
+	r.EnableBridge(BridgeInfo{}, func() int { return 1 })
+	var wg sync.WaitGroup
+	for i := range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := range 200 {
+				switch (i + j) % 7 {
+				case 0:
+					r.HeartbeatResult(200, "")
+				case 1:
+					r.TunnelState(TunnelRunning, "", "")
+				case 2:
+					r.TunnelReadiness(boolPtr(j%2 == 0), j, "")
+				case 3:
+					r.BridgeAuth(j%2 == 0, "bad_aud")
+				case 4:
+					r.RouteStateChanged(RouteState{Count: j})
+				case 5:
+					_, _ = json.Marshal(r.Snapshot())
+				case 6:
+					r.Ring().Add(Event{Event: "x"})
+					_ = r.Events()
+				}
+			}
+		}()
+	}
+	wg.Wait()
+}

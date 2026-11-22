@@ -14,6 +14,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/Tanver-Hasan/verifyx-agentd/internal/egress"
 )
 
 type enrollResponse struct {
@@ -46,7 +48,7 @@ func Exchange(ctx context.Context, controlPlane, tunnelToken string) (*enrollRes
 	}
 	req.Header.Set("Content-Type", "application/json")
 
-	client := &http.Client{Timeout: 30 * time.Second}
+	client := egress.Client(30 * time.Second)
 	res, err := client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("enroll request: %w", err)

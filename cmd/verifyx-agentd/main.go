@@ -25,7 +25,10 @@ import (
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/doctor"
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/enroll"
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/heartbeat"
+	"github.com/Tanver-Hasan/verifyx-agentd/internal/status"
+	"github.com/Tanver-Hasan/verifyx-agentd/internal/statusapi"
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/supervisor"
+	"github.com/Tanver-Hasan/verifyx-agentd/internal/tunnelhealth"
 )
 
 // version is overridden at release build time with -ldflags "-X main.version=<semver>".
@@ -46,18 +49,38 @@ func main() {
 		err = cmdEnroll(os.Args[2:])
 	case "run":
 		err = cmdRun(os.Args[2:])
+	case "status":
+		err = cmdStatus(os.Args[2:], os.Stdout)
 	case "doctor":
 		err = cmdDoctor(os.Args[2:])
+	case "bundle":
+		err = cmdBundle(os.Args[2:])
 	case "version", "--version", "-v":
 		fmt.Println("verifyx-agentd", version)
 	default:
 		usage()
 		os.Exit(2)
 	}
+	var exit *exitError
+	if errors.As(err, &exit) {
+		if exit.msg != "" {
+			fmt.Fprintln(os.Stderr, "verifyx-agentd:", exit.msg)
+		}
+		os.Exit(exit.code)
+	}
 	if err != nil {
 		log.Fatalf("%v", err)
 	}
 }
+
+// exitError ends the process with a specific exit code and an optional
+// message on standard error.
+type exitError struct {
+	code int
+	msg  string
+}
+
+func (e *exitError) Error() string { return fmt.Sprintf("exit %d: %s", e.code, e.msg) }
 
 func usage() {
 	fmt.Fprintln(os.Stderr, `verifyx-agentd — VerifyX customer-network connector
@@ -66,7 +89,11 @@ Usage:
   verifyx-agentd enroll --token-file <path|-> [--control-plane <url>] [--state <path>]
   verifyx-agentd enroll --token <tunnel-token> [--control-plane <url>] [--state <path>]
   verifyx-agentd run    [--state <path>] [--cloudflared <path>] [--bridge-config <path>]
-  verifyx-agentd doctor [--cloudflared <path>] [--json]
+                        [--status-listen <addr>] [--tunnel-metrics <addr|auto>]
+  verifyx-agentd status [--state <path>] [--json]
+  verifyx-agentd doctor [--cloudflared <path>] [--state <path>] [--control-plane <url>]
+                        [--bridge-config <path>] [--json]
+  verifyx-agentd bundle [--output <file.zip>] [--force] [--state <path>] [--bridge-config <path>]
   verifyx-agentd version`)
 }
 
@@ -117,6 +144,8 @@ func cmdRun(args []string) error {
 	statePath := fs.String("state", "", "state file path")
 	cloudflared := fs.String("cloudflared", "", "cloudflared binary path (default: VERIFYX_CLOUDFLARED or PATH)")
 	bridgeConfig := fs.String("bridge-config", os.Getenv("VERIFYX_BRIDGE_CONFIG"), "directory bridge config file (JSON); empty leaves the bridge off")
+	statusListen := fs.String("status-listen", statusapi.DefaultListen, "loopback address of the local status listener; empty disables it")
+	tunnelMetrics := fs.String("tunnel-metrics", supervisor.MetricsAuto, "loopback address for cloudflared's metrics listener, or auto for a free port")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -132,8 +161,39 @@ func cmdRun(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	// Structured JSON logs from here on; the standard logger routes through it.
-	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stderr, nil)))
+	// The status registry is the single source of truth for status, the
+	// status listener and the support bundle.
+	reg := status.New(status.Config{
+		Version:      version,
+		ConnectorID:  state.ConnectorID,
+		ControlPlane: state.ControlPlane,
+		StatePath:    path,
+	})
+
+	// Structured JSON logs from here on; the standard logger routes through
+	// it, and every event also lands (allow-listed) in the event ring.
+	slog.SetDefault(slog.New(reg.LogHandler(slog.NewJSONHandler(os.Stderr, nil))))
+
+	sup, err := supervisor.New(supervisor.Config{
+		Cloudflared: *cloudflared,
+		TunnelToken: state.TunnelToken,
+		MetricsAddr: *tunnelMetrics,
+		Reporter:    reg,
+	})
+	if err != nil {
+		return err
+	}
+
+	// Status listener: loopback only, started before anything else so that
+	// a port conflict stops the run instead of leaving it unobservable.
+	stopStatus := func() {}
+	if *statusListen != "" {
+		stopStatus, err = startStatusListener(ctx, *statusListen, filepath.Dir(path), reg)
+		if err != nil {
+			return fmt.Errorf("%w (pass --status-listen \"\" to disable it)", err)
+		}
+	}
+	defer stopStatus()
 
 	routesPath := filepath.Join(filepath.Dir(path), "routes.json")
 	store := allowlist.NewStore(routesPath)
@@ -142,10 +202,11 @@ func cmdRun(args []string) error {
 		slog.Error("route allow-list load failed; denying all routes until the next sync",
 			"event", "agentd_routes_load_failed", "connector_id", state.ConnectorID, "error", err.Error())
 	}
+	reportRouteState(reg, store)
 
 	// Initial route sync (best effort — the refresh loop retries).
 	syncCtx, syncCancel := context.WithTimeout(ctx, 20*time.Second)
-	syncRoutes(syncCtx, store, state)
+	syncRoutes(syncCtx, store, state, reg)
 	syncCancel()
 
 	// Heartbeat + route refresh loop.
@@ -160,13 +221,14 @@ func cmdRun(args []string) error {
 				return
 			case <-ticker.C:
 				fetchCtx, cancel := context.WithTimeout(hbCtx, 20*time.Second)
-				syncRoutes(fetchCtx, store, state)
+				syncRoutes(fetchCtx, store, state, reg)
 				cancel()
 			}
 		}
 	}()
 
 	sender := heartbeat.New(state.ControlPlane, state.ConnectorID, state.AgentToken, version, 30*time.Second)
+	sender.SetReporter(reg)
 	go sender.Run(hbCtx, func() heartbeat.Payload {
 		routes := store.Count()
 		return heartbeat.Payload{Routes: &routes}
@@ -184,20 +246,69 @@ func cmdRun(args []string) error {
 		if bcfg.ConnectorID != state.ConnectorID {
 			return errors.New("bridge config: connector_id does not match the enrolled connector")
 		}
-		srv, err := bridge.New(bcfg, bridge.Deps{Logger: slog.Default(), Version: version})
+		srv, err := bridge.New(bcfg, bridge.Deps{Logger: slog.Default(), Version: version, Reporter: reg})
 		if err != nil {
 			return fmt.Errorf("bridge: %w", err)
 		}
+		reg.EnableBridge(status.BridgeInfo{
+			Listen:         bcfg.Listen,
+			LDAPTLSMode:    bcfg.LDAP.TLSMode(),
+			LDAPServerName: bcfg.LDAP.EffectiveServerName(),
+		}, srv.OpenCursors)
 		// Serve closes open paged searches and their LDAP connections when
 		// it shuts down.
 		serveBridge = srv.Serve
 		slog.Info("directory bridge enabled", "event", "agentd_bridge_enabled", "connector_id", state.ConnectorID)
 	}
 
-	log.Printf("agentd: connector %s starting (control plane %s)", state.ConnectorID, state.ControlPlane)
-	return runServices(ctx, func(ctx context.Context) error {
-		return supervisor.Run(ctx, *cloudflared, state.TunnelToken)
-	}, serveBridge, bridgeShutdownWait)
+	// cloudflared's version (for status) and readiness (every 15 s).
+	go func() {
+		if v, err := supervisor.Version(hbCtx, sup.Binary()); err == nil {
+			reg.SetCloudflaredVersion(v)
+		}
+	}()
+	go tunnelhealth.Poll(hbCtx, sup.MetricsAddr, tunnelhealth.DefaultInitialDelay, tunnelhealth.DefaultInterval,
+		func(r tunnelhealth.Result) { reg.TunnelReadiness(r.Ready, r.Connections, r.ErrorKind) })
+
+	slog.Info("agent starting", "event", "agentd_starting", "connector_id", state.ConnectorID, "version", version)
+	return runServices(ctx, sup.Run, serveBridge, bridgeShutdownWait)
+}
+
+// startStatusListener listens on addr (loopback only), writes status.token
+// into stateDir and serves reg until ctx is cancelled. The returned stop
+// function shuts the listener down, removes the token file and waits.
+func startStatusListener(ctx context.Context, addr, stateDir string, reg *status.Registry) (func(), error) {
+	ln, err := statusapi.Listen(ctx, addr)
+	if err != nil {
+		return nil, err
+	}
+	srv, err := statusapi.NewServer(ln, stateDir, reg, slog.Default())
+	if err != nil {
+		_ = ln.Close()
+		return nil, err
+	}
+	sctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if err := srv.Serve(sctx); err != nil {
+			slog.Error("status listener stopped", "event", "agentd_status_listener_failed", "error", err.Error())
+		}
+	}()
+	return func() {
+		cancel()
+		<-done
+	}, nil
+}
+
+func reportRouteState(reg *status.Registry, store *allowlist.Store) {
+	st := store.State()
+	reg.RouteStateChanged(status.RouteState{
+		Count:            st.Count,
+		CountByKind:      st.CountByKind,
+		FailClosed:       st.FailClosed,
+		FailClosedReason: st.FailClosedReason,
+	})
 }
 
 // bridgeShutdownWait bounds how long run waits for the bridge to drain on
@@ -263,12 +374,17 @@ func runServices(ctx context.Context, supervise, serveBridge func(context.Contex
 
 // syncRoutes refreshes the allow-list and logs the outcome. Fetch itself
 // decides whether a failure empties the list (fail closed) or keeps it.
-func syncRoutes(ctx context.Context, store *allowlist.Store, state *config.State) {
-	if err := store.Fetch(ctx, state.ControlPlane, state.ConnectorID, state.AgentToken); err != nil {
-		if !errors.Is(ctx.Err(), context.Canceled) {
-			slog.Warn("route allow-list sync failed", "event", "agentd_routes_sync_failed",
-				"connector_id", state.ConnectorID, "routes", store.Count(), "error", err.Error())
-		}
+func syncRoutes(ctx context.Context, store *allowlist.Store, state *config.State, reg *status.Registry) {
+	err := store.Fetch(ctx, state.ControlPlane, state.ConnectorID, state.AgentToken)
+	if err != nil && errors.Is(ctx.Err(), context.Canceled) {
+		return // stopping: not a sync result
+	}
+	reg.RouteSync(allowlist.ErrorKind(err))
+	reportRouteState(reg, store)
+	if err != nil {
+		slog.Warn("route allow-list sync failed", "event", "agentd_routes_sync_failed",
+			"connector_id", state.ConnectorID, "routes", store.Count(),
+			"error_kind", allowlist.ErrorKind(err), "error", err.Error())
 		return
 	}
 	slog.Info("route allow-list synced", "event", "agentd_routes_synced",
@@ -279,10 +395,27 @@ func cmdDoctor(args []string) error {
 	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
 	cloudflared := fs.String("cloudflared", "", "cloudflared binary path")
 	asJSON := fs.Bool("json", false, "emit JSON report")
+	statePath := fs.String("state", "", "state file path (its control plane URL and connector id are used; no secret is read)")
+	controlPlane := fs.String("control-plane", "", "control plane base URL (default: the enrolled one from the state file, else VERIFYX_CONTROL_PLANE)")
+	bridgeConfig := fs.String("bridge-config", os.Getenv("VERIFYX_BRIDGE_CONFIG"), "directory bridge config file to check")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	reports := doctor.Run(*cloudflared)
+	opts := doctor.Options{Cloudflared: *cloudflared, BridgeConfig: *bridgeConfig, WithSecrets: true}
+	if path, err := statePathOrDefault(*statePath); err == nil {
+		if pub, err := config.LoadPublic(path); err == nil {
+			opts.ControlPlane = pub.ControlPlane
+			opts.ConnectorID = pub.ConnectorID
+		}
+	}
+	// An explicit flag wins over the state file; the environment variable
+	// is the last resort.
+	if *controlPlane != "" {
+		opts.ControlPlane = *controlPlane
+	} else if opts.ControlPlane == "" {
+		opts.ControlPlane = os.Getenv("VERIFYX_CONTROL_PLANE")
+	}
+	reports := doctor.Run(context.Background(), opts)
 	return writeDoctorReport(os.Stdout, reports, *asJSON)
 }
 
@@ -290,9 +423,10 @@ var errDoctorFailed = errors.New("doctor found blocking failures")
 
 // doctorOutcome is the command's result for a set of checks: an error (a
 // non-zero exit) when any check failed, in text and JSON mode alike.
+// Warnings and skipped checks do not fail the command.
 func doctorOutcome(reports []doctor.Report) error {
 	for _, r := range reports {
-		if !r.OK {
+		if r.Failed() {
 			return errDoctorFailed
 		}
 	}
@@ -310,11 +444,19 @@ func writeDoctorReport(w io.Writer, reports []doctor.Report, asJSON bool) error 
 		return outcome
 	}
 	for _, r := range reports {
-		status := "ok"
-		if !r.OK {
-			status = "FAIL"
+		label := "ok"
+		switch {
+		case r.Failed():
+			label = "FAIL"
+		case r.Status == doctor.StatusWarn:
+			label = "WARN"
+		case r.Status == doctor.StatusSkipped:
+			label = "SKIP"
 		}
-		fmt.Fprintf(w, "%-24s %-4s %s\n", r.Name, status, r.Detail)
+		fmt.Fprintf(w, "%-24s %-4s %s\n", r.Name, label, r.Detail)
+		if r.Hint != "" && label != "ok" {
+			fmt.Fprintf(w, "%-24s %-4s hint: %s\n", "", "", r.Hint)
+		}
 	}
 	return outcome
 }

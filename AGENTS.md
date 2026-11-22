@@ -16,13 +16,19 @@ Customer-network connector daemon (Go). It wraps a pinned `cloudflared`, enrolls
 
 ## Layout
 
-- `cmd/verifyx-agentd` — CLI: `enroll`, `run`, `doctor`, `version`. `version` is a `var` so the release can set it with `-ldflags -X main.version=<semver>`; keep it a `var`.
-- `internal/config` — state file (tunnel token, agent credential).
+- `cmd/verifyx-agentd` — CLI: `enroll`, `run`, `status`, `doctor`, `bundle`, `version`. `version` is a `var` so the release can set it with `-ldflags -X main.version=<semver>`; keep it a `var`. `main` is the only place that wires components to the status registry.
+- `internal/config` — state file (tunnel token, agent credential). `LoadPublic` reads only the connector id and control plane URL; diagnostics and the bundle use it, never `Load`.
 - `internal/enroll` — enrollment with the control plane.
-- `internal/supervisor` — runs `cloudflared tunnel run` with the token in the environment only. The child gets an explicit allow-list of environment variables (`childEnv`), never the agent's whole environment; add a name there only if cloudflared needs it.
+- `internal/supervisor` — runs `cloudflared tunnel --metrics <loopback addr> run` with the token in the environment only. The metrics listener is always pinned to loopback (a free port per start by default). The child gets an explicit allow-list of environment variables (`childEnv`), never the agent's whole environment; add a name there only if cloudflared needs it.
+- `internal/tunnelhealth` — reads cloudflared's `/ready` every 15 s (loopback only, no proxy, no redirects); anything it cannot parse is "unknown", never a crash.
 - `internal/heartbeat` — heartbeat with version and route count. The control plane ignores unknown fields, so a new field needs a control-plane change first.
 - `internal/allowlist` — the route list the control plane issues. It empties (fail closed) on an invalid response or a 401/403/404, and keeps the last list on a network error, 5xx or 429. Each route has a `kind`, `agent` or `first_party`; a missing kind is `agent`, and any other value invalidates the whole document.
-- `internal/doctor` — egress checks (UDP/TCP 7844, QUIC) and cloudflared version.
+- `internal/egress` — the one proxy-aware HTTP transport for outbound HTTPS (enroll, heartbeat, routes, JWKS), and `ErrorKind`, which maps errors to short codes. Build new outbound HTTP clients here.
+- `internal/status` — the status registry: the single source of truth for `status`, the status listener, the bundle and the future local console. Standard library only. Components never import it; each declares a small reporter interface (`heartbeat.Reporter`, `supervisor.Reporter`, `bridge.Reporter`) that `*status.Registry` satisfies. The snapshot's JSON names and the `overall` rules are documented in the package comment; change both together. Its event ring stores only allow-listed log fields (`allowedEventFields`): adding a key is a security decision.
+- `internal/statusapi` — the loopback status listener (`/healthz`, `/readyz`, token-protected `/status` and `/events`) and its client. It is a separate listener and handler from the bridge; never mount one's routes on the other.
+- `internal/loopback` — the shared loopback-listen rule used by the bridge and the status listener.
+- `internal/doctor` — preflight checks with `ok`/`warn`/`fail`/`skipped`, duration, detail and hint: egress (UDP/TCP 7844, QUIC), cloudflared version, control plane HTTPS and clock skew, proxy use, and the bridge (config, JWKS, LDAP TCP/TLS/bind/base DN). A dependent check is skipped, never run, after a failure.
+- `internal/bundle` — the support bundle. Redaction is by allow-list: build each file from named fields; never copy a document and strip it. The bundle path must not read the tunnel token, agent token or bind password (it uses `config.LoadPublic`, `bridge.LoadConfigWithoutSecrets` and `doctor` without secrets).
 - `internal/bridge` — directory bridge (below).
 
 ## Directory bridge (`internal/bridge`)
@@ -42,13 +48,15 @@ Optional loopback HTTP server (`GET /v1/health`, `POST /v1/search`) that turns a
 - The token replay cache is per process.
 - No native Windows service; run it from a Scheduled Task.
 - The Dockerfile downloads cloudflared without a pinned checksum.
+- If the agent is killed without a clean stop, cloudflared keeps running (it is stopped only when `run` cancels it) and `status.token` stays on disk until the next start replaces it.
 
 ## Verify before done
 
 ```sh
 gofmt -l .            # must print nothing
+go mod tidy           # must change nothing
 go vet ./...
-go test ./...
+go test ./...         # CI also runs -race
 for t in linux/amd64 linux/arm64 windows/amd64; do
   CGO_ENABLED=0 GOOS=${t%/*} GOARCH=${t#*/} go build ./...
 done

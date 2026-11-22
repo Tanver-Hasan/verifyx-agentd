@@ -214,12 +214,78 @@ func (c *Client) sweepLoop() {
 	}
 }
 
-func (c *Client) tlsConfig() *tls.Config {
+func tlsConfig(cfg Config) *tls.Config {
 	return &tls.Config{
 		MinVersion: tls.VersionTLS12,
-		RootCAs:    c.cfg.RootCAs,
-		ServerName: c.cfg.ServerName,
+		RootCAs:    cfg.RootCAs,
+		ServerName: cfg.ServerName,
 	}
+}
+
+// OpenCursors reports the number of open paged searches.
+func (c *Client) OpenCursors() int { return c.cursors.open() }
+
+// TLSInfo describes the directory's TLS session and leaf certificate.
+type TLSInfo struct {
+	Version  string
+	Subject  string
+	Issuer   string
+	NotAfter time.Time
+}
+
+// ProbeTLS connects once (no retry, no bind) the way the client does, with
+// LDAPS or StartTLS and full certificate verification, and reports the
+// negotiated TLS version and the server certificate. It needs no bind
+// credentials. It is for diagnostics.
+func ProbeTLS(ctx context.Context, cfg Config) (*TLSInfo, error) {
+	if cfg.Mode != ModeLDAPS && cfg.Mode != ModeStartTLS {
+		return nil, errors.New("ldapconn: mode must be ldaps or starttls")
+	}
+	if cfg.Address == "" || cfg.ServerName == "" {
+		return nil, errors.New("ldapconn: address and server name are required")
+	}
+	if cfg.DialTimeout <= 0 || cfg.TLSTimeout <= 0 || cfg.OperationTimeout <= 0 {
+		return nil, errors.New("ldapconn: timeouts must be positive")
+	}
+	conn, err := dialConn(ctx, cfg)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+	state, ok := conn.TLSConnectionState()
+	if !ok || len(state.PeerCertificates) == 0 {
+		return nil, errors.New("ldapconn: no TLS session")
+	}
+	leaf := state.PeerCertificates[0]
+	return &TLSInfo{
+		Version:  tls.VersionName(state.Version),
+		Subject:  leaf.Subject.String(),
+		Issuer:   leaf.Issuer.String(),
+		NotAfter: leaf.NotAfter,
+	}, nil
+}
+
+// ReadBase binds with the service account and reads baseDN itself (scope
+// base, no attributes). A rejected bind is ErrBindFailed, a connection or
+// other bind failure ErrUnavailable, and a failed read ErrSearchFailed. It is
+// for diagnostics; like every bind here it is not retried.
+func (c *Client) ReadBase(ctx context.Context, baseDN string) error {
+	ctx, cancel := context.WithTimeout(ctx, c.connectBudget()+c.cfg.OperationTimeout)
+	defer cancel()
+	conn, err := c.open(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
+	req := ldap.NewSearchRequest(baseDN, ldap.ScopeBaseObject, ldap.NeverDerefAliases, 1,
+		max(1, int(c.cfg.OperationTimeout/time.Second)), false, "(objectClass=*)", []string{"1.1"}, nil)
+	if _, err := conn.Search(req); err != nil {
+		c.log.Warn("bridge_ldap_base_read_failed", "ldap_result_code", ldapResultCode(err))
+		return fmt.Errorf("%w: base read: %w", ErrSearchFailed, err)
+	}
+	return nil
 }
 
 // connect dials, establishes TLS, and returns a started connection. It does
@@ -253,35 +319,41 @@ func (c *Client) connect(ctx context.Context) (*ldap.Conn, error) {
 }
 
 func (c *Client) connectOnce(ctx context.Context) (*ldap.Conn, error) {
-	dialer := &net.Dialer{Timeout: c.cfg.DialTimeout}
-	raw, err := dialer.DialContext(ctx, "tcp", c.cfg.Address)
+	return dialConn(ctx, c.cfg)
+}
+
+// dialConn dials cfg.Address and establishes TLS (LDAPS or StartTLS). It
+// does not bind and uses no credentials.
+func dialConn(ctx context.Context, cfg Config) (*ldap.Conn, error) {
+	dialer := &net.Dialer{Timeout: cfg.DialTimeout}
+	raw, err := dialer.DialContext(ctx, "tcp", cfg.Address)
 	if err != nil {
 		return nil, fmt.Errorf("dial: %w", err)
 	}
-	switch c.cfg.Mode {
+	switch cfg.Mode {
 	case ModeLDAPS:
-		hctx, cancel := context.WithTimeout(ctx, c.cfg.TLSTimeout)
+		hctx, cancel := context.WithTimeout(ctx, cfg.TLSTimeout)
 		defer cancel()
-		tconn := tls.Client(raw, c.tlsConfig())
+		tconn := tls.Client(raw, tlsConfig(cfg))
 		if err := tconn.HandshakeContext(hctx); err != nil {
 			_ = raw.Close()
 			return nil, fmt.Errorf("tls handshake: %w", err)
 		}
 		conn := ldap.NewConn(tconn, true)
 		conn.Start()
-		conn.SetTimeout(c.cfg.OperationTimeout)
+		conn.SetTimeout(cfg.OperationTimeout)
 		return conn, nil
 	case ModeStartTLS:
 		// StartTLS is the first and only cleartext exchange. The deadline
 		// bounds both the extended operation and the handshake.
-		if err := raw.SetDeadline(time.Now().Add(c.cfg.OperationTimeout + c.cfg.TLSTimeout)); err != nil {
+		if err := raw.SetDeadline(time.Now().Add(cfg.OperationTimeout + cfg.TLSTimeout)); err != nil {
 			_ = raw.Close()
 			return nil, fmt.Errorf("set deadline: %w", err)
 		}
 		conn := ldap.NewConn(raw, false)
 		conn.Start()
-		conn.SetTimeout(c.cfg.OperationTimeout)
-		if err := conn.StartTLS(c.tlsConfig()); err != nil {
+		conn.SetTimeout(cfg.OperationTimeout)
+		if err := conn.StartTLS(tlsConfig(cfg)); err != nil {
 			_ = conn.Close()
 			return nil, fmt.Errorf("starttls: %w", err)
 		}

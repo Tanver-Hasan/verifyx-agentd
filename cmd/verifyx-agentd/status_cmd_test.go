@@ -1,0 +1,222 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/Tanver-Hasan/verifyx-agentd/internal/bridge"
+	"github.com/Tanver-Hasan/verifyx-agentd/internal/bridge/ldapconn"
+	"github.com/Tanver-Hasan/verifyx-agentd/internal/doctor"
+	"github.com/Tanver-Hasan/verifyx-agentd/internal/status"
+	"github.com/Tanver-Hasan/verifyx-agentd/internal/statusapi"
+)
+
+type nopDir struct{}
+
+func (nopDir) Ping(context.Context) error { return nil }
+func (nopDir) Search(context.Context, ldapconn.SearchRequest) (*ldapconn.SearchResult, error) {
+	return &ldapconn.SearchResult{}, nil
+}
+func (nopDir) Close() error { return nil }
+
+func testBridgeHandler(t *testing.T) http.Handler {
+	t.Helper()
+	dir := t.TempDir()
+	pw := filepath.Join(dir, "pw")
+	if err := os.WriteFile(pw, []byte("pw"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(map[string]any{
+		"issuer": "https://issuer.example", "connector_id": "conn_abc",
+		"ldap": map[string]any{"url": "ldaps://dc1.example", "bind_dn": "CN=svc,DC=example", "bind_password_file": pw, "base_dn": "DC=example"},
+	})
+	cfg, err := bridge.ParseConfig(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, err := bridge.New(cfg, bridge.Deps{Directory: nopDir{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return srv.Handler()
+}
+
+// TestBridgeAndStatusMuxesAreSeparate: the bridge never serves the status
+// paths, and the status listener never serves the bridge's /v1/* paths.
+func TestBridgeAndStatusMuxesAreSeparate(t *testing.T) {
+	bridgeHandler := testBridgeHandler(t)
+	for _, p := range []string{"/healthz", "/readyz", "/status", "/events"} {
+		w := httptest.NewRecorder()
+		bridgeHandler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, p, nil))
+		if w.Code != http.StatusNotFound {
+			t.Errorf("bridge GET %s = %d", p, w.Code)
+		}
+	}
+
+	reg := status.New(status.Config{})
+	ln, err := statusapi.Listen(context.Background(), "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, err := statusapi.NewServer(ln, t.TempDir(), reg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	creds, err := statusapi.ReadCredentials(filepath.Dir(srv.TokenPath()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ method, path string }{
+		{http.MethodGet, "/v1/health"}, {http.MethodGet, "/v1/search"}, {http.MethodPost, "/v1/search"},
+	} {
+		r := httptest.NewRequest(tc.method, tc.path, strings.NewReader("{}"))
+		r.Host = srv.Addr()
+		r.Header.Set("Authorization", "Bearer "+creds.Token)
+		w := httptest.NewRecorder()
+		srv.ServeHTTP(w, r)
+		if w.Code != http.StatusNotFound && w.Code != http.StatusMethodNotAllowed {
+			t.Errorf("status listener %s %s = %d", tc.method, tc.path, w.Code)
+		}
+		if strings.Contains(w.Body.String(), "bridge_version") {
+			t.Errorf("status listener served bridge content for %s", tc.path)
+		}
+	}
+}
+
+func TestStatusCommandExitCodes(t *testing.T) {
+	stateDir := t.TempDir()
+	statePath := filepath.Join(stateDir, "state.json")
+
+	// No agent: exit 2 with a clear message.
+	err := cmdStatus([]string{"--state", statePath}, io.Discard)
+	var exit *exitError
+	if !errors.As(err, &exit) || exit.code != statusExitUnreachable || !strings.Contains(exit.msg, "no running agent") {
+		t.Fatalf("no agent: %v", err)
+	}
+
+	reg := status.New(status.Config{Version: "1.0.0", ConnectorID: "conn_abc", ControlPlane: "https://cp.example"})
+	ln, err := statusapi.Listen(context.Background(), "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, err := statusapi.NewServer(ln, stateDir, reg, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		_ = srv.Serve(ctx)
+		close(done)
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+
+	// Down (tunnel not running): exit 1.
+	var out bytes.Buffer
+	err = cmdStatus([]string{"--state", statePath}, &out)
+	if !errors.As(err, &exit) || exit.code != statusExitUnhealthy {
+		t.Fatalf("down: %v", err)
+	}
+	if !strings.Contains(out.String(), "tunnel_not_running") || !strings.HasPrefix(out.String(), "overall") {
+		t.Fatalf("text = %s", out.String())
+	}
+
+	// OK: exit 0, JSON parity.
+	reg.TunnelState(status.TunnelRunning, "", "")
+	ready := true
+	reg.TunnelReadiness(&ready, 4, "")
+	out.Reset()
+	if err := cmdStatus([]string{"--state", statePath, "--json"}, &out); err != nil {
+		t.Fatalf("ok: %v", err)
+	}
+	var snap status.Snapshot
+	if err := json.Unmarshal(out.Bytes(), &snap); err != nil || snap.Overall.State != status.OverallOK || snap.Tunnel.Connections != 4 {
+		t.Fatalf("json = %s (%v)", out.String(), err)
+	}
+
+	// A stale token file: exit 2.
+	if err := os.WriteFile(filepath.Join(stateDir, statusapi.TokenFileName),
+		[]byte(`{"addr":"`+srv.Addr()+`","token":"`+strings.Repeat("0", 64)+`"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmdStatus([]string{"--state", statePath}, io.Discard); !errors.As(err, &exit) || exit.code != statusExitUnreachable {
+		t.Fatalf("stale token: %v", err)
+	}
+}
+
+func TestStatusTextShowsEveryDependency(t *testing.T) {
+	now := time.Date(2026, 11, 22, 12, 0, 0, 0, time.UTC)
+	reg := status.New(status.Config{Version: "1.0.0", ConnectorID: "conn_abc", ControlPlane: "https://cp.example", Now: func() time.Time { return now }})
+	reg.TunnelState(status.TunnelRunning, "", "127.0.0.1:20241")
+	ready := true
+	reg.TunnelReadiness(&ready, 4, "")
+	reg.SetCloudflaredVersion("2026.6.0")
+	reg.HeartbeatResult(0, "connect_failed")
+	reg.RouteSync("")
+	reg.RouteStateChanged(status.RouteState{Count: 2, CountByKind: map[string]int{"agent": 1, "first_party": 1}})
+	reg.EnableBridge(status.BridgeInfo{Listen: "127.0.0.1:7391", LDAPTLSMode: "ldaps", LDAPServerName: "dc1"}, nil)
+	reg.BridgeLDAPHealth(false)
+	snap := reg.Snapshot()
+	var out bytes.Buffer
+	writeStatusText(&out, &snap, now)
+	text := out.String()
+	for _, want := range []string{
+		"overall       degraded    heartbeat_failing, ldap_unreachable",
+		"tunnel        ok          running, ready, 4 connection(s), 0 restart(s), cloudflared 2026.6.0",
+		"heartbeat     attention   1 consecutive failure(s), last error connect_failed, last success never",
+		"routes        ok          2 route(s) (agent 1, first_party 1)",
+		"bridge        attention   127.0.0.1:7391, ldaps dc1, ldap unreachable",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("missing %q in:\n%s", want, text)
+		}
+	}
+	if n := strings.Count(text, "\n"); n != 6 {
+		t.Fatalf("%d lines:\n%s", n, text)
+	}
+}
+
+func TestDoctorTextShowsWarnSkipAndHints(t *testing.T) {
+	reports := []doctor.Report{
+		{Name: "clock_skew", Status: doctor.StatusWarn, OK: true, Detail: "local clock is 45s ahead", Hint: "sync NTP"},
+		{Name: "ldap_bind", Status: doctor.StatusSkipped, OK: true, Detail: "bind password not read"},
+		{Name: "control_plane_https", Status: doctor.StatusOK, OK: true, Detail: "HTTP 404"},
+	}
+	var out bytes.Buffer
+	if err := writeDoctorReport(&out, reports, false); err != nil {
+		t.Fatalf("warnings must not fail doctor: %v", err)
+	}
+	text := out.String()
+	for _, want := range []string{"clock_skew               WARN", "hint: sync NTP", "ldap_bind                SKIP", "control_plane_https      ok"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("missing %q in:\n%s", want, text)
+		}
+	}
+	out.Reset()
+	reports = append(reports, doctor.Report{Name: "ldap_tls", Status: doctor.StatusFail, Detail: "x509"})
+	if err := writeDoctorReport(&out, reports, true); !errors.Is(err, errDoctorFailed) {
+		t.Fatalf("fail not reported: %v", err)
+	}
+	var doc struct {
+		OK     bool            `json:"ok"`
+		Checks []doctor.Report `json:"checks"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &doc); err != nil || doc.OK || doc.Checks[0].Status != doctor.StatusWarn || doc.Checks[0].Hint == "" {
+		t.Fatalf("json = %s", out.String())
+	}
+}

@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/url"
 	"os"
@@ -22,6 +23,9 @@ import (
 	"time"
 
 	"github.com/go-ldap/ldap/v3"
+
+	"github.com/Tanver-Hasan/verifyx-agentd/internal/bridge/ldapconn"
+	"github.com/Tanver-Hasan/verifyx-agentd/internal/loopback"
 )
 
 // Defaults and hard limits for the bridge configuration.
@@ -118,6 +122,27 @@ func (l *LDAPConfig) EffectiveServerName() string { return l.serverName }
 // and resolves the bind password and CA bundle. Any problem is an error; the
 // bridge must not start on a partial configuration.
 func LoadConfig(path string) (*Config, error) {
+	raw, err := readConfigFile(path)
+	if err != nil {
+		return nil, err
+	}
+	return ParseConfig(raw)
+}
+
+// LoadConfigWithoutSecrets reads and validates the configuration like
+// LoadConfig, but never reads the bind password: it checks only that exactly
+// one password source is named. The result cannot bind to the directory
+// (DirectoryConfig has an empty password); it serves diagnostics and the
+// support bundle, which must not hold the password at all.
+func LoadConfigWithoutSecrets(path string) (*Config, error) {
+	raw, err := readConfigFile(path)
+	if err != nil {
+		return nil, err
+	}
+	return parseConfig(raw, false)
+}
+
+func readConfigFile(path string) ([]byte, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, fmt.Errorf("bridge config: open: %w", err)
@@ -130,13 +155,35 @@ func LoadConfig(path string) (*Config, error) {
 	if len(raw) > maxConfigBytes {
 		return nil, errors.New("bridge config: file too large")
 	}
-	return ParseConfig(raw)
+	return raw, nil
 }
 
 // ParseConfig decodes and validates a configuration document. Relative file
 // paths inside it (ca_file, bind_password_file) resolve against the process
 // working directory.
 func ParseConfig(raw []byte) (*Config, error) {
+	return parseConfig(raw, true)
+}
+
+// DirectoryConfig is the LDAP client configuration this bridge config
+// describes. From LoadConfigWithoutSecrets it has no bind password, which
+// ldapconn.New refuses; ldapconn.ProbeTLS does not need one.
+func (c *Config) DirectoryConfig(log *slog.Logger) ldapconn.Config {
+	return ldapconn.Config{
+		Address:          c.LDAP.address,
+		Mode:             c.LDAP.tlsMode,
+		ServerName:       c.LDAP.serverName,
+		RootCAs:          c.LDAP.rootCAs,
+		BindDN:           c.LDAP.BindDN,
+		BindPassword:     c.LDAP.bindPassword,
+		DialTimeout:      time.Duration(c.Timeouts.Dial),
+		TLSTimeout:       time.Duration(c.Timeouts.TLSHandshake),
+		OperationTimeout: time.Duration(c.Timeouts.Operation),
+		Logger:           log,
+	}
+}
+
+func parseConfig(raw []byte, secrets bool) (*Config, error) {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
 	var cfg Config
@@ -149,17 +196,17 @@ func ParseConfig(raw []byte) (*Config, error) {
 	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
 		return nil, errors.New("bridge config: trailing data after JSON object")
 	}
-	if err := cfg.validate(); err != nil {
+	if err := cfg.validate(secrets); err != nil {
 		return nil, fmt.Errorf("bridge config: %w", err)
 	}
 	return &cfg, nil
 }
 
-func (c *Config) validate() error {
+func (c *Config) validate(secrets bool) error {
 	if c.Listen == "" {
 		c.Listen = DefaultListen
 	}
-	if err := validateLoopback(c.Listen); err != nil {
+	if err := loopback.ValidateListen(c.Listen); err != nil {
 		return err
 	}
 	if err := validateIssuer(c.Issuer); err != nil {
@@ -177,22 +224,7 @@ func (c *Config) validate() error {
 	if err := c.Timeouts.normalize(); err != nil {
 		return err
 	}
-	return c.LDAP.validate()
-}
-
-func validateLoopback(listen string) error {
-	host, port, err := net.SplitHostPort(listen)
-	if err != nil || port == "" {
-		return fmt.Errorf("listen %q must be host:port", listen)
-	}
-	if host == "localhost" {
-		return nil
-	}
-	ip := net.ParseIP(host)
-	if ip == nil || !ip.IsLoopback() {
-		return fmt.Errorf("listen %q must be a loopback address", listen)
-	}
-	return nil
+	return c.LDAP.validate(secrets)
 }
 
 func validateIssuer(issuer string) error {
@@ -228,7 +260,7 @@ func (t *Timeouts) normalize() error {
 	return set(&t.Operation, DefaultOperationTimeout, "operation")
 }
 
-func (l *LDAPConfig) validate() error {
+func (l *LDAPConfig) validate(secrets bool) error {
 	if err := l.validateURL(); err != nil {
 		return err
 	}
@@ -252,11 +284,15 @@ func (l *LDAPConfig) validate() error {
 	if _, err := ldap.ParseDN(l.BindDN); err != nil {
 		return errors.New("ldap.bind_dn is not a valid DN")
 	}
-	pw, err := l.loadPassword()
-	if err != nil {
+	if secrets {
+		pw, err := l.loadPassword()
+		if err != nil {
+			return err
+		}
+		l.bindPassword = pw
+	} else if err := l.checkPasswordSource(); err != nil {
 		return err
 	}
-	l.bindPassword = pw
 	if strings.TrimSpace(l.BaseDN) == "" {
 		return errors.New("ldap.base_dn is required")
 	}
@@ -317,9 +353,21 @@ func (l *LDAPConfig) validateURL() error {
 	return nil
 }
 
-func (l *LDAPConfig) loadPassword() (string, error) {
+// checkPasswordSource validates where the bind password comes from without
+// reading it.
+func (l *LDAPConfig) checkPasswordSource() error {
 	if (l.BindPasswordFile == "") == (l.BindPasswordEnv == "") {
-		return "", errors.New("exactly one of ldap.bind_password_file or ldap.bind_password_env is required")
+		return errors.New("exactly one of ldap.bind_password_file or ldap.bind_password_env is required")
+	}
+	if l.BindPasswordEnv != "" && !envNamePattern.MatchString(l.BindPasswordEnv) {
+		return errors.New("ldap.bind_password_env must be an environment variable name")
+	}
+	return nil
+}
+
+func (l *LDAPConfig) loadPassword() (string, error) {
+	if err := l.checkPasswordSource(); err != nil {
+		return "", err
 	}
 	var pw string
 	if l.BindPasswordFile != "" {

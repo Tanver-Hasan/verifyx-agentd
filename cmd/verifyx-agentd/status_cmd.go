@@ -1,0 +1,223 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/Tanver-Hasan/verifyx-agentd/internal/bundle"
+	"github.com/Tanver-Hasan/verifyx-agentd/internal/doctor"
+	"github.com/Tanver-Hasan/verifyx-agentd/internal/status"
+	"github.com/Tanver-Hasan/verifyx-agentd/internal/statusapi"
+)
+
+// Exit codes of the status command.
+const (
+	statusExitOK          = 0
+	statusExitUnhealthy   = 1
+	statusExitUnreachable = 2
+)
+
+// cmdStatus prints the running agent's snapshot. It exits 0 when overall is
+// ok, 1 when degraded or down, and 2 when the agent cannot be reached.
+func cmdStatus(args []string, out io.Writer) error {
+	fs := flag.NewFlagSet("status", flag.ContinueOnError)
+	statePath := fs.String("state", "", "state file path (status.token is read from its directory)")
+	asJSON := fs.Bool("json", false, "print the snapshot as JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	path, err := statePathOrDefault(*statePath)
+	if err != nil {
+		return &exitError{code: statusExitUnreachable, msg: err.Error()}
+	}
+	snap, err := fetchSnapshot(filepath.Dir(path))
+	if err != nil {
+		return &exitError{code: statusExitUnreachable, msg: unreachableMessage(err, filepath.Dir(path))}
+	}
+	if *asJSON {
+		enc := json.NewEncoder(out)
+		enc.SetIndent("", "  ")
+		if err := enc.Encode(snap); err != nil {
+			return err
+		}
+	} else {
+		writeStatusText(out, snap, time.Now())
+	}
+	if snap.Overall.State != status.OverallOK {
+		return &exitError{code: statusExitUnhealthy}
+	}
+	return nil
+}
+
+func fetchSnapshot(stateDir string) (*status.Snapshot, error) {
+	creds, err := statusapi.ReadCredentials(stateDir)
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return statusapi.NewClient(creds).Snapshot(ctx)
+}
+
+func unreachableMessage(err error, stateDir string) string {
+	if errors.Is(err, statusapi.ErrNotRunning) {
+		return fmt.Sprintf("no running agent found: %v.\n"+
+			"Start it with \"verifyx-agentd run\" (the status listener is on by default), "+
+			"and run status as an account that can read %s.", err, stateDir)
+	}
+	return "cannot read the agent's status: " + err.Error()
+}
+
+func ago(t *time.Time, now time.Time) string {
+	if t == nil {
+		return "never"
+	}
+	d := now.Sub(*t).Truncate(time.Second)
+	if d < 0 {
+		d = 0
+	}
+	return d.String() + " ago"
+}
+
+// writeStatusText prints one line per dependency: name, state, detail.
+func writeStatusText(w io.Writer, s *status.Snapshot, now time.Time) {
+	line := func(name, state, detail string) {
+		fmt.Fprintf(w, "%-13s %-11s %s\n", name, state, detail)
+	}
+	reasons := "-"
+	if len(s.Overall.Reasons) > 0 {
+		reasons = strings.Join(s.Overall.Reasons, ", ")
+	}
+	line("overall", s.Overall.State, reasons)
+
+	a := s.Agent
+	line("agent", "up", fmt.Sprintf("%s %s/%s, pid %d, up %s, connector %s, control plane %s",
+		a.Version, a.OS, a.Arch, a.PID, (time.Duration(a.UptimeSeconds)*time.Second).String(), a.ConnectorID, a.ControlPlaneHost))
+
+	t := s.Tunnel
+	ready := "readiness unknown"
+	if t.Ready != nil {
+		ready = "not ready"
+		if *t.Ready {
+			ready = "ready"
+		}
+	}
+	tunnelDetail := fmt.Sprintf("%s, %s, %d connection(s), %d restart(s)", t.State, ready, t.Connections, t.RestartCount)
+	if t.CloudflaredVersion != "" {
+		tunnelDetail += ", cloudflared " + t.CloudflaredVersion
+	}
+	if t.LastExitReason != "" {
+		tunnelDetail += ", last exit " + t.LastExitReason
+	}
+	if t.LastMetricsErrorKind != "" {
+		tunnelDetail += ", metrics " + t.LastMetricsErrorKind
+	}
+	line("tunnel", word(t.State == status.TunnelRunning && t.Ready != nil && *t.Ready), tunnelDetail)
+
+	cp := s.ControlPlane
+	var hb string
+	switch {
+	case cp.LastAttemptAt == nil:
+		hb = "no heartbeat sent yet"
+	case cp.ConsecutiveFailures == 0:
+		hb = fmt.Sprintf("last success %s", ago(cp.LastSuccessAt, now))
+	default:
+		hb = fmt.Sprintf("%d consecutive failure(s), last error %s", cp.ConsecutiveFailures, cp.LastErrorKind)
+		if cp.LastHTTPStatus != 0 {
+			hb += fmt.Sprintf(" (HTTP %d)", cp.LastHTTPStatus)
+		}
+		hb += ", last success " + ago(cp.LastSuccessAt, now)
+	}
+	line("heartbeat", word(cp.LastAttemptAt != nil && cp.ConsecutiveFailures == 0), hb)
+
+	r := s.Routes
+	routes := fmt.Sprintf("%d route(s) (agent %d, first_party %d), last sync %s",
+		r.Count, r.CountByKind[status.RouteKindAgent], r.CountByKind[status.RouteKindFirstParty], ago(r.LastSyncSuccessAt, now))
+	if r.LastSyncErrorKind != "" {
+		routes += ", last error " + r.LastSyncErrorKind
+	}
+	routeState := word(!r.FailClosed && r.LastSyncErrorKind == "" && r.LastSyncSuccessAt != nil)
+	if r.FailClosed {
+		routeState = "fail-closed"
+		routes += ", denying all (" + r.FailClosedReason + ")"
+	}
+	line("routes", routeState, routes)
+
+	b := s.Bridge
+	if !b.Enabled {
+		line("bridge", "off", "not configured")
+		return
+	}
+	ldap := "not checked yet"
+	if b.LDAPReachable != nil {
+		ldap = "unreachable"
+		if *b.LDAPReachable {
+			ldap = "reachable"
+		}
+		ldap += " " + ago(b.LDAPCheckedAt, now)
+	}
+	jwks := "not fetched yet"
+	if b.JWKS.LastFetchOK != nil {
+		jwks = fmt.Sprintf("%d key(s), last fetch ok %s", b.JWKS.KeyCount, ago(b.JWKS.LastSuccessAt, now))
+		if !*b.JWKS.LastFetchOK {
+			jwks = "last fetch failed, last success " + ago(b.JWKS.LastSuccessAt, now)
+		}
+	}
+	bridgeOK := (b.LDAPReachable == nil || *b.LDAPReachable) && (b.JWKS.LastFetchOK == nil || *b.JWKS.LastFetchOK)
+	line("bridge", word(bridgeOK), fmt.Sprintf("%s, %s %s, ldap %s; jwks %s; %d authorised, %d denied, %d open cursor(s)",
+		b.Listen, b.LDAPTLSMode, b.LDAPServerName, ldap, jwks, b.Requests.Authorized, b.Requests.Denied, b.OpenCursors))
+}
+
+func word(ok bool) string {
+	if ok {
+		return "ok"
+	}
+	return "attention"
+}
+
+// cmdBundle writes the redacted support bundle.
+func cmdBundle(args []string) error {
+	fs := flag.NewFlagSet("bundle", flag.ContinueOnError)
+	output := fs.String("output", "", "zip file to write (default verifyx-agentd-support-<UTC time>.zip)")
+	force := fs.Bool("force", false, "overwrite an existing file")
+	statePath := fs.String("state", "", "state file path (only its connector id and control plane URL are read)")
+	bridgeConfig := fs.String("bridge-config", os.Getenv("VERIFYX_BRIDGE_CONFIG"), "directory bridge config file to include (redacted)")
+	cloudflared := fs.String("cloudflared", "", "cloudflared binary path")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	path, err := statePathOrDefault(*statePath)
+	if err != nil {
+		return err
+	}
+	out := *output
+	if out == "" {
+		out = "verifyx-agentd-support-" + time.Now().UTC().Format("20060102T150405Z") + ".zip"
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	if err := bundle.WriteFile(ctx, out, *force, bundle.Options{
+		Version:      version,
+		StatePath:    path,
+		BridgeConfig: *bridgeConfig,
+		Cloudflared:  *cloudflared,
+		Doctor:       doctor.Options{},
+	}); err != nil {
+		return err
+	}
+	abs, err := filepath.Abs(out)
+	if err != nil {
+		abs = out
+	}
+	fmt.Printf("support bundle written to %s\n", abs)
+	fmt.Println("review its contents before sharing it; it holds no tokens or passwords, but it names hosts and addresses")
+	return nil
+}

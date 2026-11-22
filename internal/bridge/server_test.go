@@ -81,6 +81,11 @@ type harness struct {
 
 func newHarness(t *testing.T) *harness {
 	t.Helper()
+	return newHarnessWith(t, nil)
+}
+
+func newHarnessWith(t *testing.T, rep Reporter) *harness {
+	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -104,6 +109,7 @@ func newHarness(t *testing.T) *harness {
 		Version:    "1.2.3",
 		Directory:  dir,
 		JWKSClient: jwks.Client(),
+		Reporter:   rep,
 	})
 	if err != nil {
 		t.Fatal(err)
