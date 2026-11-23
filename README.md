@@ -402,6 +402,75 @@ The password-encryption key is created on first start as `bridge-hpke.key` besid
 
 On Active Directory, a sign-in result that reveals account state (disabled, expired, password expired, must change password, outside logon hours or workstations) is reported with `password_verified: true`, because Active Directory returns those codes only for the right password (measured on Windows Server 2025; a locked account, code 775, is reported whatever the password and stays `false`). Set `ldap.trust_account_state_codes` to `false` to report all of them as not verified.
 
+### Bridge endpoints
+
+The bridge is a small HTTP server on the host's loopback address (`listen` in the bridge config, default `127.0.0.1:7391`). Nothing outside the host can open it: the only caller is your VerifyX tenant, whose requests arrive through the connector's outbound connection. The bridge turns each request into LDAP operations against your directory and answers in JSON. It has three routes; anything else is `404 not_found`.
+
+| Method and path | What VerifyX uses it for | LDAP operations it performs |
+| --- | --- | --- |
+| `GET /v1/health` | The connection test and the health shown in the console | A bind as the service account |
+| `POST /v1/search` | Looking up people and groups | A paged search as the service account, under your base DN |
+| `POST /v1/verify-credentials` | Checking a user's password at sign-in | A search for the user as the service account, then a bind as that user on a separate connection, then a read of the user's attributes and groups |
+
+There is no route that writes to the directory, and none that returns a password or a password hash.
+
+**Every request must carry a request token.** `Authorization: Bearer <token>`, on all three routes including health. The token is a JWT signed with your tenant's token-signing key (ES256, type `verifyx-bridge+jwt`), checked against the keys published at `<issuer>/.well-known/jwks.json`. The bridge accepts it only when:
+
+- `iss` equals the `issuer` in the bridge config, and `aud` holds `urn:verifyx:connector:<connector_id>` for this connector;
+- it is fresh: a lifetime of at most 120 seconds, with 30 seconds of clock skew allowed;
+- its `jti` has not been used before (a replayed request is refused);
+- `htm` and `htu_path` equal the method and path of this request, and `body_sha256` equals the SHA-256 of the exact body, so a token for one request cannot be moved to another.
+
+Anything else is `401 unauthorized`. A request with a query string is refused, and a body is limited to 1 MiB.
+
+**`GET /v1/health`** answers `200` with:
+
+```json
+{ "status": "ok", "bridge_version": "0.1.0", "ldap": { "reachable": true, "tls": "ldaps", "server_name": "dc01.corp.example" } }
+```
+
+`status` is `degraded` and `reachable` is `false` when the directory cannot be reached. `tls` is `ldaps` or `starttls`.
+
+**`POST /v1/search`** takes:
+
+```json
+{ "base_dn": "OU=Staff,DC=corp,DC=example", "scope": "sub", "filter": "(&(objectClass=user)(mail=a*))", "attributes": ["mail", "displayName"], "page_size": 100, "cookie": "" }
+```
+
+- `scope` is `base`, `one` or `sub`. `base_dn` is optional and must be your configured base DN or under it, in the same naming context.
+- `filter` is a standard LDAP filter of at most 4096 characters and 256 terms.
+- `attributes` holds at most 64 names, each on your allow-list (`ldap.allowed_attributes`); left out, the whole allow-list is returned.
+- A page holds at most `max_page_size` entries (default 500, never more than 1000). Send the `cookie` from one answer to get the next page.
+
+It answers `200` with the entries. Binary values such as `objectGUID` come base64-encoded, with the GUID also in its usual form:
+
+```json
+{ "entries": [ { "dn": "CN=Ada Lovelace,OU=Staff,DC=corp,DC=example", "attributes": { "mail": { "values": ["ada@corp.example"] }, "objectGUID": { "values": ["..."], "encoding": "base64", "uuid": "0f8fad5b-d9cb-469f-a165-70867728950e" } } } ], "cookie": "..." }
+```
+
+Errors: `400 invalid_request`, `409 cursor_busy`, `410 cursor_expired`, `422 result_too_large` (an answer over 4 MiB; ask for a smaller page), `502 directory_unavailable`, `503 too_many_cursors`.
+
+**`POST /v1/verify-credentials`** takes the name the user typed and the password, encrypted to this agent's key:
+
+```json
+{ "login": "ada@corp.example", "login_attributes": ["userPrincipalName", "mail"], "password": { "kid": "...", "enc": "<base64url>", "ct": "<base64url>" }, "attributes": ["mail", "givenName"], "groups": "direct" }
+```
+
+- `login_attributes` and `attributes` are optional and must be subsets of what the bridge config allows. `groups` is `none`, `direct` (the default) or `nested`.
+- `password` is an HPKE message (RFC 9180: X25519, HKDF-SHA256, ChaCha20-Poly1305). `kid` names the agent's current key, or the previous one during its grace period after a rotation.
+
+A completed check always answers `200`, whatever the outcome:
+
+```json
+{ "result": "ok", "password_verified": true, "user": { "dn": "...", "object_guid": "...", "attributes": { "mail": { "values": ["ada@corp.example"] } } }, "groups": [ { "dn": "...", "object_guid": "...", "name": "Staff" } ], "directory": { "kind": "active_directory" } }
+```
+
+`result` is one of `ok`, `invalid_credentials`, `not_found`, `ambiguous` (the name matches more than one account; nobody is bound), `account_disabled`, `account_locked`, `password_expired`, `must_change_password`, `account_expired`, `logon_not_permitted`, `directory_unavailable` or `throttled` (with `retry_after_seconds`). `user` and `groups` are present only for `ok`. VerifyX shows the user a specific account state only when `password_verified` is `true`.
+
+Errors: `400 invalid_request`, `429 rate_limited` (`auth.rate_per_minute`), `503 busy` (`auth.max_concurrent`), `503 not_configured` (no key or no login attributes).
+
+Every error has the form `{"error": "<code>", "request_id": "..."}`. The reason behind a `400` or a `401` is written to the agent's log under the same `request_id`, not returned to the caller. These endpoints are separate from the agent's own [health endpoints](#health-endpoints) and [local admin console](#local-admin-console), which are for you on the host.
+
 ### Protecting the agent's files
 
 The agent's secret files (the state file with the transport credential and agent credential, `bridge-hpke.key`, `status.token` and `console.token`) are written owner-only and atomically. On Linux that is mode 0600. On Windows the agent creates each file with a protected access list (nothing inherited from the folder) that gives full control only to SYSTEM, the Administrators group and the account the agent runs as, which also becomes the owner, so the files stay private even in a folder that `Users` can read. The agent refuses to load the state file or the key when anyone else can read or change it; `doctor` reports each file and the bind password file you provide, with the exact command to fix it, for example:
