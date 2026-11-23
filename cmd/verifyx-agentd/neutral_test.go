@@ -71,6 +71,7 @@ func TestNoUpstreamNameInHelp(t *testing.T) {
 		"status":           func() { _ = cmdStatus([]string{"-help"}, &out) },
 		"doctor":           func() { _ = cmdDoctor([]string{"-help"}) },
 		"bundle":           func() { _ = cmdBundle([]string{"-help"}) },
+		"diag":             func() { _ = cmdDiag([]string{"-help"}, &out) },
 		"console url":      func() { _ = cmdConsole([]string{"url", "-help"}, &out) },
 		"routes":           func() { _ = cmdRoutes([]string{"-help"}, &out) },
 		"events":           func() { _ = cmdEvents([]string{"-help"}, &out) },

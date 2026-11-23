@@ -2,9 +2,13 @@ package doctor
 
 import (
 	"context"
+	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/Tanver-Hasan/verifyx-agentd/internal/supervisor"
 )
 
 func TestEgressChecksAreNamedNeutrally(t *testing.T) {
@@ -51,6 +55,56 @@ func TestVersionAtLeast(t *testing.T) {
 	for have, want := range map[string]bool{"2026.11.1": true, "2025.7.0": true, "2025.6.9": false, "": false} {
 		if versionAtLeast(have, MinTransportVersion) != want {
 			t.Errorf("versionAtLeast(%q)", have)
+		}
+	}
+}
+
+// TestMain lets this test binary stand in for the transport: run with the
+// single argument --version it prints a version line and exits.
+func TestMain(m *testing.M) {
+	if len(os.Args) == 2 && os.Args[1] == "--version" {
+		fmt.Println("verifyx-transport version 2026.6.0 (built 2026-06-01)")
+		os.Exit(0)
+	}
+	os.Exit(m.Run())
+}
+
+// The PATH fallback is the upstream binary name (source builds): its path is
+// not repeated in the detail, as in the failure branch. Any other source
+// keeps the path in the detail (JSON and --verbose).
+func TestTransportCheckLeavesTheFallbackPathOut(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := finish(checkTransport(context.Background(), exe, supervisor.SourceFallback))
+	if r.Status != StatusOK || strings.Contains(r.Detail, exe) || !strings.Contains(r.Detail, "2026.6.0") {
+		t.Fatalf("fallback: %+v", r)
+	}
+	r = finish(checkTransport(context.Background(), exe, supervisor.SourceFlag))
+	if r.Status != StatusOK || !strings.Contains(r.Detail, "; path "+exe) {
+		t.Fatalf("flag: %+v", r)
+	}
+}
+
+func TestEndpointsAndOnReport(t *testing.T) {
+	eps := Endpoints()
+	if len(eps) != len(edges) {
+		t.Fatalf("%d endpoints", len(eps))
+	}
+	for i, e := range eps {
+		if e.Label != edges[i].label || e.Host != edges[i].host || e.Port != "7844" {
+			t.Fatalf("%+v", e)
+		}
+	}
+	var seen []Report
+	reports := Run(context.Background(), Options{SkipEgress: true, StateDir: t.TempDir(), OnReport: func(r Report) { seen = append(seen, r) }})
+	if len(reports) == 0 || len(seen) != len(reports) {
+		t.Fatalf("reported %d of %d", len(seen), len(reports))
+	}
+	for i := range reports {
+		if seen[i].Name != reports[i].Name || seen[i].Status != reports[i].Status {
+			t.Fatalf("order differs at %d: %+v vs %+v", i, seen[i], reports[i])
 		}
 	}
 }

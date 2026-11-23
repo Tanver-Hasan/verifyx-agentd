@@ -45,6 +45,20 @@ var edges = []edge{
 
 const edgePort = "7844"
 
+// Endpoint is one connector network endpoint: its neutral label (used in
+// default text output), host name (JSON and verbose output only) and port.
+type Endpoint struct{ Label, Host, Port string }
+
+// Endpoints returns the connector network endpoints the transport dials, for
+// other diagnostics (diag) that test the same destinations.
+func Endpoints() []Endpoint {
+	out := make([]Endpoint, 0, len(edges))
+	for _, e := range edges {
+		out = append(out, Endpoint{Label: e.label, Host: e.host, Port: edgePort})
+	}
+	return out
+}
+
 // Check statuses.
 const (
 	StatusOK      = "ok"
@@ -135,6 +149,10 @@ type Options struct {
 	// HTTPClient overrides the control plane and JWKS client (tests). Nil
 	// uses the agent's proxy-aware client.
 	HTTPClient *http.Client
+	// OnReport, when set, is called with each check (or group of dependent
+	// checks) as soon as it finishes, in the order Run returns them, so a
+	// caller can show progress.
+	OnReport func(Report)
 	// Now overrides the clock (tests).
 	Now func() time.Time
 }
@@ -145,21 +163,29 @@ func Run(ctx context.Context, opts Options) []Report {
 		opts.Now = time.Now
 	}
 	var reports []Report
+	add := func(rs ...Report) {
+		reports = append(reports, rs...)
+		if opts.OnReport != nil {
+			for _, r := range rs {
+				opts.OnReport(r)
+			}
+		}
+	}
 	if !opts.SkipEgress {
 		// 1. Transport binary present and new enough (MinTransportVersion).
-		reports = append(reports, timed(func() Report { return checkTransport(ctx, opts.Transport, opts.TransportSource) }))
+		add(timed(func() Report { return checkTransport(ctx, opts.Transport, opts.TransportSource) }))
 		// 2. TCP 7844 egress to both endpoints (HTTP/2 fallback).
 		for _, e := range edges {
-			reports = append(reports, timed(func() Report { return checkTCP(e) }))
+			add(timed(func() Report { return checkTCP(e) }))
 		}
 		// 3. UDP 7844 reachability. A UDP "connect" cannot confirm delivery, so this
 		//    check validates the socket can be created and DNS resolves; QUIC itself
 		//    is verified by the transport at run time. Reported as advisory.
 		for _, e := range edges {
-			reports = append(reports, timed(func() Report { return checkUDPAdvisory(e) }))
+			add(timed(func() Report { return checkUDPAdvisory(e) }))
 		}
 	}
-	reports = append(reports, controlPlaneChecks(ctx, opts)...)
+	add(controlPlaneChecks(ctx, opts)...)
 	if opts.StateDir != "" {
 		statePath := opts.StatePath
 		if statePath == "" {
@@ -168,12 +194,12 @@ func Run(ctx context.Context, opts Options) []Report {
 		for _, p := range []string{statePath, filepath.Join(opts.StateDir, credkey.FileName),
 			filepath.Join(opts.StateDir, statusapi.TokenFileName), filepath.Join(opts.StateDir, consoleTokenFileName)} {
 			if r, ok := fileAccessReport(filepath.Base(p), p); ok {
-				reports = append(reports, r)
+				add(r)
 			}
 		}
 	}
 	if opts.BridgeConfig != "" || opts.Bridge != nil {
-		reports = append(reports, bridgeChecks(ctx, opts)...)
+		add(bridgeChecks(ctx, opts)...)
 	}
 	return reports
 }
@@ -276,11 +302,17 @@ func checkTransport(ctx context.Context, path, source string) Report {
 			Hint: "reinstall verifyx-agentd from its release archive, which ships verifyx-transport beside it, or pass --transport / " + supervisor.EnvTransport}
 	}
 	summary := "version " + v + " (" + where + ")"
-	r := Report{Name: name, Status: StatusOK, Detail: summary + "; path " + b.Path, Summary: summary}
+	// The PATH fallback is the upstream binary name (source builds only):
+	// like the failure branch, its path is not repeated in Detail.
+	pathNote := "; path " + b.Path
+	if b.Source == supervisor.SourceFallback {
+		pathNote = ""
+	}
+	r := Report{Name: name, Status: StatusOK, Detail: summary + pathNote, Summary: summary}
 	if !versionAtLeast(v, MinTransportVersion) {
 		r.Status = StatusFail
 		r.Summary += "; the connector network requires " + MinTransportVersion + " or later"
-		r.Detail = r.Summary + "; path " + b.Path
+		r.Detail = r.Summary + pathNote
 		r.Hint = "install the current verifyx-agentd release archive, which ships a supported transport"
 	}
 	return r
