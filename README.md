@@ -163,7 +163,7 @@ Run these in an elevated PowerShell window. `<version>` is a release version suc
 3. **Check the network before enrolling.** Every line should say `ok`.
 
    ```powershell
-   .\verifyx-agentd.exe doctor
+   .\verifyx-agentd.exe doctor --control-plane https://api.verify.tanver.xyz
    ```
 
 4. **Enroll.** Paste the enrollment code when prompted; it is read from standard input, so it never appears on a command line or in history.
