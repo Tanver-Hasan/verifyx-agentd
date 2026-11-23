@@ -385,6 +385,24 @@ The agent's HTTPS clients (enrollment, heartbeat, route sync, and the bridge's k
 
 A proxy that inspects TLS on these connections will break the agent.
 
+## High availability
+
+What keeps one agent available:
+
+- **Several connections, more than one location.** The connector transport keeps several outbound connections open at once (normally four) to at least two separate locations of the connector network. Losing one connection, or one location, does not interrupt requests; the others carry them while it reconnects. `status` shows how many are up (`tunnel.connections`).
+- **Restarts.** If the transport stops, the agent starts it again, waiting a little longer after each failure. If the agent itself stops, the service manager starts it again (`Restart=always` under systemd, the restart settings of the Scheduled Task on Windows, `--restart unless-stopped` under Docker). The transport never outlives the agent.
+- **Nothing to lose on the host.** The agent keeps no queue and no user data. After a restart it reads its state file, reconnects, fetches its routes and is ready, usually within seconds.
+- **No inbound dependency.** There is no load balancer, public address or inbound firewall rule to keep available.
+
+What takes it down is the host, or the host's path to your directory. Plan for those:
+
+- **Point the bridge at more than one directory server.** Use a name that resolves to several domain controllers or LDAP servers rather than one machine's name, with a certificate that covers the name you use.
+- **Watch it.** Probe `GET /healthz` and `GET /readyz` (see [Health endpoints](#health-endpoints)) from your monitoring, and alert on a connector that is not Operational in the VerifyX console.
+- **Keep a standby host.** Install the agent on a second host and leave it stopped, with the bridge config, the bind password file and your directory's certificate in place. When the first host is lost, an owner opens a re-enrollment window for the connector in the VerifyX console, reveals a new code, and you enroll and start the standby. The old host's credentials stop working when the standby enrolls. A new password-encryption key is created and sent to VerifyX with the first heartbeat; sign-in resumes once it has arrived.
+- **Use one connector per site.** Each site, or each directory, gets its own connector and its own agent, so a failure at one site does not affect the others.
+
+**Running two agents for the same connector at once is not supported yet.** A connector has one enrolled agent. Do not copy the state file or `bridge-hpke.key` to a second host to run both: each agent would keep its own record of used request tokens, its own count of failed sign-ins (so together they could pass your directory's lockout threshold), and its own open searches (so a second page could reach the agent that does not hold it), and the console would show whichever reported last. Active replicas behind one connector are planned.
+
 ## Directory bridge (preview)
 
 Off unless you pass a bridge config. When on, it:
