@@ -11,6 +11,110 @@ It is a small Go daemon that:
 
 The source is public so that you can read exactly what runs in your network.
 
+## How it works
+
+Everything starts from inside your network. The agent opens outbound connections only; nothing in your network listens for the internet.
+
+```mermaid
+flowchart LR
+  subgraph vx["VerifyX"]
+    console["Console<br/>(tenant admin)"]
+    cp["Control plane"]
+    tenant["Your tenant's<br/>authorization server"]
+    net["Connector network"]
+  end
+  subgraph yours["Your network"]
+    subgraph host["Agent host"]
+      agent["verifyx-agentd"]
+      transport["verifyx-transport"]
+      bridge["Directory bridge<br/>127.0.0.1 only"]
+    end
+    dir[("Directory<br/>AD / LDAP")]
+    svc["Private service"]
+  end
+  console --> cp
+  agent -- "HTTPS 443: enroll, heartbeat, route list" --> cp
+  transport -- "outbound tunnel, UDP/TCP 7844" --> net
+  tenant -- "signed request" --> net
+  net -. "through the tunnel" .-> transport
+  transport --> bridge
+  transport --> svc
+  bridge -- "LDAPS / StartTLS" --> dir
+  agent -. "runs and watches" .-> transport
+  agent -. "runs" .-> bridge
+```
+
+### The parts
+
+| Part | Where it runs | What it does |
+| --- | --- | --- |
+| `verifyx-agentd` | Your host | Enrolls, sends the heartbeat, keeps the route list, starts and watches the transport, and runs the directory bridge when you configure one. |
+| `verifyx-transport` | Your host, started by the agent | Holds the outbound tunnel to the VerifyX connector network and hands requests that arrive through it to a local address. It ships with the agent, is pinned to a verified version, and does not update itself. |
+| Directory bridge (optional) | Your host, loopback only | Turns a small authenticated HTTP API into LDAP calls against your directory. |
+| Control plane | VerifyX | Creates connectors, accepts enrollment and heartbeats, and declares which private routes exist for a connector. |
+| Your tenant's authorization server | VerifyX | Signs each request it sends to the bridge, and encrypts sign-in passwords so that only your agent can read them. |
+
+### 1. Enrollment (once per host)
+
+1. A tenant owner creates a connector in the VerifyX console and reveals a single-use **enrollment code**.
+2. You run `verifyx-agentd enroll` on a host in your network and give it the code. The agent sends the code to the control plane over HTTPS.
+3. The control plane answers with two credentials: one the agent uses for its own calls, and one the transport uses for the tunnel. The agent writes both to its state file, readable only by the agent's account. The enrollment code is not kept, and cannot be used again.
+
+### 2. Running
+
+`verifyx-agentd run` then does four things for as long as it runs:
+
+- starts the transport, which dials out and keeps the tunnel open, and restarts it if it stops;
+- sends a heartbeat with a small health report, on its own HTTPS connection, so the console can show the connector as operational, degraded or down;
+- fetches the list of routes the control plane has declared for this connector, and empties its copy if the list is ever invalid or the connector is revoked;
+- serves a status endpoint on a loopback address for `status`, `doctor` and your monitoring.
+
+### 3. A request to a private service
+
+VerifyX can reach only the routes a tenant admin has declared for the connector: one host and port each. A request for a declared route travels through the tunnel to the transport on your host, which connects to that host and port inside your network. Nothing connects inward from the internet; the tunnel was opened from your side.
+
+The agent does not yet inspect these requests itself: the transport connects to the declared address directly. Checking every request against the route list inside the agent is planned.
+
+### 4. A directory sign-in (bridge)
+
+When someone signs in to an application of your tenant with their directory user name and password:
+
+```mermaid
+sequenceDiagram
+  participant U as Person
+  participant T as Tenant authorization server (VerifyX)
+  participant X as Connector network + transport
+  participant B as Directory bridge (your host)
+  participant D as Your directory
+  U->>T: user name and password, over TLS
+  T->>T: encrypt the password to the agent's public key, sign the request
+  T->>X: signed request with the encrypted password
+  X->>B: delivered to 127.0.0.1 on your host
+  B->>B: verify the signature against your tenant's published keys, decrypt the password
+  B->>D: find the user (service account), then bind as the user over TLS
+  D-->>B: accepted, refused, or an account state
+  B-->>T: result, allowed attributes and groups
+  T-->>U: signed in, or refused
+```
+
+What that design gives you:
+
+- **The password is readable only on your host.** It is encrypted to a key that never leaves the agent (HPKE, RFC 9180). The tunnel, the transport and the connector network carry ciphertext.
+- **Only your tenant can ask.** The bridge accepts a request only with a short-lived token signed by your tenant, bound to this connector and to the exact request, and checked against keys the bridge fetches from your tenant's issuer itself.
+- **Nothing is copied out of the directory.** There is no sync and no stored password. Each sign-in is checked live, and the bridge returns only the attributes on your allow-list and the user's groups.
+- **Your lockout policy is respected.** The bridge stops forwarding wrong passwords for a user before your directory would lock the account.
+
+### What leaves your network
+
+| Data | Goes to | How |
+| --- | --- | --- |
+| Health report: state, reason codes, counts, versions, clock skew | Control plane | The agent's HTTPS connection |
+| The bridge's public encryption key | Control plane | With the heartbeat |
+| Sign-in results: a result code, the allowed attributes, group names and identifiers | Your tenant's authorization server | Through the tunnel, in answer to a signed request |
+| Answers from your private services | The VerifyX service that asked | Through the tunnel |
+
+Never sent: directory passwords in readable form, the directory service account's password, the agent's credentials, file paths, host names or error text from your network.
+
 ## Status
 
 Pre-release. No tagged release has been published yet. Until the first release, build from source.
