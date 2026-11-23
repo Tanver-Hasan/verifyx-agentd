@@ -1,6 +1,6 @@
 {{define "content"}}{{with .Body}}
 <div class="grid">
-<section class="card" aria-labelledby="{{.Password.ID}}">
+<section class="card card-state tone-{{stateClass .Password.State}}" aria-labelledby="{{.Password.ID}}">
 <div class="card-head"><h2 id="{{.Password.ID}}">{{.Password.Name}}</h2><span class="badge {{stateClass .Password.State}}"><span aria-hidden="true">{{stateSymbol .Password.State}}</span> {{.Password.Word}}</span></div>
 <p class="muted">{{.Password.Note}}</p>
 <table class="kv">
@@ -14,7 +14,7 @@
 <pre>verifyx-agentd bridge key rotate</pre>
 <p class="muted">The running agent publishes the new public key with its next heartbeat (within 30 seconds) and keeps accepting the previous key for the grace period, so sign-ins in flight still work. The key file is <code>{{.KeyFile}}</code>; it never leaves this host.</p>
 </section>
-<section class="card" aria-labelledby="{{.Signing.ID}}">
+<section class="card card-state tone-{{stateClass .Signing.State}}" aria-labelledby="{{.Signing.ID}}">
 <div class="card-head"><h2 id="{{.Signing.ID}}">{{.Signing.Name}}</h2><span class="badge {{stateClass .Signing.State}}"><span aria-hidden="true">{{stateSymbol .Signing.State}}</span> {{.Signing.Word}}</span></div>
 <p class="muted">{{.Signing.Note}}</p>
 <table class="kv">

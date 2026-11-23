@@ -19,7 +19,7 @@
 <section class="card" aria-labelledby="areas-h">
 <div class="card-head"><h2 id="areas-h">Areas</h2></div>
 <ul class="tiles">
-{{range .Areas}}<li><a class="tile area" href="{{.Href}}"><h3>{{.Title}}</h3>{{if .State}}<p><span class="badge {{stateClass .State}}"><span aria-hidden="true">{{stateSymbol .State}}</span> {{.Word}}</span></p>{{end}}<p class="tile-note">{{.Summary}}</p></a></li>
+{{range .Areas}}<li><a class="tile area{{if .State}} tone-{{stateClass .State}}{{end}}" href="{{.Href}}"><h3>{{.Title}}</h3>{{if .State}}<p><span class="badge {{stateClass .State}}"><span aria-hidden="true">{{stateSymbol .State}}</span> {{.Word}}</span></p>{{end}}<p class="tile-note">{{.Summary}}</p></a></li>
 {{end}}</ul>
 </section>
 </div>

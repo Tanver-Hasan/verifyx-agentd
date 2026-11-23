@@ -44,7 +44,17 @@ type card struct {
 	Rows  []row
 }
 
-type tile struct{ Label, Value, Note string }
+// tile is one stat tile. Tone colours it ("ok", "warn", "bad", "off", or ""
+// for a neutral fact); the label and value always carry the meaning too.
+type tile struct{ Label, Value, Note, Tone string }
+
+// toneIf returns tone when n is above zero, else "" (a neutral tile).
+func toneIf(n int, tone string) string {
+	if n > 0 {
+		return tone
+	}
+	return ""
+}
 
 func okOr(ok bool) string {
 	if ok {
@@ -209,11 +219,11 @@ func (s *Server) handleChecksPage(w http.ResponseWriter, r *http.Request, sess *
 		}
 		v.Failed, v.Warned = counts[doctor.StatusFail], counts[doctor.StatusWarn]
 		v.Tiles = []tile{
-			{"Checks", strconv.Itoa(len(res.Reports)), "in " + res.Duration.Round(time.Millisecond).String()},
-			{"Passed", strconv.Itoa(counts[doctor.StatusOK]), ""},
-			{"Warnings", strconv.Itoa(v.Warned), ""},
-			{"Failed", strconv.Itoa(v.Failed), ""},
-			{"Skipped", strconv.Itoa(counts[doctor.StatusSkipped]), "after a failure they depend on"},
+			{"Checks", strconv.Itoa(len(res.Reports)), "in " + res.Duration.Round(time.Millisecond).String(), ""},
+			{"Passed", strconv.Itoa(counts[doctor.StatusOK]), "", toneIf(counts[doctor.StatusOK], "ok")},
+			{"Warnings", strconv.Itoa(v.Warned), "", toneIf(v.Warned, "warn")},
+			{"Failed", strconv.Itoa(v.Failed), "", toneIf(v.Failed, "bad")},
+			{"Skipped", strconv.Itoa(counts[doctor.StatusSkipped]), "after a failure they depend on", toneIf(counts[doctor.StatusSkipped], "off")},
 		}
 	}
 	p.Body = v
