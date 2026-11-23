@@ -1,0 +1,33 @@
+THIRD-PARTY NOTICES
+
+verifyx-agentd is licensed under the Apache License 2.0 (see LICENSE).
+
+The release archives and the container image also contain the following
+third-party component, distributed unmodified under its own licence.
+
+------------------------------------------------------------------------
+Connector transport (installed as "verifyx-transport")
+------------------------------------------------------------------------
+
+Component:  cloudflared
+Version:    2026.11.1 (see third_party/transport/VERSION in the source)
+Source:     https://github.com/cloudflare/cloudflared/tree/2026.11.1
+Binaries:   https://github.com/cloudflare/cloudflared/releases/tag/2026.11.1
+Copyright:  Copyright Cloudflare, Inc.
+Licence:    Apache License 2.0
+            Full text: licenses/verifyx-transport/LICENSE in each release
+            archive, /licenses/verifyx-transport/LICENSE in the container
+            image, and third_party/transport/LICENSE in the source.
+Changes:    None. The upstream release binary is shipped as published
+            (checked against the upstream SHA-256 checksums) and only the
+            file is renamed. It is not a modified version.
+NOTICE:     The upstream project ships no NOTICE file at this version.
+
+The upstream binary is a statically linked Go program. It includes the Go
+standard library and third-party Go modules listed in the upstream go.mod
+(https://github.com/cloudflare/cloudflared/blob/2026.11.1/go.mod), each
+under its own licence (for example BSD-3-Clause, MIT and Apache-2.0). The
+upstream release does not publish those modules' notices alongside the
+binary, and this distribution does not yet include them either: they are
+NOT reproduced here. Their licence texts are available from each module's
+source repository at the version named in that go.mod.

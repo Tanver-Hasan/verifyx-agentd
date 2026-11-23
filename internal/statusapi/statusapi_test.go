@@ -3,6 +3,7 @@ package statusapi
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
@@ -130,7 +131,7 @@ func TestHealthzAndReadyzNeedNoAuthAndCarryNoDetail(t *testing.T) {
 
 func TestStatusAndEventsRequireTheToken(t *testing.T) {
 	r := start(t)
-	for _, path := range []string{PathStatus, PathEvents} {
+	for _, path := range []string{PathStatus, PathEvents, PathTransportDebug} {
 		for _, tok := range []string{"", "wrong", strings.Repeat("0", 64), r.creds.Token + "x"} {
 			code, hdr, body := r.request(t, http.MethodGet, path, "", tok)
 			if code != http.StatusUnauthorized || hdr.Get("WWW-Authenticate") != "Bearer" || strings.Contains(body, "conn_abc") {
@@ -330,5 +331,28 @@ func TestPreviousAgent(t *testing.T) {
 	}
 	if got := PreviousAgent(context.Background(), r.dir); got != PreviousUnclean {
 		t.Fatalf("killed agent: %s", got)
+	}
+}
+
+func TestTransportDebugLinesRoundTrip(t *testing.T) {
+	r := start(t)
+	c := NewClient(r.creds)
+	lines, err := c.TransportDebugLines(context.Background())
+	if err != nil || len(lines) != 0 {
+		t.Fatalf("empty ring: %v %v", lines, err)
+	}
+	r.reg.AddTransportDebugLine("raw line 1")
+	r.reg.AddTransportDebugLine("raw line 2")
+	lines, err = c.TransportDebugLines(context.Background())
+	if err != nil || len(lines) != 2 || lines[1] != "raw line 2" {
+		t.Fatalf("lines %v %v", lines, err)
+	}
+	// Neither the snapshot nor the events carry them.
+	snap, err := c.Snapshot(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if raw, _ := json.Marshal(snap); strings.Contains(string(raw), "raw line") {
+		t.Fatal("raw transport lines leaked into the snapshot")
 	}
 }

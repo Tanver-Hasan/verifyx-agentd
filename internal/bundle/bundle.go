@@ -21,7 +21,10 @@
 //
 // Contents: version.txt, status.json, doctor.json, events.jsonl,
 // bridge-config.redacted.json (when a bridge config is given),
-// environment.txt.
+// environment.txt, and, only when the agent runs at the debug log level and
+// has kept some, the separate debug section debug/transport-output.log: the
+// connector transport's raw output (credential masked), which is the
+// transport's own words rather than the agent's allow-listed fields.
 package bundle
 
 import (
@@ -52,7 +55,7 @@ const SetMarker = "[set, not included]"
 // KnownEnv is the list of environment variables environment.txt reports as
 // set or unset. Values are never read into the bundle.
 var KnownEnv = []string{
-	"VERIFYX_AGENTD_STATE", "VERIFYX_CLOUDFLARED", "VERIFYX_BRIDGE_CONFIG", "VERIFYX_CONTROL_PLANE",
+	"VERIFYX_AGENTD_STATE", supervisor.EnvTransport, "VERIFYX_BRIDGE_CONFIG", "VERIFYX_CONTROL_PLANE",
 	"HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "no_proxy",
 	"SSL_CERT_FILE", "SSL_CERT_DIR", "TUNNEL_METRICS", "TUNNEL_LOGLEVEL", "TUNNEL_TRANSPORT_PROTOCOL",
 }
@@ -62,7 +65,9 @@ type Options struct {
 	Version      string
 	StatePath    string
 	BridgeConfig string
-	Cloudflared  string
+	Transport    string
+	// TransportSource is where Transport was found (see doctor.Options).
+	TransportSource string
 	// Doctor is passed to doctor.Run; the bundle sets ControlPlane,
 	// ConnectorID and BridgeConfig, and forces WithSecrets false.
 	Doctor doctor.Options
@@ -155,6 +160,13 @@ func Write(ctx context.Context, w io.Writer, opts Options) error {
 	for _, f := range files {
 		if err := add(f.name, f.build()); err != nil {
 			return fmt.Errorf("bundle: %s: %w", f.name, err)
+		}
+	}
+	// The separate debug section, only when there is something in it.
+	if lines := transportDebug(ctx, opts); len(lines) > 0 {
+		content := DebugSectionHeader + strings.Join(lines, "\n") + "\n"
+		if err := add("debug/transport-output.log", []byte(content)); err != nil {
+			return fmt.Errorf("bundle: debug section: %w", err)
 		}
 	}
 	return zw.Close()
@@ -260,7 +272,7 @@ func encodeEvents(events []status.Event) []byte {
 
 func doctorJSON(ctx context.Context, opts Options, pub *config.Public) []byte {
 	d := opts.Doctor
-	d.Cloudflared = opts.Cloudflared
+	d.Transport, d.TransportSource = opts.Transport, opts.TransportSource
 	d.BridgeConfig = opts.BridgeConfig
 	d.Bridge = nil        // never a loaded config: it would hold the bind password
 	d.WithSecrets = false // also: the HPKE key file is only stat-ed, never read
@@ -353,10 +365,10 @@ func environment(ctx context.Context, opts Options, pub *config.Public, stateErr
 	var b strings.Builder
 	fmt.Fprintf(&b, "os/arch: %s/%s\n", runtime.GOOS, runtime.GOARCH)
 	fmt.Fprintf(&b, "go: %s\n", runtime.Version())
-	if v, err := supervisor.Version(ctx, opts.Cloudflared); err != nil {
-		b.WriteString("cloudflared: unknown (not runnable)\n")
+	if v, err := supervisor.Version(ctx, opts.Transport); err != nil {
+		b.WriteString("connector transport: unknown (not runnable)\n")
 	} else {
-		fmt.Fprintf(&b, "cloudflared: %s\n", v)
+		fmt.Fprintf(&b, "connector transport: %s\n", v)
 	}
 	switch {
 	case pub != nil:
@@ -377,5 +389,35 @@ func environment(ctx context.Context, opts Options, pub *config.Public, stateErr
 		}
 		fmt.Fprintf(&b, "  %s: %s\n", name, state)
 	}
+	if supervisor.LegacySettingInUse() {
+		b.WriteString("  (a deprecated transport path variable is also set; use " + supervisor.EnvTransport + ")\n")
+	}
 	return []byte(b.String())
+}
+
+// DebugSectionHeader opens debug/transport-output.log.
+const DebugSectionHeader = "# Debug section: raw output of the connector transport, kept because the\n" +
+	"# agent runs with --log-level debug. These lines are the transport's own\n" +
+	"# words, not the agent's redacted fields. Review them before you share the bundle.\n"
+
+// transportDebug returns the raw transport lines the running agent kept
+// (none unless it runs at the debug log level).
+func transportDebug(ctx context.Context, opts Options) []string {
+	if opts.Source != nil {
+		if d, ok := opts.Source.(statusapi.TransportDebug); ok {
+			return d.TransportDebugLines()
+		}
+		return nil
+	}
+	c, err := client(opts.StatePath)
+	if err != nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	lines, err := c.TransportDebugLines(ctx)
+	if err != nil {
+		return nil
+	}
+	return lines
 }

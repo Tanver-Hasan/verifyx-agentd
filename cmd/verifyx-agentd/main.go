@@ -1,5 +1,6 @@
 // verifyx-agentd is the VerifyX customer-network connector daemon.
-// It wraps a pinned cloudflared, enrolls with the control plane, enforces a
+// It supervises the pinned connector transport, enrolls with the control
+// plane, enforces a
 // local route allow-list, and heartbeats liveness.
 package main
 
@@ -100,17 +101,24 @@ type exitError struct {
 func (e *exitError) Error() string { return fmt.Sprintf("exit %d: %s", e.code, e.msg) }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, `verifyx-agentd — VerifyX customer-network connector
+	fmt.Fprintln(os.Stderr, usageText)
+}
+
+// usageText is the top-level help. The deprecated aliases (--token,
+// --token-file, the old transport flag and variable) still work but are not
+// listed here or in any command's -help.
+const usageText = `verifyx-agentd — VerifyX customer-network connector
 
 Usage:
-  verifyx-agentd enroll --token-file <path|-> [--control-plane <url>] [--state <path>]
-  verifyx-agentd enroll --token <tunnel-token> [--control-plane <url>] [--state <path>]
-  verifyx-agentd run    [--state <path>] [--cloudflared <path>] [--bridge-config <path>]
+  verifyx-agentd enroll --code-file <path|-> [--control-plane <url>] [--state <path>]
+  verifyx-agentd enroll --code <enrollment-code> [--control-plane <url>] [--state <path>]
+  verifyx-agentd run    [--state <path>] [--transport <path>] [--bridge-config <path>]
                         [--status-listen <addr>] [--tunnel-metrics <addr|auto>] [--console-listen <addr>]
-  verifyx-agentd status [--state <path>] [--json]
-  verifyx-agentd doctor [--cloudflared <path>] [--state <path>] [--control-plane <url>]
-                        [--bridge-config <path>] [--json]
-  verifyx-agentd bundle [--output <file.zip>] [--force] [--state <path>] [--bridge-config <path>]
+                        [--log-level debug|info|warn|error]
+  verifyx-agentd status [--state <path>] [--json] [--live]
+  verifyx-agentd doctor [--transport <path>] [--state <path>] [--control-plane <url>]
+                        [--bridge-config <path>] [--json] [--verbose]
+  verifyx-agentd bundle [--output <file.zip>] [--force] [--state <path>] [--bridge-config <path>] [--transport <path>]
   verifyx-agentd console url [--state <path>]
   verifyx-agentd routes [--state <path>] [--json]
   verifyx-agentd events [--state <path>] [--level <level>] [--event <text>] [--json]
@@ -120,19 +128,42 @@ Usage:
                         [--groups none|direct|nested] [--attributes a,b] [--json]
   verifyx-agentd bridge key show|rotate [--state <path>] [--bridge-config <path>] [--json]
   verifyx-agentd config show [--bridge-config <path>] [--state <path>]
-  verifyx-agentd version`)
-}
+  verifyx-agentd version
+
+The connector transport (verifyx-transport) ships beside verifyx-agentd in
+every release archive and in the container image; nothing else needs to be
+installed.`
 
 func cmdEnroll(args []string) error {
 	fs := flag.NewFlagSet("enroll", flag.ContinueOnError)
-	tokenFlag := fs.String("token", "", "connector tunnel token revealed in the VerifyX console (prefer --token-file)")
-	tokenFile := fs.String("token-file", "", "read the tunnel token from this file; - reads standard input")
+	codeFlag := fs.String("code", "", "enrollment code shown in the VerifyX console (prefer --code-file: a flag value is visible in the process list)")
+	codeFile := fs.String("code-file", "", "read the enrollment code from this file; - reads standard input")
+	legacyFlag := fs.String("token", "", "deprecated alias of --code")
+	legacyFile := fs.String("token-file", "", "deprecated alias of --code-file")
 	controlPlane := fs.String("control-plane", os.Getenv("VERIFYX_CONTROL_PLANE"), "control plane base URL")
 	statePath := fs.String("state", "", "state file path (default ~/.verifyx-agentd/state.json)")
+	hideFlags(fs, "token", "token-file")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	token, err := resolveToken(*tokenFlag, *tokenFile, os.Stdin)
+	value, file := *codeFlag, *codeFile
+	if *legacyFlag != "" {
+		deprecated("--token is deprecated; use --code-file (or --code)")
+		if value == "" {
+			value = *legacyFlag
+		} else {
+			return errors.New("use either --code or --token, not both")
+		}
+	}
+	if *legacyFile != "" {
+		deprecated("--token-file is deprecated; use --code-file")
+		if file == "" {
+			file = *legacyFile
+		} else {
+			return errors.New("use either --code-file or --token-file, not both")
+		}
+	}
+	code, err := resolveToken(value, file, os.Stdin)
 	if err != nil {
 		return err
 	}
@@ -143,39 +174,53 @@ func cmdEnroll(args []string) error {
 	if err != nil {
 		return err
 	}
-
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	resp, err := enroll.Exchange(ctx, *controlPlane, token)
+	return enrollAndSave(ctx, *controlPlane, code, path, os.Stdout)
+}
+
+// enrollAndSave exchanges the enrollment code and writes the state file. The
+// transport credential stored is the control plane's transport_token when
+// it sent one, else the entered value (enroll.Response.TransportCredential).
+// Nothing secret is written to out or to any log.
+func enrollAndSave(ctx context.Context, controlPlane, code, path string, out io.Writer) error {
+	resp, err := enroll.Exchange(ctx, controlPlane, code)
 	if err != nil {
 		return err
 	}
 	state := &config.State{
 		ConnectorID:  resp.ConnectorID,
-		TunnelToken:  token,
+		TunnelToken:  resp.TransportCredential(code),
 		AgentToken:   resp.AgentToken,
-		ControlPlane: *controlPlane,
+		ControlPlane: controlPlane,
 	}
 	if err := config.Save(path, state); err != nil {
 		return err
 	}
-	fmt.Printf("enrolled connector %s\n", resp.ConnectorID)
-	fmt.Printf("state written to %s (mode 0600)\n", path)
-	fmt.Println("credentials are not printed; they are stored only in the state file")
+	fmt.Fprintf(out, "enrolled connector %s\n", resp.ConnectorID)
+	fmt.Fprintf(out, "state written to %s (owner-only)\n", path)
+	fmt.Fprintln(out, "credentials are not printed; they are stored only in the state file")
 	return nil
 }
 
 func cmdRun(args []string) error {
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
 	statePath := fs.String("state", "", "state file path")
-	cloudflared := fs.String("cloudflared", "", "cloudflared binary path (default: VERIFYX_CLOUDFLARED or PATH)")
+	resolveTransport := transportFlags(fs, "connector transport binary (default: "+supervisor.EnvTransport+", else verifyx-transport beside verifyx-agentd, else on PATH)")
 	bridgeConfig := fs.String("bridge-config", os.Getenv("VERIFYX_BRIDGE_CONFIG"), "directory bridge config file (JSON); empty leaves the bridge off")
 	statusListen := fs.String("status-listen", statusapi.DefaultListen, "loopback address of the local status listener; empty disables it")
-	tunnelMetrics := fs.String("tunnel-metrics", supervisor.MetricsAuto, "loopback address for cloudflared's metrics listener, or auto for a free port")
+	tunnelMetrics := fs.String("tunnel-metrics", supervisor.MetricsAuto, "loopback address for the connector transport's metrics listener, or auto for a free port")
 	consoleListen := fs.String("console-listen", os.Getenv("VERIFYX_CONSOLE_LISTEN"), "loopback address of the local admin console (for example 127.0.0.1:7394); empty leaves it off")
+	logLevel := fs.String("log-level", envOr("VERIFYX_LOG_LEVEL", "info"), "log level: debug, info, warn or error (debug also keeps the connector transport's raw output for the support bundle)")
+	hideFlags(fs, legacyTransportFlag)
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	level, err := parseLogLevel(*logLevel)
+	if err != nil {
+		return err
+	}
+	transport := resolveTransport()
 	path, err := statePathOrDefault(*statePath)
 	if err != nil {
 		return err
@@ -199,7 +244,7 @@ func cmdRun(args []string) error {
 
 	// Structured JSON logs from here on; the standard logger routes through
 	// it, and every event also lands (allow-listed) in the event ring.
-	slog.SetDefault(slog.New(reg.LogHandler(slog.NewJSONHandler(os.Stderr, nil))))
+	slog.SetDefault(slog.New(reg.LogHandler(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: level}))))
 
 	// Liveness: each long-running loop ticks the registry; /healthz and
 	// "status --live" fail when one stops (status.LivenessFactor intervals).
@@ -207,16 +252,22 @@ func cmdRun(args []string) error {
 	reg.ExpectLoop(status.LoopHeartbeat, 30*time.Second)
 	reg.ExpectLoop(status.LoopRouteSync, 30*time.Second)
 
-	sup, err := supervisor.New(supervisor.Config{
-		Cloudflared: *cloudflared,
+	supCfg := supervisor.Config{
+		Transport:   transport.Path,
 		TunnelToken: state.TunnelToken,
 		MetricsAddr: *tunnelMetrics,
 		Reporter:    reg,
 		OnTick:      func() { reg.LoopTick(status.LoopSupervisor) },
-	})
+	}
+	if level <= slog.LevelDebug {
+		// Raw transport output is kept only at debug (see status.debuglines.go).
+		supCfg.RawOutput = reg.AddTransportDebugLine
+	}
+	sup, err := supervisor.New(supCfg)
 	if err != nil {
 		return err
 	}
+	slog.Info("connector transport selected", "event", "agentd_transport_selected", "mode", transport.Source)
 
 	// Status listener: loopback only, started before anything else so that
 	// a port conflict stops the run instead of leaving it unobservable.
@@ -327,10 +378,10 @@ func cmdRun(args []string) error {
 		return p
 	})
 
-	// cloudflared's version (for status) and readiness (every 15 s).
+	// The transport's version (for status) and readiness (every 15 s).
 	go func() {
 		if v, err := supervisor.Version(hbCtx, sup.Binary()); err == nil {
-			reg.SetCloudflaredVersion(v)
+			reg.SetTransportVersion(v)
 		}
 	}()
 	go tunnelhealth.Poll(hbCtx, sup.MetricsAddr, tunnelhealth.DefaultInitialDelay, tunnelhealth.DefaultInterval,
@@ -344,18 +395,18 @@ func cmdRun(args []string) error {
 			SyncRoutes: func(ctx context.Context) error { return syncRoutes(ctx, store, state, reg) },
 			RunChecks: func(ctx context.Context) []doctor.Report {
 				return doctor.Run(ctx, doctor.Options{
-					Cloudflared: sup.Binary(), ControlPlane: state.ControlPlane, ConnectorID: state.ConnectorID,
+					Transport: sup.Binary(), TransportSource: transport.Source, ControlPlane: state.ControlPlane, ConnectorID: state.ConnectorID,
 					StateDir: filepath.Dir(path), StatePath: path,
 					Bridge: bcfg, WithSecrets: bcfg != nil,
 				})
 			},
 			WriteBundle: func(ctx context.Context, w io.Writer) error {
 				return bundle.Write(ctx, w, bundle.Options{
-					Version: version, StatePath: path, BridgeConfig: *bridgeConfig, Cloudflared: sup.Binary(), Source: reg,
+					Version: version, StatePath: path, BridgeConfig: *bridgeConfig, Transport: sup.Binary(), TransportSource: transport.Source, Source: reg,
 				})
 			},
 			Settings: console.Settings{
-				Version: version, StatePath: path, BridgeConfigPath: *bridgeConfig, Cloudflared: sup.Binary(),
+				Version: version, StatePath: path, BridgeConfigPath: *bridgeConfig, Transport: sup.Binary(),
 				StatusListen: *statusListen, TunnelMetrics: *tunnelMetrics,
 			},
 			Logger: slog.Default(),
@@ -527,15 +578,18 @@ func syncRoutes(ctx context.Context, store *allowlist.Store, state *config.State
 
 func cmdDoctor(args []string) error {
 	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
-	cloudflared := fs.String("cloudflared", "", "cloudflared binary path")
-	asJSON := fs.Bool("json", false, "emit JSON report")
+	resolveTransport := transportFlags(fs, "connector transport binary to check (default: as run finds it)")
+	asJSON := fs.Bool("json", false, "emit JSON report (details include endpoint host names and paths)")
+	verbose := fs.Bool("verbose", false, "show endpoint host names and paths in the details")
 	statePath := fs.String("state", "", "state file path (its control plane URL and connector id are used; no secret is read)")
 	controlPlane := fs.String("control-plane", "", "control plane base URL (default: the enrolled one from the state file, else VERIFYX_CONTROL_PLANE)")
 	bridgeConfig := fs.String("bridge-config", os.Getenv("VERIFYX_BRIDGE_CONFIG"), "directory bridge config file to check")
+	hideFlags(fs, legacyTransportFlag)
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	opts := doctor.Options{Cloudflared: *cloudflared, BridgeConfig: *bridgeConfig, WithSecrets: true}
+	tb := resolveTransport()
+	opts := doctor.Options{Transport: tb.Path, TransportSource: tb.Source, BridgeConfig: *bridgeConfig, WithSecrets: true}
 	if path, err := statePathOrDefault(*statePath); err == nil {
 		opts.StateDir, opts.StatePath = filepath.Dir(path), path
 		if pub, err := config.LoadPublic(path); err == nil {
@@ -551,7 +605,7 @@ func cmdDoctor(args []string) error {
 		opts.ControlPlane = os.Getenv("VERIFYX_CONTROL_PLANE")
 	}
 	reports := doctor.Run(context.Background(), opts)
-	return writeDoctorReport(os.Stdout, reports, *asJSON)
+	return writeDoctorReport(os.Stdout, reports, *asJSON, *verbose)
 }
 
 var errDoctorFailed = errors.New("doctor found blocking failures")
@@ -568,7 +622,10 @@ func doctorOutcome(reports []doctor.Report) error {
 	return nil
 }
 
-func writeDoctorReport(w io.Writer, reports []doctor.Report, asJSON bool) error {
+// writeDoctorReport prints the checks. Text output shows each check's
+// neutral summary (no endpoint host names or paths) unless verbose; JSON
+// always carries the full detail.
+func writeDoctorReport(w io.Writer, reports []doctor.Report, asJSON, verbose bool) error {
 	outcome := doctorOutcome(reports)
 	if asJSON {
 		enc := json.NewEncoder(w)
@@ -588,7 +645,7 @@ func writeDoctorReport(w io.Writer, reports []doctor.Report, asJSON bool) error 
 		case r.Status == doctor.StatusSkipped:
 			label = "SKIP"
 		}
-		fmt.Fprintf(w, "%-24s %-4s %s\n", r.Name, label, r.Detail)
+		fmt.Fprintf(w, "%-24s %-4s %s\n", r.Name, label, r.Text(verbose))
 		if r.Hint != "" && label != "ok" {
 			fmt.Fprintf(w, "%-24s %-4s hint: %s\n", "", "", r.Hint)
 		}
@@ -599,17 +656,17 @@ func writeDoctorReport(w io.Writer, reports []doctor.Report, asJSON bool) error 
 // maxTokenFileBytes caps what --token-file reads.
 const maxTokenFileBytes = 64 << 10
 
-// resolveToken returns the tunnel token from --token or --token-file
+// resolveToken returns the enrollment code from --code or --code-file
 // (exactly one). A token file of "-" reads stdin. Trailing whitespace and
 // newlines are trimmed; an empty token is an error. Errors never contain
 // the token.
 func resolveToken(flagValue, file string, stdin io.Reader) (string, error) {
 	switch {
 	case flagValue != "" && file != "":
-		return "", errors.New("use either --token or --token-file, not both")
+		return "", errors.New("use either --code or --code-file, not both")
 	case file == "":
 		if flagValue == "" {
-			return "", errors.New("--token-file (or --token) is required")
+			return "", errors.New("--code-file (or --code) is required: enter the enrollment code from the VerifyX console")
 		}
 		return flagValue, nil
 	}
@@ -619,21 +676,21 @@ func resolveToken(flagValue, file string, stdin io.Reader) (string, error) {
 	} else {
 		f, err := os.Open(file)
 		if err != nil {
-			return "", fmt.Errorf("--token-file: %w", err)
+			return "", fmt.Errorf("--code-file: %w", err)
 		}
 		defer f.Close()
 		r = f
 	}
 	raw, err := io.ReadAll(io.LimitReader(r, maxTokenFileBytes+1))
 	if err != nil {
-		return "", errors.New("--token-file: read failed")
+		return "", errors.New("--code-file: read failed")
 	}
 	if len(raw) > maxTokenFileBytes {
-		return "", errors.New("--token-file: file is too large to be a tunnel token")
+		return "", errors.New("--code-file: file is too large to be an enrollment code")
 	}
 	token := strings.TrimRight(string(raw), " \t\r\n")
 	if token == "" {
-		return "", errors.New("--token-file: the token is empty")
+		return "", errors.New("--code-file: the enrollment code is empty")
 	}
 	return token, nil
 }
@@ -654,7 +711,7 @@ func reportPreviousAgent(ctx context.Context, stateDir string) {
 		slog.Warn("another agent answers on this state directory's status listener",
 			"event", "agentd_previous_agent_running", "state", statusapi.PreviousRunning)
 	case statusapi.PreviousUnclean:
-		slog.Warn("the previous agent was stopped without a clean shutdown; its cloudflared is stopped by the OS on Linux and Windows, but may still be running elsewhere",
+		slog.Warn("the previous agent was stopped without a clean shutdown; its connector transport is stopped by the OS on Linux and Windows, but may still be running elsewhere",
 			"event", "agentd_previous_agent_unclean", "state", statusapi.PreviousUnclean)
 	}
 }

@@ -41,11 +41,11 @@
 //	routes.fail_closed                true when the list was emptied to deny all
 //	routes.fail_closed_reason         "load_failed" | "unauthorized" | "forbidden" | "not_found" | "invalid_response" | ""
 //	tunnel.state                      "starting" | "running" | "backing_off" | "stopped"
-//	tunnel.restart_count              cloudflared restarts since the agent started
+//	tunnel.restart_count              connector transport restarts since the agent started
 //	tunnel.last_exit_reason           "exit_code_<n>" | "exited_cleanly" | "killed" | "start_failed" | ""
-//	tunnel.cloudflared_version        e.g. "2026.6.0", "" if unknown
-//	tunnel.metrics_address            loopback address of cloudflared's metrics listener
-//	tunnel.ready                      true | false | null (unknown) from cloudflared /ready
+//	tunnel.transport_version          connector transport version, e.g. "2026.11.1", "" if unknown
+//	tunnel.metrics_address            loopback address of the transport's metrics listener
+//	tunnel.ready                      true | false | null (unknown) from the transport's /ready
 //	tunnel.connections                edge connections reported by /ready
 //	tunnel.last_metrics_read_at       last successful /ready read
 //	tunnel.last_metrics_error_kind    "unreachable" | "malformed" | "unexpected_status" | ... | ""
@@ -212,12 +212,12 @@ type Routes struct {
 	FailClosedReason  string         `json:"fail_closed_reason"`
 }
 
-// Tunnel is the cloudflared supervisor's and readiness poller's state.
+// Tunnel is the transport supervisor's and readiness poller's state.
 type Tunnel struct {
 	State                string     `json:"state"`
 	RestartCount         int        `json:"restart_count"`
 	LastExitReason       string     `json:"last_exit_reason"`
-	CloudflaredVersion   string     `json:"cloudflared_version"`
+	TransportVersion     string     `json:"transport_version"`
 	MetricsAddress       string     `json:"metrics_address"`
 	Ready                *bool      `json:"ready"`
 	Connections          int        `json:"connections"`
@@ -316,6 +316,7 @@ type Config struct {
 type Registry struct {
 	now    func() time.Time
 	events *EventRing
+	debug  lineRing
 
 	mu          sync.Mutex
 	agent       Agent
@@ -476,7 +477,7 @@ func (r *Registry) TunnelState(state, exitReason, metricsAddr string) {
 	r.tunnel.State = state
 }
 
-// TunnelReadiness records one read of cloudflared's /ready endpoint. ready
+// TunnelReadiness records one read of the transport's /ready endpoint. ready
 // is nil when it could not be determined; errKind is "" on a clean read.
 func (r *Registry) TunnelReadiness(ready *bool, connections int, errKind string) {
 	r.mu.Lock()
@@ -493,11 +494,11 @@ func (r *Registry) TunnelReadiness(ready *bool, connections int, errKind string)
 	}
 }
 
-// SetCloudflaredVersion records the cloudflared version (e.g. "2026.6.0").
-func (r *Registry) SetCloudflaredVersion(v string) {
+// SetTransportVersion records the connector transport's x.y.z version.
+func (r *Registry) SetTransportVersion(v string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.tunnel.CloudflaredVersion = v
+	r.tunnel.TransportVersion = v
 }
 
 // EnableBridge marks the directory bridge as configured. openCursors, when

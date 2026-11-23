@@ -176,7 +176,7 @@ func newHarness(t *testing.T, opts ...options) *harness {
 			_, err := w.Write([]byte("PK-fake-zip"))
 			return err
 		},
-		Settings: Settings{Version: "1.2.3", StatePath: filepath.Join(h.stateDir, "state.json"), StatusListen: "127.0.0.1:7393", TunnelMetrics: "auto", Cloudflared: "cloudflared"},
+		Settings: Settings{Version: "1.2.3", StatePath: filepath.Join(h.stateDir, "state.json"), StatusListen: "127.0.0.1:7393", TunnelMetrics: "auto", Transport: "verifyx-transport"},
 		Logger:   logger,
 		Now:      c.now,
 	}

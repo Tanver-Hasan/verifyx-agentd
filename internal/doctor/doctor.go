@@ -1,6 +1,6 @@
-// Package doctor runs the agent's preflight checks: cloudflared needs
-// outbound UDP and TCP 7844 to the Cloudflare edge (Workers VPC requires the
-// QUIC transport), the agent needs HTTPS to the control plane with a sane
+// Package doctor runs the agent's preflight checks: the connector transport
+// needs outbound UDP and TCP 7844 to the connector network endpoints (QUIC
+// is required), the agent needs HTTPS to the control plane with a sane
 // clock, and an enabled directory bridge needs its issuer JWKS and a
 // verified, bindable LDAP connection.
 //
@@ -18,8 +18,6 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -31,11 +29,18 @@ import (
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/egress"
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/localfile"
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/statusapi"
+	"github.com/Tanver-Hasan/verifyx-agentd/internal/supervisor"
 )
 
-var edgeHosts = []string{
-	"region1.v2.argotunnel.com",
-	"region2.v2.argotunnel.com",
+// edge is one connector network endpoint. Check names and the default text
+// output use the label; the host name is in Detail (JSON and --verbose).
+type edge struct{ label, host string }
+
+// edges are the connector network endpoints the transport dials (listed in
+// the README under Network requirements).
+var edges = []edge{
+	{"edge-1", "region1.v2.argotunnel.com"},
+	{"edge-2", "region2.v2.argotunnel.com"},
 }
 
 const edgePort = "7844"
@@ -68,6 +73,19 @@ type Report struct {
 	DurationMS int64  `json:"duration_ms"`
 	Detail     string `json:"detail"`
 	Hint       string `json:"hint,omitempty"`
+	// Summary, when set, is Detail without endpoint host names or paths:
+	// what the default text output and the console show. JSON and
+	// "doctor --verbose" show Detail.
+	Summary string `json:"-"`
+}
+
+// Text is what a person sees: Detail when verbose (or when there is no
+// Summary), else Summary.
+func (r Report) Text(verbose bool) string {
+	if verbose || r.Summary == "" {
+		return r.Detail
+	}
+	return r.Summary
 }
 
 // Failed reports whether r is a failed check. A Report without Status (from
@@ -81,8 +99,11 @@ func (r Report) Failed() bool {
 
 // Options selects the checks.
 type Options struct {
-	// Cloudflared is the binary path ("" resolves like run does).
-	Cloudflared string
+	// Transport is the transport binary path ("" resolves like run does).
+	Transport string
+	// TransportSource is where the caller found Transport (a supervisor.Source*
+	// value), shown in the check's summary; "" resolves Transport again.
+	TransportSource string
 	// ControlPlane is the control plane base URL; "" skips its checks.
 	ControlPlane string
 	// ConnectorID is the enrolled connector, compared with the bridge
@@ -109,7 +130,7 @@ type Options struct {
 	// status.token and console.token, and, with a bridge config, the bind
 	// password file.
 	StatePath string
-	// SkipEgress skips the cloudflared and port-7844 checks (tests).
+	// SkipEgress skips the transport and port-7844 checks (tests).
 	SkipEgress bool
 	// HTTPClient overrides the control plane and JWKS client (tests). Nil
 	// uses the agent's proxy-aware client.
@@ -125,17 +146,17 @@ func Run(ctx context.Context, opts Options) []Report {
 	}
 	var reports []Report
 	if !opts.SkipEgress {
-		// 1. Transport binary present and new enough for Workers VPC (>= 2025.7.0).
-		reports = append(reports, timed(func() Report { return checkTransport(opts.Cloudflared) }))
-		// 2. TCP 7844 egress to both edge regions (HTTP/2 fallback transport).
-		for _, host := range edgeHosts {
-			reports = append(reports, timed(func() Report { return checkTCP(host) }))
+		// 1. Transport binary present and new enough (MinTransportVersion).
+		reports = append(reports, timed(func() Report { return checkTransport(ctx, opts.Transport, opts.TransportSource) }))
+		// 2. TCP 7844 egress to both endpoints (HTTP/2 fallback).
+		for _, e := range edges {
+			reports = append(reports, timed(func() Report { return checkTCP(e) }))
 		}
 		// 3. UDP 7844 reachability. A UDP "connect" cannot confirm delivery, so this
 		//    check validates the socket can be created and DNS resolves; QUIC itself
-		//    is verified by cloudflared at run time. Reported as advisory.
-		for _, host := range edgeHosts {
-			reports = append(reports, timed(func() Report { return checkUDPAdvisory(host) }))
+		//    is verified by the transport at run time. Reported as advisory.
+		for _, e := range edges {
+			reports = append(reports, timed(func() Report { return checkUDPAdvisory(e) }))
 		}
 	}
 	reports = append(reports, controlPlaneChecks(ctx, opts)...)
@@ -213,36 +234,64 @@ func skipped(name, why string) Report {
 	return finish(Report{Name: name, Status: StatusSkipped, Detail: why})
 }
 
-func checkTransport(path string) Report {
-	if path == "" {
-		path = os.Getenv("VERIFYX_CLOUDFLARED")
+// transportBinary resolves the transport the way run does and says where
+// it came from, in words for people.
+func transportBinary(path, source string) (supervisor.Binary, string) {
+	b := supervisor.Binary{Path: path, Source: source}
+	if source == "" || path == "" {
+		b = supervisor.Resolve(path, "")
 	}
-	if path == "" {
-		// Bundled name first, system cloudflared as source-build fallback.
-		if _, err := exec.LookPath("verifyx-transport"); err == nil {
-			path = "verifyx-transport"
-		} else {
-			path = "cloudflared"
-		}
+	switch b.Source {
+	case supervisor.SourceFlag:
+		return b, "from --transport"
+	case supervisor.SourceEnvironment:
+		return b, "from " + supervisor.EnvTransport
+	case supervisor.SourceBundled:
+		return b, "bundled beside verifyx-agentd"
+	case supervisor.SourceLegacy:
+		return b, "from a deprecated setting"
+	default:
+		return b, "found on PATH"
 	}
-	out, err := exec.Command(path, "--version").Output()
-	if err != nil {
-		return Report{Name: "connector transport", OK: false,
-			Detail: fmt.Sprintf("binary %q not runnable: %v", path, err),
-			Hint:   "install cloudflared 2025.7.0 or later, or pass --cloudflared / VERIFYX_CLOUDFLARED"}
-	}
-	version := strings.TrimSpace(string(out))
-	// Transport --version prints e.g. "cloudflared version 2025.7.0 (built ...)"
-	ok := versionAtLeast(version, "2025.7.0")
-	detail := version
-	if !ok {
-		detail += " — Workers VPC requires transport >= 2025.7.0"
-	}
-	return Report{Name: "connector transport", OK: ok, Detail: detail, Hint: "upgrade cloudflared to 2025.7.0 or later"}
 }
 
-// versionAtLeast reports whether the first x.y.z version found in `have`
-// (e.g. "cloudflared version 2025.7.0 (built 2025-07-01)") is >= `want`.
+// checkTransport runs the transport's --version and reports only the
+// parsed x.y.z version, never the raw line. The binary's path is in Detail
+// (JSON and --verbose) only.
+func checkTransport(ctx context.Context, path, source string) Report {
+	const name = "transport"
+	b, where := transportBinary(path, source)
+	v, err := supervisor.Version(ctx, b.Path)
+	if err != nil {
+		summary := "the connector transport (verifyx-transport) was not found beside verifyx-agentd or on PATH"
+		if b.Source != supervisor.SourceFallback && b.Source != supervisor.SourcePath {
+			summary = "the connector transport " + where + " is not runnable"
+		}
+		// err is "<ErrTransportNotRunnable> (<short kind>)": keep the kind.
+		detail := summary + strings.TrimPrefix(err.Error(), supervisor.ErrTransportNotRunnable.Error())
+		if b.Source != supervisor.SourceFallback {
+			detail += "; path " + b.Path
+		}
+		return Report{Name: name, Status: StatusFail, Detail: detail, Summary: summary,
+			Hint: "reinstall verifyx-agentd from its release archive, which ships verifyx-transport beside it, or pass --transport / " + supervisor.EnvTransport}
+	}
+	summary := "version " + v + " (" + where + ")"
+	r := Report{Name: name, Status: StatusOK, Detail: summary + "; path " + b.Path, Summary: summary}
+	if !versionAtLeast(v, MinTransportVersion) {
+		r.Status = StatusFail
+		r.Summary += "; the connector network requires " + MinTransportVersion + " or later"
+		r.Detail = r.Summary + "; path " + b.Path
+		r.Hint = "install the current verifyx-agentd release archive, which ships a supported transport"
+	}
+	return r
+}
+
+// MinTransportVersion is the oldest transport the connector network
+// accepts (QUIC over UDP 7844).
+const MinTransportVersion = "2025.7.0"
+
+// versionAtLeast reports whether the first x.y.z version found in have is
+// >= want.
 func versionAtLeast(have, want string) bool {
 	var wa, wb, wc int
 	if _, err := fmt.Sscanf(want, "%d.%d.%d", &wa, &wb, &wc); err != nil {
@@ -264,27 +313,33 @@ func versionAtLeast(have, want string) bool {
 	return false
 }
 
-func checkTCP(host string) Report {
-	addr := net.JoinHostPort(host, edgePort)
+// neutral replaces the endpoint's host name with its label, for the
+// default text output.
+func (e edge) neutral(s string) string { return strings.ReplaceAll(s, e.host, e.label) }
+
+func checkTCP(e edge) Report {
+	name := "tunnel_tcp:" + e.label
+	addr := net.JoinHostPort(e.host, edgePort)
 	conn, err := net.DialTimeout("tcp", addr, 5*time.Second)
 	if err != nil {
-		return Report{Name: "tcp_7844:" + host, OK: false, Detail: err.Error(),
-			Hint: "allow outbound TCP 7844 to Cloudflare"}
+		return Report{Name: name, OK: false, Detail: addr + ": " + err.Error(), Summary: e.neutral(err.Error()),
+			Hint: "allow outbound TCP 7844 to the connector network endpoints (README, Network requirements)"}
 	}
 	_ = conn.Close()
-	return Report{Name: "tcp_7844:" + host, OK: true, Detail: "reachable"}
+	return Report{Name: name, OK: true, Detail: "reachable: " + addr, Summary: "reachable"}
 }
 
-func checkUDPAdvisory(host string) Report {
-	addr := net.JoinHostPort(host, edgePort)
+func checkUDPAdvisory(e edge) Report {
+	name := "tunnel_udp:" + e.label
+	addr := net.JoinHostPort(e.host, edgePort)
 	conn, err := net.DialTimeout("udp", addr, 3*time.Second)
 	if err != nil {
-		return Report{Name: "udp_7844:" + host, OK: false, Detail: err.Error(),
-			Hint: "allow outbound UDP 7844 to Cloudflare (QUIC is required)"}
+		return Report{Name: name, OK: false, Detail: addr + ": " + err.Error(), Summary: e.neutral(err.Error()),
+			Hint: "allow outbound UDP 7844 to the connector network endpoints (QUIC is required; README, Network requirements)"}
 	}
 	_ = conn.Close()
-	return Report{Name: "udp_7844:" + host, OK: true,
-		Detail: "socket ok (QUIC delivery verified by cloudflared at run time)"}
+	const ok = "socket ok (QUIC delivery is verified by the transport at run time)"
+	return Report{Name: name, OK: true, Detail: ok + ": " + addr, Summary: ok}
 }
 
 // httpClient is opts.HTTPClient or the agent's client, never following

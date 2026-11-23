@@ -51,6 +51,12 @@ func fakeCloudflared() {
 	}
 	raw, _ := json.Marshal(rec)
 	_ = os.WriteFile(os.Getenv("TUNNEL_TEST_OUT"), raw, 0o600)
+	if os.Getenv("TUNNEL_TEST_PRINT") == "1" {
+		for _, l := range fakeTransportOutput(rec.Token) {
+			_, _ = os.Stderr.WriteString(l + "\n")
+		}
+		_, _ = os.Stdout.WriteString("plain stdout line without newline")
+	}
 	os.Exit(3)
 }
 
@@ -82,7 +88,7 @@ func TestRunPinsMetricsToLoopbackAndReportsTransitions(t *testing.T) {
 	t.Setenv("VERIFYX_TEST_SECRET", "must-not-reach-the-child")
 
 	rec := &recorder{}
-	sup, err := New(Config{Cloudflared: exe, TunnelToken: "tok-123", Reporter: rec})
+	sup, err := New(Config{Transport: exe, TunnelToken: "tok-123", Reporter: rec})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -125,7 +131,7 @@ func TestRunPinsMetricsToLoopbackAndReportsTransitions(t *testing.T) {
 	if err := json.Unmarshal(raw, &got); err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"verifyx-transport", "tunnel", "--metrics", addr, "run"}
+	want := []string{"verifyx-transport", "tunnel", "--no-autoupdate", "--output", "json", "--metrics", addr, "run"}
 	if !slices.Equal(got.Args, want) {
 		t.Fatalf("argv = %v, want %v", got.Args, want)
 	}
@@ -158,7 +164,7 @@ func TestNewValidatesMetricsAddress(t *testing.T) {
 
 func TestTransportArgsNeverCarryTheToken(t *testing.T) {
 	args := transportArgs("127.0.0.1:1")
-	if !slices.Equal(args, []string{"verifyx-transport", "tunnel", "--metrics", "127.0.0.1:1", "run"}) {
+	if !slices.Equal(args, []string{"verifyx-transport", "tunnel", "--no-autoupdate", "--output", "json", "--metrics", "127.0.0.1:1", "run"}) {
 		t.Fatalf("args = %v", args)
 	}
 }
@@ -186,7 +192,7 @@ func TestSupervisorTicksWhileWaitingAndBackingOff(t *testing.T) {
 	t.Setenv("TUNNEL_TEST_SLEEP", "1")
 	var mu sync.Mutex
 	ticks := 0
-	s, err := New(Config{Cloudflared: os.Args[0], TunnelToken: "t", OnTick: func() {
+	s, err := New(Config{Transport: os.Args[0], TunnelToken: "t", OnTick: func() {
 		mu.Lock()
 		ticks++
 		mu.Unlock()

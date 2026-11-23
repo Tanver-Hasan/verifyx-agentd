@@ -81,6 +81,17 @@ func (c *Client) Events(ctx context.Context) ([]status.Event, error) {
 	return doc.Events, nil
 }
 
+// TransportDebugLines fetches /debug/transport.
+func (c *Client) TransportDebugLines(ctx context.Context) ([]string, error) {
+	var doc struct {
+		Lines []string `json:"lines"`
+	}
+	if err := c.get(ctx, PathTransportDebug, &doc); err != nil {
+		return nil, err
+	}
+	return doc.Lines, nil
+}
+
 // StatusError is a non-200 answer from the listener.
 type StatusError struct{ Code int }
 

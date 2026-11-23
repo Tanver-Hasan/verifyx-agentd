@@ -16,16 +16,16 @@ var explanations = map[string]Explanation{
 		Action:  "Restart the agent. If it stops again, read the agent log for agentd_tunnel_exited events.",
 	},
 	ReasonTunnelNotRunning: {
-		Summary: "cloudflared is starting or restarting after it exited.",
+		Summary: "The connector transport is starting, or restarting after it exited.",
 		Action:  "Wait a minute. If it keeps restarting, run doctor and read the last exit reason on the tunnel line.",
 	},
 	ReasonTunnelNotReady: {
-		Summary: "cloudflared is running but has no connection to the Cloudflare edge.",
-		Action:  "Run doctor and allow outbound TCP and UDP 7844 to Cloudflare; QUIC must not be blocked.",
+		Summary: "The connector transport is running but has no connection to the VerifyX connector network.",
+		Action:  "Run doctor and allow outbound TCP and UDP 7844 to the connector network endpoints listed in the README; QUIC must not be blocked.",
 	},
 	ReasonTunnelReadinessUnknown: {
-		Summary: "The agent could not read cloudflared's readiness endpoint, so it cannot tell whether the tunnel is connected.",
-		Action:  "Check that cloudflared is 2025.7.0 or later and that nothing else uses its metrics port.",
+		Summary: "The agent could not read the connector transport's readiness endpoint, so it cannot tell whether the tunnel is connected.",
+		Action:  "Run doctor to check the connector transport (verifyx-transport, shipped beside the agent) and make sure nothing else uses its metrics port.",
 	},
 	ReasonHeartbeatFailing: {
 		Summary: "Heartbeats to the VerifyX control plane are failing, so the console may show this connector as offline.",

@@ -53,8 +53,8 @@ func Build(s status.Snapshot) *heartbeat.Health {
 	h.Arch = heartbeat.Printable(s.Agent.Arch, MaxShortString)
 
 	t := &heartbeat.TunnelHealth{
-		Connections:        clampInt(s.Tunnel.Connections, MaxConnections),
-		CloudflaredVersion: heartbeat.Printable(s.Tunnel.CloudflaredVersion, MaxShortString),
+		Connections:      clampInt(s.Tunnel.Connections, MaxConnections),
+		TransportVersion: heartbeat.Printable(s.Tunnel.TransportVersion, MaxShortString),
 	}
 	if s.Tunnel.Ready != nil {
 		ready := *s.Tunnel.Ready

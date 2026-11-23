@@ -1,5 +1,5 @@
 {{define "content"}}{{with .Body}}
-<p>Runs the same checks as <code>verifyx-agentd doctor</code>{{if .Bridge}}, including the directory bridge checks{{end}}: outbound access to Cloudflare, the cloudflared version, HTTPS to the control plane, the clock, and proxy use. It takes up to a minute and a half. Results are kept for this session only.</p>
+<p>Runs the same checks as <code>verifyx-agentd doctor</code>{{if .Bridge}}, including the directory bridge checks{{end}}: outbound access to the connector network, the connector transport version, HTTPS to the control plane, the clock, and proxy use. It takes up to a minute and a half. Results are kept for this session only.</p>
 {{if .Running}}<p class="notice bad" role="status">A check run is in progress.</p>
 {{end}}<form method="post" action="/checks/run">
 <input type="hidden" name="csrf" value="{{$.CSRF}}">
@@ -14,7 +14,7 @@
 <th scope="row">{{.Name}}</th>
 <td><span class="badge {{stateClass .Status}}"><span aria-hidden="true">{{stateSymbol .Status}}</span> {{.Status}}</span></td>
 <td>{{ms .DurationMS}}</td>
-<td>{{.Detail}}</td>
+<td>{{.Text false}}</td>
 <td>{{.Hint}}</td>
 </tr>
 {{end}}</tbody>

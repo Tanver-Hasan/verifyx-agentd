@@ -13,6 +13,9 @@
 //	              {"state": ..., "reasons": [...]}. No auth.
 //	GET /status   the full status.Snapshot. Requires the bearer token.
 //	GET /events   {"events": [...]}: the event ring. Requires the token.
+//	GET /debug/transport  {"lines": [...]}: the connector transport's raw
+//	              output, kept only when the agent runs at the debug log level
+//	              (status.Registry.TransportDebugLines). Requires the token.
 //
 // The token is 256 random bits generated at every start and written with
 // the listener address to status.token beside the state file (mode 0600;
@@ -53,10 +56,11 @@ const (
 	DefaultListen = "127.0.0.1:7393"
 	TokenFileName = "status.token"
 
-	PathHealthz = "/healthz"
-	PathReadyz  = "/readyz"
-	PathStatus  = "/status"
-	PathEvents  = "/events"
+	PathHealthz        = "/healthz"
+	PathReadyz         = "/readyz"
+	PathStatus         = "/status"
+	PathEvents         = "/events"
+	PathTransportDebug = "/debug/transport"
 
 	shutdownTimeout = 5 * time.Second
 )
@@ -65,6 +69,12 @@ const (
 type Source interface {
 	Snapshot() status.Snapshot
 	Events() []status.Event
+}
+
+// TransportDebug is implemented by a Source (*status.Registry) that keeps
+// the transport's raw output at the debug log level.
+type TransportDebug interface {
+	TransportDebugLines() []string
 }
 
 // Liveness is implemented by a Source (*status.Registry) that tracks its
@@ -220,6 +230,16 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		} else {
 			s.deny(w)
 		}
+	case PathTransportDebug:
+		if !s.authorized(r) {
+			s.deny(w)
+			return
+		}
+		lines := []string{}
+		if d, ok := s.src.(TransportDebug); ok {
+			lines = append(lines, d.TransportDebugLines()...)
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"lines": lines})
 	default:
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not_found"})
 	}

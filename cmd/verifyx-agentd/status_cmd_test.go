@@ -165,7 +165,7 @@ func TestStatusTextShowsEveryDependency(t *testing.T) {
 	reg.TunnelState(status.TunnelRunning, "", "127.0.0.1:20241")
 	ready := true
 	reg.TunnelReadiness(&ready, 4, "")
-	reg.SetCloudflaredVersion("2026.6.0")
+	reg.SetTransportVersion("2026.6.0")
 	reg.HeartbeatResult(0, "connect_failed")
 	reg.RouteSync("")
 	reg.RouteStateChanged(status.RouteState{Count: 2, CountByKind: map[string]int{"agent": 1, "first_party": 1}})
@@ -177,7 +177,7 @@ func TestStatusTextShowsEveryDependency(t *testing.T) {
 	text := out.String()
 	for _, want := range []string{
 		"overall       degraded    heartbeat_failing, ldap_unreachable",
-		"tunnel        ok          running, ready, 4 connection(s), 0 restart(s), cloudflared 2026.6.0",
+		"tunnel        ok          running, ready, 4 connection(s), 0 restart(s), transport 2026.6.0",
 		"heartbeat     attention   1 consecutive failure(s), last error connect_failed, last success never, health report unknown",
 		"routes        ok          2 route(s) (agent 1, first_party 1)",
 		"bridge        attention   127.0.0.1:7391, ldaps dc1, ldap unreachable",
@@ -210,7 +210,7 @@ func TestDoctorTextShowsWarnSkipAndHints(t *testing.T) {
 		{Name: "control_plane_https", Status: doctor.StatusOK, OK: true, Detail: "HTTP 404"},
 	}
 	var out bytes.Buffer
-	if err := writeDoctorReport(&out, reports, false); err != nil {
+	if err := writeDoctorReport(&out, reports, false, false); err != nil {
 		t.Fatalf("warnings must not fail doctor: %v", err)
 	}
 	text := out.String()
@@ -221,7 +221,7 @@ func TestDoctorTextShowsWarnSkipAndHints(t *testing.T) {
 	}
 	out.Reset()
 	reports = append(reports, doctor.Report{Name: "ldap_tls", Status: doctor.StatusFail, Detail: "x509"})
-	if err := writeDoctorReport(&out, reports, true); !errors.Is(err, errDoctorFailed) {
+	if err := writeDoctorReport(&out, reports, true, false); !errors.Is(err, errDoctorFailed) {
 		t.Fatalf("fail not reported: %v", err)
 	}
 	var doc struct {
