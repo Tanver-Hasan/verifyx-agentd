@@ -684,7 +684,7 @@ func TestBundleDownloadIsPostAndHasNoSecrets(t *testing.T) {
 	h = newHarness(t, options{writeBundle: func(ctx context.Context, w io.Writer) error {
 		h.bundles.Add(1)
 		return bundle.Write(ctx, w, bundle.Options{Version: "1.2.3", StatePath: statePath, BridgeConfig: bridgePath,
-			Cloudflared: filepath.Join(dir, "none"), Source: h.reg, Doctor: doctor.Options{SkipEgress: true}})
+			Transport: filepath.Join(dir, "none"), Source: h.reg, Doctor: doctor.Options{SkipEgress: true}})
 	}})
 	h.reg.Ring().Add(status.Event{Event: "agentd_careless", Fields: map[string]any{"token": fakeTunnel, "reason": "kept"}})
 	csrf := h.login()

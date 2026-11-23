@@ -19,6 +19,12 @@
 // protects against, so a key fetched over it could be substituted. A
 // control plane that does not know the member ignores it.
 //
+// health.tunnel carries {"ready", "connections", "cloudflared_version"}.
+// The last is the connector transport's x.y.z version under the name the
+// control plane's schema uses today; it goes from agent to service only and
+// is never shown to the customer. Renaming it needs the control plane to
+// accept the new name first.
+//
 // The response is 200 {"ok": true, "health": "stored" | "rejected" | "absent"}
 // (400 only for an invalid version). "rejected" means the heartbeat counted
 // and only the health report was dropped. An older control plane answers 200
@@ -77,9 +83,12 @@ type Health struct {
 
 // TunnelHealth is health.tunnel. Ready is omitted when unknown.
 type TunnelHealth struct {
-	Ready              *bool  `json:"ready,omitempty"`
-	Connections        int    `json:"connections"`
-	CloudflaredVersion string `json:"cloudflared_version,omitempty"`
+	Ready       *bool `json:"ready,omitempty"`
+	Connections int   `json:"connections"`
+	// TransportVersion is the connector transport's x.y.z version. Its wire
+	// name is the control plane's current schema name and must not change
+	// until the control plane accepts a new one (see the package comment).
+	TransportVersion string `json:"cloudflared_version,omitempty"`
 }
 
 // RouteHealth is health.routes.

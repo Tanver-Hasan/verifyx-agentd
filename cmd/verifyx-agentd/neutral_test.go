@@ -1,0 +1,304 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"io"
+	"io/fs"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/Tanver-Hasan/verifyx-agentd/internal/bundle"
+	"github.com/Tanver-Hasan/verifyx-agentd/internal/config"
+	"github.com/Tanver-Hasan/verifyx-agentd/internal/doctor"
+	"github.com/Tanver-Hasan/verifyx-agentd/internal/status"
+)
+
+// upstreamName matches the upstream project's and company's name in any
+// case. No default, customer-facing output may contain it. Allowed
+// elsewhere: THIRD_PARTY_NOTICES, third_party/ (the upstream licence and
+// pinned checksums), the build files (Dockerfile, .github/), AGENTS.md's
+// contributor note and Go source identifiers.
+var upstreamName = regexp.MustCompile(`(?i)cloudflare`)
+
+func assertNeutral(t *testing.T, where, text string) {
+	t.Helper()
+	if loc := upstreamName.FindStringIndex(text); loc != nil {
+		start := max(loc[0]-60, 0)
+		end := min(loc[1]+60, len(text))
+		t.Errorf("%s names the upstream project: ...%s...", where, text[start:end])
+	}
+}
+
+// captureStderr runs f with os.Stderr redirected and returns what it wrote.
+func captureStderr(t *testing.T, f func()) string {
+	t.Helper()
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	orig := os.Stderr
+	os.Stderr = w
+	done := make(chan []byte)
+	go func() {
+		b, _ := io.ReadAll(r)
+		done <- b
+	}()
+	func() {
+		defer func() { os.Stderr = orig }()
+		f()
+	}()
+	_ = w.Close()
+	return string(<-done)
+}
+
+func TestNoUpstreamNameInHelp(t *testing.T) {
+	assertNeutral(t, "usage", usageText)
+	var out bytes.Buffer
+	commands := map[string]func(){
+		"enroll":           func() { _ = cmdEnroll([]string{"-help"}) },
+		"run":              func() { _ = cmdRun([]string{"-help"}) },
+		"status":           func() { _ = cmdStatus([]string{"-help"}, &out) },
+		"doctor":           func() { _ = cmdDoctor([]string{"-help"}) },
+		"bundle":           func() { _ = cmdBundle([]string{"-help"}) },
+		"console url":      func() { _ = cmdConsole([]string{"url", "-help"}, &out) },
+		"routes":           func() { _ = cmdRoutes([]string{"-help"}, &out) },
+		"events":           func() { _ = cmdEvents([]string{"-help"}, &out) },
+		"directory test":   func() { _ = cmdDirectory([]string{"test", "-help"}, &out) },
+		"directory lookup": func() { _ = cmdDirectory([]string{"lookup", "-help"}, &out) },
+		"directory verify": func() { _ = cmdDirectory([]string{"verify", "-help"}, &out) },
+		"bridge key show":  func() { _ = cmdBridge([]string{"key", "show", "-help"}, &out) },
+		"bridge key rotate": func() {
+			_ = cmdBridge([]string{"key", "rotate", "-help"}, &out)
+		},
+		"config show": func() { _ = cmdConfig([]string{"show", "-help"}, &out) },
+	}
+	for name, run := range commands {
+		help := captureStderr(t, run) + out.String()
+		out.Reset()
+		if !strings.Contains(help, "Usage of") {
+			t.Errorf("%s: no help printed: %q", name, help)
+		}
+		assertNeutral(t, name+" -help", help)
+		for _, hidden := range []string{"-token-file", "-token ", "-" + legacyTransportFlag} {
+			if strings.Contains(help, hidden) {
+				t.Errorf("%s -help lists the hidden alias %q", name, hidden)
+			}
+		}
+	}
+}
+
+func TestNoUpstreamNameInStatusOutput(t *testing.T) {
+	reg := status.New(status.Config{Version: "1.0.0", ConnectorID: "conn_abc", ControlPlane: "https://cp.example"})
+	reg.SetTransportVersion("2026.11.1")
+	snap := reg.Snapshot()
+	every := []string{status.ReasonTunnelStopped, status.ReasonTunnelNotRunning, status.ReasonTunnelNotReady,
+		status.ReasonTunnelReadinessUnknown, status.ReasonHeartbeatFailing, status.ReasonRoutesFailClosed,
+		status.ReasonLDAPUnreachable, status.ReasonJWKSUnavailable, status.ReasonClockSkew}
+	snap.Overall.Reasons = every
+	var text bytes.Buffer
+	writeStatusText(&text, &snap, time.Now())
+	assertNeutral(t, "status text", text.String())
+	for _, code := range every {
+		e := status.Explain(code)
+		assertNeutral(t, "explanation "+code, e.Summary+" "+e.Action)
+	}
+	raw, err := json.Marshal(snap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertNeutral(t, "status --json", string(raw))
+	if !strings.Contains(string(raw), `"transport_version":"2026.11.1"`) {
+		t.Errorf("status --json lacks transport_version: %s", raw)
+	}
+}
+
+func TestNoUpstreamNameInConsoleTemplatesBundleOrDocs(t *testing.T) {
+	root := filepath.Join("..", "..")
+	err := filepath.WalkDir(filepath.Join(root, "internal", "console", "templates"), func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		b, err := os.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		assertNeutral(t, p, string(b))
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertNeutral(t, "bundle debug header", bundle.DebugSectionHeader)
+	assertNeutral(t, "bundle environment names", strings.Join(bundle.KnownEnv, " "))
+	for _, doc := range []string{"README.md", "SECURITY.md", "THREAT-MODEL.md"} {
+		b, err := os.ReadFile(filepath.Join(root, doc))
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertNeutral(t, doc, string(b))
+	}
+	// AGENTS.md may name the upstream project only in its contributor note.
+	b, err := os.ReadFile(filepath.Join(root, "AGENTS.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const note = "## Implementation note for contributors"
+	before, after, ok := strings.Cut(string(b), note)
+	if !ok {
+		t.Fatal("AGENTS.md has no contributor note section")
+	}
+	if i := strings.Index(after, "\n## "); i >= 0 {
+		before += after[i:]
+	}
+	assertNeutral(t, "AGENTS.md outside the contributor note", before)
+}
+
+func TestDeprecationNotesNameNoUpstreamProject(t *testing.T) {
+	var buf bytes.Buffer
+	orig := deprecationOut
+	deprecationOut = &buf
+	t.Cleanup(func() { deprecationOut = orig })
+	deprecationNotes.Clear()
+	t.Cleanup(deprecationNotes.Clear)
+	t.Setenv("VERIFYX_CLOUDFLARED", filepath.Join(t.TempDir(), "x"))
+	fs := newTestFlagSet()
+	resolve := transportFlags(fs, "x")
+	if err := fs.Parse([]string{"-" + legacyTransportFlag, "/opt/x"}); err != nil {
+		t.Fatal(err)
+	}
+	resolve()
+	resolve() // once per process
+	got := buf.String()
+	if strings.Count(got, "\n") != 2 || !strings.Contains(got, "--transport") || !strings.Contains(got, "VERIFYX_TRANSPORT") {
+		t.Fatalf("notes = %q", got)
+	}
+	assertNeutral(t, "deprecation notes", got)
+}
+
+// enrollServer answers the enroll call with body and records the request.
+func enrollServer(t *testing.T, body string) (*httptest.Server, *[]byte) {
+	t.Helper()
+	var got []byte
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got, _ = io.ReadAll(r.Body)
+		_, _ = io.WriteString(w, body)
+	}))
+	t.Cleanup(srv.Close)
+	return srv, &got
+}
+
+const (
+	enrollCode   = "vxe_0123456789abcdef0123456789abcdef"
+	legacyEnroll = "eyJhIjoiRkFLRS1MRUdBQ1ktMDAwMSJ9"
+)
+
+// runEnroll enrolls entered against a control plane answering body. path is
+// the state file, which exists only on success.
+func runEnroll(t *testing.T, entered, body string) (state *config.State, path, out, logs string, err error) {
+	t.Helper()
+	srv, _ := enrollServer(t, body)
+	path = filepath.Join(t.TempDir(), "state.json")
+	var stdout, logBuf bytes.Buffer
+	orig := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() { slog.SetDefault(orig) })
+	stderr := captureStderr(t, func() {
+		err = enrollAndSave(context.Background(), srv.URL, entered, path, &stdout)
+	})
+	if err == nil {
+		state, err = config.Load(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	return state, path, stdout.String() + stderr, logBuf.String(), err
+}
+
+func assertNoSecrets(t *testing.T, text string) {
+	t.Helper()
+	for _, secret := range []string{enrollCode, legacyEnroll, "FAKE-TRANSPORT-0001", "FAKE-AGENT-0001"} {
+		if strings.Contains(text, secret) {
+			t.Fatalf("output, log or error contains a secret: %q", text)
+		}
+	}
+}
+
+func TestEnrollStoresTheTransportTokenNotTheCode(t *testing.T) {
+	st, _, out, logs, err := runEnroll(t, enrollCode, `{"connector_id":"conn_1","agent_token":"FAKE-AGENT-0001","transport_token":"FAKE-TRANSPORT-0001"}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.TunnelToken != "FAKE-TRANSPORT-0001" || st.AgentToken != "FAKE-AGENT-0001" {
+		t.Fatal("state does not hold the issued credentials")
+	}
+	assertNoSecrets(t, out+logs)
+	if !strings.Contains(out, "enrolled connector conn_1") {
+		t.Fatalf("out = %q", out)
+	}
+}
+
+func TestEnrollLegacyValueIsStoredAsBefore(t *testing.T) {
+	st, _, out, logs, err := runEnroll(t, legacyEnroll, `{"connector_id":"conn_1","agent_token":"FAKE-AGENT-0001"}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.TunnelToken != legacyEnroll {
+		t.Fatal("legacy value not stored as the transport credential")
+	}
+	assertNoSecrets(t, out+logs)
+}
+
+func TestEnrollCodeWithoutTransportTokenWritesNothing(t *testing.T) {
+	_, path, out, logs, err := runEnroll(t, enrollCode, `{"connector_id":"conn_1","agent_token":"FAKE-AGENT-0001"}`)
+	if err == nil {
+		t.Fatal("an enrollment code without a transport credential was accepted")
+	}
+	if _, statErr := os.Stat(path); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatal("a state file was written")
+	}
+	assertNoSecrets(t, out+logs+err.Error())
+	assertNeutral(t, "enroll error", err.Error())
+}
+
+func TestEnrollRefusesAnInvalidTransportToken(t *testing.T) {
+	_, path, out, logs, err := runEnroll(t, enrollCode, `{"connector_id":"conn_1","agent_token":"FAKE-AGENT-0001","transport_token":""}`)
+	if err == nil {
+		t.Fatal("an empty transport_token was accepted")
+	}
+	if _, statErr := os.Stat(path); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatal("a state file was written")
+	}
+	assertNoSecrets(t, out+logs+err.Error())
+}
+
+func newTestFlagSet() *flag.FlagSet {
+	fs := flag.NewFlagSet("test", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	return fs
+}
+
+func TestDoctorTextHidesHostsUnlessVerbose(t *testing.T) {
+	reports := []doctor.Report{{Name: "tunnel_tcp:edge-1", OK: true, Status: doctor.StatusOK,
+		Detail: "reachable: region1.example.net:7844", Summary: "reachable"}}
+	var plain, verbose bytes.Buffer
+	if err := writeDoctorReport(&plain, reports, false, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeDoctorReport(&verbose, reports, false, true); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(plain.String(), "region1") || !strings.Contains(verbose.String(), "region1.example.net:7844") {
+		t.Fatalf("plain %q verbose %q", plain.String(), verbose.String())
+	}
+}

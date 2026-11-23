@@ -171,7 +171,7 @@ func readySnapshot() status.Snapshot {
 	return status.Snapshot{
 		Agent:        status.Agent{OS: "linux", Arch: "amd64", UptimeSeconds: 3600, ConnectorID: "conn_secret_id", ControlPlaneHost: "api.example", StatePath: "/state/state.json"},
 		ControlPlane: status.ControlPlane{LastErrorKind: "dns", ConsecutiveFailures: 0},
-		Tunnel:       status.Tunnel{State: status.TunnelRunning, Ready: ptr(true), Connections: 4, CloudflaredVersion: "2025.11.1", MetricsAddress: "127.0.0.1:20241", LastExitReason: "exit_code_1"},
+		Tunnel:       status.Tunnel{State: status.TunnelRunning, Ready: ptr(true), Connections: 4, TransportVersion: "2025.11.1", MetricsAddress: "127.0.0.1:20241", LastExitReason: "exit_code_1"},
 		Routes:       status.Routes{Count: 2, CountByKind: map[string]int{"agent": 1, "first_party": 1}},
 		Bridge:       status.Bridge{Enabled: true, Listen: "127.0.0.1:7391", LDAPServerName: "dc1.corp.example", LDAPTLSMode: "ldaps", LDAPReachable: ptr(true), OpenCursors: 1, Requests: status.Requests{Denied: 5, DeniedByReason: map[string]uint64{"bad_aud": 5}}},
 	}
@@ -290,7 +290,7 @@ func TestBuildCases(t *testing.T) {
 		{"strings sanitised and truncated", func(s *status.Snapshot) {
 			s.Agent.OS = "lin\x00ux\n" + strings.Repeat("x", 100)
 			s.Agent.Arch = "ärm64"
-			s.Tunnel.CloudflaredVersion = "2025.11.1 ‮\x7f" + strings.Repeat("9", 50)
+			s.Tunnel.TransportVersion = "2025.11.1 ‮\x7f" + strings.Repeat("9", 50)
 		}, func(t *testing.T, h map[string]any) {
 			if os := h["os"].(string); len(os) != 32 || !strings.HasPrefix(os, "lin?ux?") {
 				t.Fatalf("os %q", os)
@@ -379,7 +379,7 @@ func TestRandomSnapshotsAlwaysMeetTheContract(t *testing.T) {
 		s := status.Snapshot{
 			Agent:        status.Agent{OS: str(), Arch: str(), UptimeSeconds: anyInt(), ConnectorID: str(), StatePath: str()},
 			ControlPlane: status.ControlPlane{ConsecutiveFailures: int(anyInt() % 100), LastErrorKind: str()},
-			Tunnel:       status.Tunnel{State: states[rng.IntN(len(states))], Ready: optBool(), Connections: int(anyInt()), CloudflaredVersion: str()},
+			Tunnel:       status.Tunnel{State: states[rng.IntN(len(states))], Ready: optBool(), Connections: int(anyInt()), TransportVersion: str()},
 			Routes:       status.Routes{Count: int(anyInt()), CountByKind: map[string]int{"agent": int(anyInt()), "first_party": int(anyInt())}, FailClosed: rng.IntN(2) == 0},
 			Bridge: status.Bridge{Enabled: rng.IntN(2) == 0, LDAPReachable: optBool(), LDAPTLSMode: str(), OpenCursors: int(anyInt()),
 				Requests: status.Requests{Denied: rng.Uint64()}, JWKS: status.JWKS{LastFetchOK: optBool()}},

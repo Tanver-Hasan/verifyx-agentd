@@ -50,7 +50,7 @@ The bridge holds a directory service account and will later carry user passwords
 - There is no cleartext mode: the config accepts ldaps:// or ldap:// with start_tls only, and rejects unknown fields. (`internal/bridge/config.go`)
 - TLS 1.2 or later with the customer CA bundle and hostname verification; there is no option to skip verification. With StartTLS the upgrade is the first operation and the connection is refused unless it reports an encrypted state before any bind. (`internal/bridge/ldapconn/ldapconn.go`)
 - An empty bind DN or bind password is rejected, and a rejected bind is never retried (a retry can lock the service account). (`internal/bridge/ldapconn/ldapconn.go`)
-- A bind password given through `bind_password_env` is removed from the process environment as soon as the config reads it, and cloudflared is started with an explicit allow-list of environment variables (system essentials, proxy settings, its own `TUNNEL_*` settings) rather than the agent's whole environment, so the tunnel process never sees the directory password or the agent credential. (`internal/bridge/config.go`, `internal/supervisor/supervisor.go`)
+- A bind password given through `bind_password_env` is removed from the process environment as soon as the config reads it, and the connector transport is started with an explicit allow-list of environment variables (system essentials, proxy settings, its own `TUNNEL_*` settings) rather than the agent's whole environment, so the tunnel process never sees the directory password or the agent credential. (`internal/bridge/config.go`, `internal/supervisor/supervisor.go`)
 
 ### Gaps
 
@@ -99,7 +99,7 @@ The status listener answers on a loopback port, and any local account (or a web 
 
 ### Gaps
 
-- An account that can read `status.token` can read the snapshot. That is by design, since such an account (SYSTEM, an administrator, or the agent's own account) can already read the tunnel token.
+- An account that can read `status.token` can read the snapshot. That is by design, since such an account (SYSTEM, an administrator, or the agent's own account) can already read the transport credential.
 - After a crash or hard kill, `status.token` stays until the next start replaces it. It is useless without a listener on its port, and a different process that took the port would not know the token.
 
 ### Tests
@@ -112,7 +112,7 @@ The status listener answers on a loopback port, and any local account (or a web 
 
 **Severity:** high · **Status:** mitigated
 
-Operators attach support bundles to tickets and email. A bundle that held the tunnel token, the agent credential, the bind password, the bind DN or a status token would hand them to anyone who reads the ticket.
+Operators attach support bundles to tickets and email. A bundle that held the transport credential, the agent credential, the bind password, the bind DN or a status token would hand them to anyone who reads the ticket.
 
 ### Controls
 
@@ -129,16 +129,18 @@ Operators attach support bundles to tickets and email. A bundle that held the tu
 - `internal/bundle/bundle_test.go` builds bundles from fixtures with recognisable fake secrets in every secret-bearing field, plus a careless log line, and asserts that none of them occurs in any decompressed entry or in the raw zip.
 - `internal/config/config_test.go`, `internal/bridge/report_test.go`
 
-## T7. cloudflared's metrics listener is exposed or spoofed
+## T7. The connector transport's metrics listener is exposed or spoofed, or the transport changes under the agent
 
 **Severity:** medium · **Status:** mitigated
 
-cloudflared's metrics listener serves `/metrics`, `/ready`, a config endpoint and `pprof` debug handlers. In a container its default address binds every interface. A listener reachable from the network leaks tunnel internals and profiling data. A readiness answer from a process other than cloudflared would make the agent report a broken tunnel as ready.
+The connector transport's metrics listener serves `/metrics`, `/ready`, a config endpoint and `pprof` debug handlers. In a container its default address binds every interface. A listener reachable from the network leaks tunnel internals and profiling data. A readiness answer from a process other than the transport would make the agent report a broken tunnel as ready. A transport that updates itself would run a binary the release never pinned or checked, and its raw output would reach the agent's logs unfiltered.
 
 ### Controls
 
 - The supervisor always passes `--metrics` with a loopback address: a free `127.0.0.1` port at each start, or an operator-set address that must be loopback. A port taken between choosing and binding costs one restart with a fresh port. The flag takes precedence over `TUNNEL_METRICS`. (`internal/supervisor/supervisor.go`)
 - The readiness poller reads only an IP-literal loopback address, uses no proxy, follows no redirects, caps the body, and treats anything it cannot parse as unknown (degraded), never ready. (`internal/tunnelhealth/tunnelhealth.go`)
+- The transport is started with `--no-autoupdate`, so it never replaces its own binary. The release pins one version and checks its SHA-256 against checked-in values before packaging it (`third_party/transport/`, `Dockerfile`, `.github/workflows/release.yml`). (`internal/supervisor/supervisor.go`)
+- The transport's output is never passed through. The agent reads it line by line and logs neutral events (`agentd_transport_connected`, `agentd_transport_disconnected`, `agentd_transport_log` with scrubbed text); the credential is masked in every line; raw lines are logged and kept (300 lines, for the bundle's separate `debug/` section and the token-protected `/debug/transport`) only with `--log-level debug`. (`internal/supervisor/output.go`, `internal/status/debuglines.go`)
 
 ### Gaps
 
@@ -148,16 +150,17 @@ cloudflared's metrics listener serves `/metrics`, `/ready`, a config endpoint an
 
 - `internal/supervisor/run_test.go`
 - `internal/tunnelhealth/tunnelhealth_test.go`
+- `internal/supervisor/output_test.go`
 ## T8. The local admin console is used to read secrets, drive the directory, or change the agent
 
 **Severity:** high · **Status:** mitigated
 
-The console runs in the same process as the directory service account and the tunnel token. Comparable local consoles have been unauthenticated on loopback and leaked a bind password, let a configuration edit become code execution on restart, accepted cross-site form posts, exposed an export as a GET with side effects, been reachable from web pages by DNS rebinding, and written secrets to logs. Loopback alone is not authentication: any local account, and any web page through a local browser, can reach a loopback port.
+The console runs in the same process as the directory service account and the transport credential. Comparable local consoles have been unauthenticated on loopback and leaked a bind password, let a configuration edit become code execution on restart, accepted cross-site form posts, exposed an export as a GET with side effects, been reachable from web pages by DNS rebinding, and written secrets to logs. Loopback alone is not authentication: any local account, and any web page through a local browser, can reach a loopback port.
 
 ### Controls
 
 - Off by default; its own loopback listener and handler, separate from the bridge and the status listener. It never serves `/v1/*`, `/status` or `/events`, and neither of the others serves a console path. (`internal/console/console.go`, `internal/console/http.go`, `cmd/verifyx-agentd/main.go`)
-- Authentication is proof of local privilege with no password database. At every start a random 256-bit one-time code is written, with the console address, to `console.token` beside the state file (owner-only, see T14). It is exchanged once through a POST form for a session, and a fresh code immediately replaces it, so the file never holds a used code. Reading the state directory already gives the tunnel token, so the console grants that account nothing new, and there is no password to store, guess or leak. The code is never accepted in a URL. (`internal/console/console.go`)
+- Authentication is proof of local privilege with no password database. At every start a random 256-bit one-time code is written, with the console address, to `console.token` beside the state file (owner-only, see T14). It is exchanged once through a POST form for a session, and a fresh code immediately replaces it, so the file never holds a used code. Reading the state directory already gives the transport credential, so the console grants that account nothing new, and there is no password to store, guess or leak. The code is never accepted in a URL. (`internal/console/console.go`)
 - Sessions: a random 256-bit id in an `HttpOnly; SameSite=Strict; Path=/` cookie named per port, stored only as a SHA-256 digest, 15 minutes idle and 8 hours absolute, at most 4 (the least recently used is evicted), all gone on restart. There is no `Secure` flag because the console is plain HTTP on loopback, where a Secure cookie would never be sent back. Sign-in is rate limited: 5 wrong codes within a minute lock sign-in for a minute, even for the right code. Comparisons are constant time. (`internal/console/console.go`)
 - DNS rebinding and cross-site requests: the Host header must be exactly `127.0.0.1:<port>`, `[::1]:<port>` or `localhost:<port>`. Every non-GET needs a same-origin signal and the session's synchronizer token. `Sec-Fetch-Site` must be `same-origin` or `none`, or, when it is absent, `Origin` must be absent or equal `http://<Host>`. `same-site` is refused because another localhost port is same-site, and a cookie is not port-scoped. `Origin: null` is accepted only with `Sec-Fetch-Site: same-origin` or `none`, because Chromium sends it for same-origin form posts under `Referrer-Policy: no-referrer`. The sign-in form uses a double-submit token. GET handlers change nothing; the bundle download is a POST. (`internal/console/http.go`)
 - Every response carries a CSP with no script source (`default-src 'none'; style-src 'self'; img-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'`), plus `X-Frame-Options: DENY`, `nosniff`, `Referrer-Policy: no-referrer`, `Cache-Control: no-store`, CORP and COOP same-origin. There are no CORS headers. The pages use no script and load nothing from the network. All output goes through `html/template` escaping, and no value is marked safe. (`internal/console/http.go`, `internal/console/templates/`)
@@ -185,7 +188,7 @@ The agent tells the control plane how it is doing every 30 seconds. A careless r
 
 ### Controls
 
-- The health report is built in one pure function from the status snapshot. Every value is clamped and sanitised to the contract: integers forced into range, strings cut to 32 printable ASCII characters, at most 16 reason codes matching `^[a-z0-9_]{1,64}$`, unknown values omitted. It carries only the contract's fields: overall state and reason codes, uptime, OS and architecture, tunnel readiness and connection count, cloudflared version, route counts, bridge on or off with reachability, TLS mode, open cursors and denied-request count, and clock skew. It has no paths, host names, DNs, filters, connector id (the control plane already knows it from the URL and credential), tokens or error text. (`internal/healthreport/healthreport.go`, `internal/heartbeat/heartbeat.go`)
+- The health report is built in one pure function from the status snapshot. Every value is clamped and sanitised to the contract: integers forced into range, strings cut to 32 printable ASCII characters, at most 16 reason codes matching `^[a-z0-9_]{1,64}$`, unknown values omitted. It carries only the contract's fields: overall state and reason codes, uptime, OS and architecture, tunnel readiness and connection count, transport version, route counts, bridge on or off with reachability, TLS mode, open cursors and denied-request count, and clock skew. It has no paths, host names, DNs, filters, connector id (the control plane already knows it from the URL and credential), tokens or error text. (`internal/healthreport/healthreport.go`, `internal/heartbeat/heartbeat.go`)
 - `heartbeat_failing` is never reported: it can only arrive in a heartbeat that just succeeded, so the agent does not send a stale claim.
 - The response is read with a size cap and parsed defensively. An older control plane that ignores `health` is handled as `unknown`, with no error. A rejected report produces one rate-limited warning. (`internal/heartbeat/heartbeat.go`)
 - The report is advisory. The control plane must use it only for display and alerting, never to grant access, select routes or relax a check. The agent's own enforcement (route allow-list, bridge token verification) never depends on what the control plane does with it.
@@ -202,7 +205,7 @@ The agent tells the control plane how it is doing every 30 seconds. A careless r
 
 **Severity:** critical · **Status:** partial
 
-Delegated sign-in (`POST /v1/verify-credentials`) carries the user's real directory password. Who sees it, by design: the VerifyX login page and the tenant Worker see it in clear (the user types it there). The tunnel, Cloudflare's network between the Worker and cloudflared, cloudflared, and anything on the customer host that can read cloudflared's traffic or the loopback hop must not. The agent sees it briefly in memory. The directory receives it inside TLS, as every LDAP simple bind does.
+Delegated sign-in (`POST /v1/verify-credentials`) carries the user's real directory password. Who sees it, by design: the VerifyX login page and the tenant Worker see it in clear (the user types it there). The tunnel, the connector network between the Worker and the connector transport, the transport itself, and anything on the customer host that can read the transport's traffic or the loopback hop must not. The agent sees it briefly in memory. The directory receives it inside TLS, as every LDAP simple bind does.
 
 ### Controls
 
@@ -295,7 +298,7 @@ Every wrong password the bridge sends counts toward the directory's lockout poli
 
 **Severity:** high · **Status:** mitigated
 
-The state file holds the tunnel token and the agent credential, `bridge-hpke.key` decrypts sign-in passwords, and `status.token` and `console.token` open the status listener and the console. On Windows the mode bits do nothing: a file created with the standard library inherits its folder's access list, so under a shared or loosely set folder `BUILTIN\Users` could read all of them (found in the first real Active Directory test).
+The state file holds the transport credential and the agent credential, `bridge-hpke.key` decrypts sign-in passwords, and `status.token` and `console.token` open the status listener and the console. On Windows the mode bits do nothing: a file created with the standard library inherits its folder's access list, so under a shared or loosely set folder `BUILTIN\Users` could read all of them (found in the first real Active Directory test).
 
 ### Controls
 

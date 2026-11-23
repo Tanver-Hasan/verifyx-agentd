@@ -73,7 +73,7 @@ func TestResolveTokenRejections(t *testing.T) {
 func TestDoctorJSONFailureIsNonZero(t *testing.T) {
 	failing := []doctor.Report{{Name: "tcp_7844", OK: true}, {Name: "udp_7844", OK: false, Detail: "blocked"}}
 	var out bytes.Buffer
-	if err := writeDoctorReport(&out, failing, true); !errors.Is(err, errDoctorFailed) {
+	if err := writeDoctorReport(&out, failing, true, false); !errors.Is(err, errDoctorFailed) {
 		t.Fatalf("json mode with a failed check returned %v", err)
 	}
 	var doc struct {
@@ -84,12 +84,12 @@ func TestDoctorJSONFailureIsNonZero(t *testing.T) {
 		t.Fatalf("json report = %s (%v)", out.String(), err)
 	}
 	out.Reset()
-	if err := writeDoctorReport(&out, failing, false); !errors.Is(err, errDoctorFailed) {
+	if err := writeDoctorReport(&out, failing, false, false); !errors.Is(err, errDoctorFailed) {
 		t.Fatalf("text mode with a failed check returned %v", err)
 	}
 	passing := []doctor.Report{{Name: "tcp_7844", OK: true}}
 	for _, asJSON := range []bool{true, false} {
-		if err := writeDoctorReport(&bytes.Buffer{}, passing, asJSON); err != nil {
+		if err := writeDoctorReport(&bytes.Buffer{}, passing, asJSON, false); err != nil {
 			t.Fatalf("json=%v: passing checks returned %v", asJSON, err)
 		}
 	}

@@ -4,7 +4,7 @@
 
 It is a small Go daemon that:
 
-- supervises [cloudflared](https://github.com/cloudflare/cloudflared) (Cloudflare's tunnel client), which dials **out** to Cloudflare;
+- runs the **connector transport** (`verifyx-transport`, shipped with the agent), which dials **out** to the VerifyX connector network;
 - enrolls with the VerifyX control plane and sends a heartbeat with a small health report (overall state and reason codes, tunnel readiness, route and bridge counts, uptime, OS and architecture, clock skew), so the VerifyX console can show how the connector is doing. The report carries no paths, host names, directory data or error text;
 - keeps the list of routes the control plane has declared for this connector, and empties it if that list is ever invalid or the connector is revoked;
 - optionally runs a **directory bridge** (preview): a loopback-only HTTP server that turns a narrow, authenticated API into LDAP calls against your directory over LDAPS or StartTLS.
@@ -21,16 +21,16 @@ Release artifacts (from the first tagged release):
 
 | Artifact | Where |
 | --- | --- |
-| Container image (linux/amd64, linux/arm64; includes cloudflared) | `ghcr.io/tanver-hasan/verifyx-agentd:<version>` |
-| Binaries for Linux (amd64, arm64) and Windows (amd64), with `SHA256SUMS` | the [Releases](https://github.com/Tanver-Hasan/verifyx-agentd/releases) page |
+| Container image (linux/amd64, linux/arm64) | `ghcr.io/tanver-hasan/verifyx-agentd:<version>` |
+| Archives for Linux (amd64, arm64; `.tar.gz`) and Windows (amd64; `.zip`), with `SHA256SUMS` | the [Releases](https://github.com/Tanver-Hasan/verifyx-agentd/releases) page |
 
-The standalone binaries do not include cloudflared. Install cloudflared 2025.7.0 or later and put it on `PATH`, or pass its location with `--cloudflared` or the `VERIFYX_CLOUDFLARED` environment variable.
+Each archive holds everything the agent needs: `verifyx-agentd`, the connector transport `verifyx-transport` (`.exe` on Windows), `LICENSE`, `THIRD_PARTY_NOTICES` and the licences of the bundled components. Keep `verifyx-transport` in the same folder as `verifyx-agentd`; the agent finds it there. There is nothing else to install.
 
 Every release is signed. See [Verify a release](#verify-a-release).
 
 ### Quick start (Docker)
 
-Create a connector in the VerifyX console and reveal its tunnel token. Then pin the image by digest after checking its signature (see [Verify a release](#verify-a-release)):
+Create a connector in the VerifyX console and copy its enrollment code. Then pin the image by digest after checking its signature (see [Verify a release](#verify-a-release)):
 
 ```sh
 # 0) Verify the release and note the digest it prints (sha256:...).
@@ -39,11 +39,11 @@ cosign verify ghcr.io/tanver-hasan/verifyx-agentd:<version> \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
 IMAGE=ghcr.io/tanver-hasan/verifyx-agentd@sha256:<digest>
 
-# 1) Enroll once. Paste the token on standard input (it never appears on a
+# 1) Enroll once. Paste the enrollment code on standard input (it never appears on a
 #    command line, in shell history or in the process list). State is kept
 #    in a named volume at the image's default path, /state/state.json.
 docker run --rm -i -v verifyx-agentd-state:/state "$IMAGE" \
-  enroll --token-file - --control-plane https://api.verify.tanver.xyz
+  enroll --code-file - --control-plane https://api.verify.tanver.xyz
 
 # 2) Run.
 docker run -d --name verifyx-agentd --restart unless-stopped \
@@ -53,9 +53,9 @@ docker run -d --name verifyx-agentd --restart unless-stopped \
 docker exec verifyx-agentd verifyx-agentd status
 ```
 
-`<version>` is a release version such as `0.1.0`. The tunnel token is shown once in the console.
+`<version>` is a release version such as `0.1.0`. The enrollment code is shown once in the console. Enrollment codes start with `vxe_`; the agent sends one only to an `https://` control plane URL, stores the transport credential the control plane returns for it (never the code itself), and prints neither. A value copied from an older VerifyX console (without the `vxe_` prefix) is still accepted for one release.
 
-**Enrollment is one-time.** The VerifyX control plane accepts a connector's tunnel token for enrollment once. To enroll again (a new host, or a lost state volume), the tenant owner opens a re-enrollment window for the connector in the VerifyX console first. This is how the VerifyX service behaves; the agent does not enforce it.
+**Enrollment is one-time.** The VerifyX control plane accepts a connector's enrollment code once. To enroll again (a new host, or a lost state volume), the tenant owner opens a re-enrollment window for the connector in the VerifyX console first. This is how the VerifyX service behaves; the agent does not enforce it.
 
 ### Windows
 
@@ -71,9 +71,9 @@ For a liveness probe, use `verifyx-agentd status --live` (exit 0 alive, 1 a loop
 
 | Command | What it does |
 | --- | --- |
-| `verifyx-agentd enroll --token-file - --control-plane <url>` | Registers this host for the connector and writes the state file. Reads the tunnel token from a file, or from standard input with `-` (`--token <tunnel-token>` also works but puts the token on the command line). Credentials are stored, never printed. |
-| `verifyx-agentd doctor [--json]` | Checks outbound connectivity (UDP and TCP 7844, QUIC), the cloudflared version, HTTPS to the control plane, clock skew (and, when the agent is running, the skew it measured itself), which proxy each destination uses, who can read the agent's secret files (`file_access:*`: the state file, `bridge-hpke.key`, `status.token`, `console.token` and the bind password file; a warning gives the exact `chmod` or `icacls` command that fixes it), and, with `--bridge-config`, the bridge config, the issuer's keys, the LDAP connection, certificate, bind and base DN, and the directory's lockout policy with the failure budget the bridge will apply. Exits 1 if any check fails. |
-| `verifyx-agentd run` | Starts cloudflared, the heartbeat, route sync and the local status listener. Add `--bridge-config <file>` to enable the directory bridge, and `--console-listen 127.0.0.1:7394` for the local admin console. |
+| `verifyx-agentd enroll --code-file - --control-plane <url>` | Registers this host for the connector and writes the state file. Reads the enrollment code from a file, or from standard input with `-` (`--code <enrollment-code>` also works but puts the code on the command line). Credentials are stored, never printed. |
+| `verifyx-agentd doctor [--json] [--verbose]` | Checks outbound connectivity to the connector network endpoints (`tunnel_tcp:edge-1`, `tunnel_udp:edge-1`, ...: UDP and TCP 7844, QUIC; `--verbose` and `--json` show the endpoint host names), the connector transport and its version, HTTPS to the control plane, clock skew (and, when the agent is running, the skew it measured itself), which proxy each destination uses, who can read the agent's secret files (`file_access:*`: the state file, `bridge-hpke.key`, `status.token`, `console.token` and the bind password file; a warning gives the exact `chmod` or `icacls` command that fixes it), and, with `--bridge-config`, the bridge config, the issuer's keys, the LDAP connection, certificate, bind and base DN, and the directory's lockout policy with the failure budget the bridge will apply. Exits 1 if any check fails. |
+| `verifyx-agentd run` | Starts the connector transport, the heartbeat, route sync and the local status listener. Add `--bridge-config <file>` to enable the directory bridge, and `--console-listen 127.0.0.1:7394` for the local admin console. `--log-level debug` (or `VERIFYX_LOG_LEVEL=debug`) also logs the transport's raw output and keeps it for the support bundle's separate `debug/` section. |
 | `verifyx-agentd status [--json]` | Shows the running agent's health: one line each for the tunnel, the heartbeat, the routes and the bridge (including the directory lockout policy and the failure budget in force), plus the overall state (`ok`, `degraded` or `down`) and the reasons. Exits 0 when `ok`, 1 when `degraded` or `down`, 2 when no running agent can be reached. |
 | `verifyx-agentd status --live` | Liveness only: exits 0 when the running agent answers and its supervisor, heartbeat and route-sync loops are ticking, 1 when one is stuck (restart the agent), 2 when no agent answers. A control-plane or directory outage does not fail it. |
 | `verifyx-agentd bundle [--output <file.zip>]` | Writes a support bundle (version, status, doctor results, recent events, the redacted bridge config, and environment facts). It contains no tokens or passwords. Review it before you share it. |
@@ -100,12 +100,13 @@ Run any command with `--help` for its flags.
 | `GET /readyz` | none | Readiness: 200 when the overall state is `ok`, otherwise 503. The body holds only the state and reason codes. |
 | `GET /status`, `GET /events` | token | The full snapshot and recent events. `verifyx-agentd status` reads the token from `status.token` beside the state file, so only an account that can read the state directory can query it. |
 
-The agent also gives cloudflared a loopback metrics address (a free port by default; set one with `--tunnel-metrics 127.0.0.1:<port>`) and reads cloudflared's `/ready` endpoint every 15 seconds. That is how `status` knows whether the tunnel has an edge connection.
+The agent also gives the connector transport a loopback metrics address (a free port by default; set one with `--tunnel-metrics 127.0.0.1:<port>`) and reads the transport's `/ready` endpoint every 15 seconds. That is how `status` knows whether the tunnel has an edge connection.
 
 | Environment variable | Meaning |
 | --- | --- |
-| `VERIFYX_AGENTD_STATE` | Path of the state file. It holds the tunnel token and the agent credential. The agent writes it owner-only and refuses to load it when anyone else can read or change it (see [Protecting the agent's files](#protecting-the-agents-files)). |
-| `VERIFYX_CLOUDFLARED` | Path of the cloudflared binary. |
+| `VERIFYX_AGENTD_STATE` | Path of the state file. It holds the transport credential and the agent credential. The agent writes it owner-only and refuses to load it when anyone else can read or change it (see [Protecting the agent's files](#protecting-the-agents-files)). |
+| `VERIFYX_TRANSPORT` | Path of the connector transport binary, when it is not `verifyx-transport` beside `verifyx-agentd` (same as `--transport`). |
+| `VERIFYX_LOG_LEVEL` | `debug`, `info` (default), `warn` or `error` (same as `run --log-level`). |
 | `VERIFYX_BRIDGE_CONFIG` | Path of the directory bridge config (same as `--bridge-config`). |
 
 ### Local admin console
@@ -120,8 +121,13 @@ The console needs no JavaScript and loads nothing from the network. It cannot ch
 
 Outbound only:
 
-- TCP and UDP 7844 to Cloudflare (the tunnel; QUIC is required);
-- HTTPS 443 to the VerifyX control plane.
+| Destination | Port | Used by |
+| --- | --- | --- |
+| Connector network endpoints `region1.v2.argotunnel.com` and `region2.v2.argotunnel.com` (and the addresses they resolve to) | UDP 7844 (QUIC, required) and TCP 7844 | the connector transport |
+| The VerifyX control plane (for example `api.verify.tanver.xyz`) | TCP 443 (HTTPS) | enrollment, heartbeat, route sync |
+| Your tenant's issuer (bridge only) | TCP 443 (HTTPS) | the directory bridge's key fetch |
+
+The transport uses UDP 7844 (QUIC) and falls back to TCP 7844; allow both. `doctor` checks each endpoint.
 
 The agent's HTTPS clients (enrollment, heartbeat, route sync, and the bridge's key fetch) use `HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY`. `doctor` shows which proxy each destination uses. LDAP connections never use a proxy.
 
@@ -135,7 +141,7 @@ Off unless you pass a bridge config. When on, it:
 - accepts only requests carrying a short-lived token signed by your VerifyX tenant, verified against the tenant's published keys, bound to this connector and to the exact request;
 - connects to your directory with LDAPS, or with LDAP followed immediately by StartTLS. There is no cleartext mode and no option to skip certificate checks;
 - searches only under the base DN you configure, and only in the naming context that holds it (on Active Directory a base such as `CN=Configuration,<your base>` or `DC=DomainDnsZones,<your base>` is refused even though it is spelled under it), and returns only attributes on your allow-list;
-- checks sign-in passwords (`POST /v1/verify-credentials`): VerifyX encrypts each password to a key that only this agent holds (HPKE, RFC 9180), so the tunnel and cloudflared never see it. The agent finds the user with the service account, binds as that user over TLS, and returns a result code, the user's allowed attributes and groups.
+- checks sign-in passwords (`POST /v1/verify-credentials`): VerifyX encrypts each password to a key that only this agent holds (HPKE, RFC 9180), so the tunnel and the connector transport never see it. The agent finds the user with the service account, binds as that user over TLS, and returns a result code, the user's allowed attributes and groups.
 - stops forwarding wrong passwords before your directory locks the account: after the failure budget is used up within `auth.failure_window` it pauses that user without contacting the directory, and refuses even the right password until the cool-down ends. The budget is `auth.max_failures`; on Active Directory the agent also reads the lockout threshold (the domain policy, or the user's fine-grained password policy when the service account can read it) and caps the budget at the threshold minus 2 (at least 1). When `auth.cooldown` is not set, the cool-down is the directory's lockout duration if that is shorter than 15 minutes. `status` and `doctor` show the budget in force and warn when the policy cannot be read; on other directories set `auth.max_failures` below the lockout threshold yourself.
 
 Use a dedicated, read-only directory account that is not an administrator.
@@ -146,7 +152,7 @@ On Active Directory, a sign-in result that reveals account state (disabled, expi
 
 ### Protecting the agent's files
 
-The agent's secret files (the state file with the tunnel token and agent credential, `bridge-hpke.key`, `status.token` and `console.token`) are written owner-only and atomically. On Linux that is mode 0600. On Windows the agent creates each file with a protected access list (nothing inherited from the folder) that gives full control only to SYSTEM, the Administrators group and the account the agent runs as, which also becomes the owner, so the files stay private even in a folder that `Users` can read. The agent refuses to load the state file or the key when anyone else can read or change it; `doctor` reports each file and the bind password file you provide, with the exact command to fix it, for example:
+The agent's secret files (the state file with the transport credential and agent credential, `bridge-hpke.key`, `status.token` and `console.token`) are written owner-only and atomically. On Linux that is mode 0600. On Windows the agent creates each file with a protected access list (nothing inherited from the folder) that gives full control only to SYSTEM, the Administrators group and the account the agent runs as, which also becomes the owner, so the files stay private even in a folder that `Users` can read. The agent refuses to load the state file or the key when anyone else can read or change it; `doctor` reports each file and the bind password file you provide, with the exact command to fix it, for example:
 
 ```powershell
 icacls "C:\ProgramData\verifyx-agentd\state.json" /inheritance:r /grant:r *S-1-5-18:F *S-1-5-32-544:F *<agent account SID>:F /remove *S-1-5-32-545
@@ -196,6 +202,8 @@ go test ./...
 CGO_ENABLED=0 go build -trimpath -o verifyx-agentd ./cmd/verifyx-agentd
 ```
 
+A source build does not include the connector transport. Put the release's `verifyx-transport` beside the binary you built, or pass its path with `--transport`.
+
 Container image:
 
 ```sh
@@ -212,7 +220,7 @@ cosign verify ghcr.io/tanver-hasan/verifyx-agentd:<version> \
   --certificate-identity https://github.com/Tanver-Hasan/verifyx-agentd/.github/workflows/release.yml@refs/tags/v<version> \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
 
-# Binaries: download the files and SHA256SUMS + SHA256SUMS.sigstore.json from the release
+# Archives: download the archive and SHA256SUMS + SHA256SUMS.sigstore.json from the release
 cosign verify-blob SHA256SUMS --bundle SHA256SUMS.sigstore.json \
   --certificate-identity https://github.com/Tanver-Hasan/verifyx-agentd/.github/workflows/release.yml@refs/tags/v<version> \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
@@ -224,6 +232,10 @@ On Windows, compare `Get-FileHash <file> -Algorithm SHA256` with the matching li
 ## Security
 
 See [SECURITY.md](SECURITY.md) for how to report a vulnerability, and [THREAT-MODEL.md](THREAT-MODEL.md) for the threats the agent defends against and the known gaps.
+
+## Third-party components
+
+The release archives and the container image include the connector transport, a third-party component distributed under its own licence. [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES) names it, its version and its licence; the licence texts are in each archive's `licenses/` folder and in the image under `/licenses/`.
 
 ## License
 

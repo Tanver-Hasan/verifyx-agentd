@@ -131,8 +131,8 @@ func writeDependencyLines(w io.Writer, s *status.Snapshot, now time.Time) {
 		}
 	}
 	tunnelDetail := fmt.Sprintf("%s, %s, %d connection(s), %d restart(s)", t.State, ready, t.Connections, t.RestartCount)
-	if t.CloudflaredVersion != "" {
-		tunnelDetail += ", cloudflared " + t.CloudflaredVersion
+	if t.TransportVersion != "" {
+		tunnelDetail += ", transport " + t.TransportVersion
 	}
 	if t.LastExitReason != "" {
 		tunnelDetail += ", last exit " + t.LastExitReason
@@ -273,7 +273,8 @@ func cmdBundle(args []string) error {
 	force := fs.Bool("force", false, "overwrite an existing file")
 	statePath := fs.String("state", "", "state file path (only its connector id and control plane URL are read)")
 	bridgeConfig := fs.String("bridge-config", os.Getenv("VERIFYX_BRIDGE_CONFIG"), "directory bridge config file to include (redacted)")
-	cloudflared := fs.String("cloudflared", "", "cloudflared binary path")
+	resolveTransport := transportFlags(fs, "connector transport binary whose version to record (default: as run finds it)")
+	hideFlags(fs, legacyTransportFlag)
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -282,17 +283,19 @@ func cmdBundle(args []string) error {
 		return err
 	}
 	out := *output
+	tb := resolveTransport()
 	if out == "" {
 		out = "verifyx-agentd-support-" + time.Now().UTC().Format("20060102T150405Z") + ".zip"
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	if err := bundle.WriteFile(ctx, out, *force, bundle.Options{
-		Version:      version,
-		StatePath:    path,
-		BridgeConfig: *bridgeConfig,
-		Cloudflared:  *cloudflared,
-		Doctor:       doctor.Options{},
+		Version:         version,
+		StatePath:       path,
+		BridgeConfig:    *bridgeConfig,
+		Transport:       tb.Path,
+		TransportSource: tb.Source,
+		Doctor:          doctor.Options{},
 	}); err != nil {
 		return err
 	}

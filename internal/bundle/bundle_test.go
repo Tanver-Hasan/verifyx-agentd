@@ -128,8 +128,8 @@ func build(t *testing.T, f fixture) (map[string][]byte, []byte) {
 	var buf bytes.Buffer
 	err := Write(context.Background(), &buf, Options{
 		Version: "9.9.9", StatePath: f.statePath, BridgeConfig: f.bridgePath,
-		Cloudflared: filepath.Join(t.TempDir(), "no-such-cloudflared"),
-		Doctor:      doctor.Options{SkipEgress: true},
+		Transport: filepath.Join(t.TempDir(), "no-such-cloudflared"),
+		Doctor:    doctor.Options{SkipEgress: true},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -249,7 +249,7 @@ func TestWriteFilePermissionsAndOverwrite(t *testing.T) {
 	f := newFixture(t, false)
 	out := filepath.Join(t.TempDir(), "bundle.zip")
 	opts := Options{Version: "1", StatePath: f.statePath, Doctor: doctor.Options{SkipEgress: true},
-		Cloudflared: filepath.Join(t.TempDir(), "none")}
+		Transport: filepath.Join(t.TempDir(), "none")}
 	if err := WriteFile(context.Background(), out, false, opts); err != nil {
 		t.Fatal(err)
 	}
@@ -343,7 +343,7 @@ func TestSignInSecretsReachNoLogEventSnapshotOrBundle(t *testing.T) {
 	var buf bytes.Buffer
 	f := newFixture(t, false)
 	if err := Write(context.Background(), &buf, Options{Version: "9.9.9", StatePath: f.statePath, BridgeConfig: f.bridgePath,
-		Cloudflared: filepath.Join(t.TempDir(), "none"), Source: reg, Doctor: doctor.Options{SkipEgress: true}}); err != nil {
+		Transport: filepath.Join(t.TempDir(), "none"), Source: reg, Doctor: doctor.Options{SkipEgress: true}}); err != nil {
 		t.Fatal(err)
 	}
 	if !bytes.Contains(events, []byte("bridge_verify_credentials")) || !bytes.Contains(events, []byte(`"result"`)) {
@@ -368,6 +368,58 @@ func TestSignInSecretsReachNoLogEventSnapshotOrBundle(t *testing.T) {
 			if bytes.Contains(b, []byte(s)) {
 				t.Errorf("%q found in %s", s, name)
 			}
+		}
+	}
+}
+
+// bundleFiles writes a bundle from reg and returns its entries.
+func bundleFiles(t *testing.T, reg *status.Registry) map[string]string {
+	t.Helper()
+	f := newFixture(t, false)
+	var buf bytes.Buffer
+	if err := Write(context.Background(), &buf, Options{Version: "9.9.9", StatePath: f.statePath,
+		Transport: filepath.Join(t.TempDir(), "none"), Source: reg, Doctor: doctor.Options{SkipEgress: true}}); err != nil {
+		t.Fatal(err)
+	}
+	zr, err := zip.NewReader(bytes.NewReader(buf.Bytes()), int64(buf.Len()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := map[string]string{}
+	for _, zf := range zr.File {
+		rc, _ := zf.Open()
+		b, _ := io.ReadAll(rc)
+		_ = rc.Close()
+		out[zf.Name] = string(b)
+	}
+	return out
+}
+
+func TestBundleTransportDebugSectionIsSeparate(t *testing.T) {
+	reg := status.New(status.Config{Version: "9.9.9", ConnectorID: "conn_abc", ControlPlane: "https://127.0.0.1:1"})
+	files := bundleFiles(t, reg)
+	if _, ok := files["debug/transport-output.log"]; ok {
+		t.Fatal("debug section written without debug lines")
+	}
+	// Outside debug/, nothing names the upstream project.
+	for name, content := range files {
+		if strings.Contains(strings.ToLower(content), "cloudflare") {
+			t.Errorf("%s names the upstream project:\n%s", name, content)
+		}
+	}
+	if !strings.Contains(files["environment.txt"], "connector transport: unknown") {
+		t.Errorf("environment.txt: %s", files["environment.txt"])
+	}
+
+	reg.AddTransportDebugLine(`{"level":"info","message":"raw upstream words"}`)
+	files = bundleFiles(t, reg)
+	got := files["debug/transport-output.log"]
+	if !strings.HasPrefix(got, DebugSectionHeader) || !strings.Contains(got, "raw upstream words") {
+		t.Fatalf("debug section: %q", got)
+	}
+	for name, content := range files {
+		if name != "debug/transport-output.log" && strings.Contains(content, "raw upstream words") {
+			t.Errorf("raw line outside the debug section, in %s", name)
 		}
 	}
 }

@@ -1,11 +1,16 @@
-// Package supervisor runs cloudflared as a child process, restarting it with
-// exponential backoff on exit. The tunnel token is passed via environment, never
-// on the command line or in logs.
+// Package supervisor runs the connector transport (verifyx-transport) as a
+// child process, restarting it with exponential backoff on exit. The
+// transport credential is passed via environment, never on the command line
+// or in logs.
 //
-// cloudflared's metrics listener (which serves /ready, /metrics and debug
+// The transport's metrics listener (which serves /ready, /metrics and debug
 // endpoints) is always pinned to a loopback address the agent chooses, so it
 // is never exposed on another interface and the agent knows where to read
 // readiness (package tunnelhealth).
+//
+// The transport's output is never passed through: output.go reads it line
+// by line and logs neutral structured events; the raw lines are logged only
+// at debug level.
 package supervisor
 
 import (
@@ -32,7 +37,7 @@ const (
 	StateStopped    = "stopped"
 )
 
-// MetricsAuto selects a free loopback port for cloudflared's metrics
+// MetricsAuto selects a free loopback port for the transport's metrics
 // listener at every start.
 const MetricsAuto = "auto"
 
@@ -44,11 +49,11 @@ type Reporter interface {
 
 // Config configures a Supervisor.
 type Config struct {
-	// Cloudflared is the binary path; empty resolves via VERIFYX_CLOUDFLARED
-	// or PATH (see ResolveBinary).
-	Cloudflared string
+	// Transport is the transport binary path; empty resolves as Resolve
+	// does without flags.
+	Transport   string
 	TunnelToken string
-	// MetricsAddr is cloudflared's metrics listen address: MetricsAuto (or
+	// MetricsAddr is the transport's metrics listen address: MetricsAuto (or
 	// empty) picks a free 127.0.0.1 port at each start; anything else must be
 	// a loopback host:port.
 	MetricsAddr string
@@ -59,9 +64,13 @@ type Config struct {
 	// OnTick, when not nil, is called at least every TickInterval while the
 	// supervision loop runs (liveness).
 	OnTick func()
+	// RawOutput, when not nil, receives every line the transport prints
+	// (with the credential masked), unchanged otherwise. Wire it only at a
+	// debug setting: the lines are the transport's own words.
+	RawOutput func(line string)
 }
 
-// Supervisor runs and restarts cloudflared.
+// Supervisor runs and restarts the transport.
 type Supervisor struct {
 	path      string
 	token     string
@@ -69,6 +78,7 @@ type Supervisor struct {
 	reporter  Reporter
 	log       *slog.Logger
 	onTick    func()
+	rawOutput func(string)
 	tickEvery time.Duration
 
 	mu          sync.Mutex
@@ -94,39 +104,21 @@ func New(cfg Config) (*Supervisor, error) {
 		log = slog.Default()
 	}
 	return &Supervisor{
-		path:      ResolveBinary(cfg.Cloudflared),
+		path:      ResolveBinary(cfg.Transport),
 		token:     cfg.TunnelToken,
 		metrics:   metrics,
 		reporter:  cfg.Reporter,
 		log:       log,
 		onTick:    cfg.OnTick,
+		rawOutput: cfg.RawOutput,
 		tickEvery: TickInterval,
 	}, nil
 }
 
-// ResolveBinary returns the cloudflared binary to run: path when set, else
-// VERIFYX_CLOUDFLARED, else the bundled "verifyx-transport" on PATH, else
-// "cloudflared".
-func ResolveBinary(path string) string {
-	if path == "" {
-		path = os.Getenv("VERIFYX_CLOUDFLARED")
-	}
-	if path == "" {
-		// Prefer the bundled neutral name; fall back to a system cloudflared
-		// for source builds. argv[0] is masked either way.
-		if _, err := exec.LookPath("verifyx-transport"); err == nil {
-			path = "verifyx-transport"
-		} else {
-			path = "cloudflared"
-		}
-	}
-	return path
-}
-
-// Binary is the resolved cloudflared path.
+// Binary is the resolved transport path.
 func (s *Supervisor) Binary() string { return s.path }
 
-// MetricsAddr is the metrics address of the current (or last) cloudflared
+// MetricsAddr is the metrics address of the current (or last) transport
 // process, "" before the first start.
 func (s *Supervisor) MetricsAddr() string {
 	s.mu.Lock()
@@ -141,7 +133,7 @@ func (s *Supervisor) report(state, exitReason, metricsAddr string) {
 }
 
 // TickInterval is how often the supervision loop reports that it is alive
-// (Config.OnTick), whether it is waiting on cloudflared or backing off.
+// (Config.OnTick), whether it is waiting on the transport or backing off.
 const TickInterval = 15 * time.Second
 
 func (s *Supervisor) tick() {
@@ -168,7 +160,7 @@ func (s *Supervisor) sleep(ctx context.Context, d time.Duration) bool {
 	}
 }
 
-// Run supervises cloudflared until ctx is cancelled. Each start gets a
+// Run supervises the transport until ctx is cancelled. Each start gets a
 // metrics address (a fresh free port in auto mode, so a port taken between
 // choosing and binding costs one restart, not a stuck agent).
 func (s *Supervisor) Run(ctx context.Context) error {
@@ -199,10 +191,10 @@ func (s *Supervisor) Run(ctx context.Context) error {
 	}
 }
 
-// runOnce starts cloudflared and waits for it; it returns a short exit
+// runOnce starts the transport and waits for it; it returns a short exit
 // reason code.
 func (s *Supervisor) runOnce(ctx context.Context) string {
-	// Linux delivers cloudflared's parent-death signal when the thread that
+	// Linux delivers the transport's parent-death signal when the thread that
 	// started it exits (proc_linux.go), so start and wait on one locked OS
 	// thread. Harmless elsewhere.
 	runtime.LockOSThread()
@@ -225,15 +217,24 @@ func (s *Supervisor) runOnce(ctx context.Context) string {
 	cmd := exec.CommandContext(ctx, s.path)
 	cmd.Args = transportArgs(addr)
 	cmd.Env = childEnv(os.Environ(), runtime.GOOS, s.token)
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
+	// Never passed through: each line becomes a neutral event (output.go).
+	stdout := newLineWriter(func(l string) { s.handleLine("stdout", l) })
+	stderr := newLineWriter(func(l string) { s.handleLine("stderr", l) })
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
 	configureChild(cmd)
+	if cmd.WaitDelay == 0 {
+		// Bounds Wait when a grandchild keeps the output pipes open.
+		cmd.WaitDelay = 10 * time.Second
+	}
+	defer stdout.Flush()
+	defer stderr.Flush()
 	if err := cmd.Start(); err != nil {
 		s.log.Error("transport start failed", "event", "agentd_tunnel_start_failed", "error_kind", "start_failed")
 		return "start_failed"
 	}
 	if err := attachChild(cmd); err != nil {
-		// cloudflared runs, but would outlive a killed agent.
+		// the transport runs, but would outlive a killed agent.
 		s.log.Warn("transport not tied to the agent's lifetime", "event", "agentd_tunnel_orphan_protection_failed",
 			"mode", orphanProtection, "error_kind", "attach_failed")
 	}
@@ -254,12 +255,18 @@ func (s *Supervisor) runOnce(ctx context.Context) string {
 	}
 }
 
-// transportArgs is cloudflared's argv. argv[0] is masked: ps shows
-// "verifyx-transport", not the real binary name. --metrics is a "tunnel"
-// option, so it goes before "run" (cloudflared tunnel --metrics <addr> run).
+// transportArgs is the transport's argv. argv[0] is always
+// "verifyx-transport", whatever the file is called. The options are
+// "tunnel" options, so they go before "run":
+//
+//   - --no-autoupdate: the transport never replaces its own binary; the
+//     agent's release pins and checks the version it ships.
+//   - --output json: one JSON object per log line, which output.go parses.
+//   - --metrics: the loopback metrics listener (see package comment).
+//
 // The token is never on the command line.
 func transportArgs(metricsAddr string) []string {
-	return []string{"verifyx-transport", "tunnel", "--metrics", metricsAddr, "run"}
+	return []string{BundledName, "tunnel", "--no-autoupdate", "--output", "json", "--metrics", metricsAddr, "run"}
 }
 
 func exitReason(err error) string {
@@ -277,7 +284,7 @@ func exitReason(err error) string {
 }
 
 // freeLoopbackAddr asks the kernel for a free 127.0.0.1 port and releases
-// it for cloudflared to bind.
+// it for the transport to bind.
 func freeLoopbackAddr() (string, error) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -290,8 +297,14 @@ func freeLoopbackAddr() (string, error) {
 	return addr, nil
 }
 
-// Version runs "<cloudflared> --version" (with the token-free child
-// environment) and returns the x.y.z version it prints.
+// ErrTransportNotRunnable is returned by Version when the transport binary
+// cannot be started or prints no version. Its text names no binary.
+var ErrTransportNotRunnable = errors.New("the connector transport is not runnable")
+
+// Version runs "<transport> --version" (with the token-free child
+// environment) and returns only the x.y.z version it prints, never the raw
+// line. Errors wrap ErrTransportNotRunnable with a short kind and carry no
+// path or output.
 func Version(ctx context.Context, path string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
@@ -299,16 +312,34 @@ func Version(ctx context.Context, path string) (string, error) {
 	cmd.Env = baseEnv(os.Environ(), runtime.GOOS)
 	out, err := cmd.Output()
 	if err != nil {
-		return "", fmt.Errorf("cloudflared --version: %w", err)
+		return "", fmt.Errorf("%w (%s)", ErrTransportNotRunnable, startErrorKind(err))
 	}
 	if v := ParseVersion(string(out)); v != "" {
 		return v, nil
 	}
-	return "", errors.New("cloudflared --version: no version in output")
+	return "", fmt.Errorf("%w (no version in its output)", ErrTransportNotRunnable)
+}
+
+// startErrorKind is a short, path-free description of why a binary did not
+// run.
+func startErrorKind(err error) string {
+	var ee *exec.ExitError
+	switch {
+	case errors.Is(err, exec.ErrNotFound), errors.Is(err, os.ErrNotExist):
+		return "not found"
+	case errors.Is(err, os.ErrPermission):
+		return "permission denied"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "timed out"
+	case errors.As(err, &ee):
+		return fmt.Sprintf("exit code %d", ee.ExitCode())
+	default:
+		return "could not be started"
+	}
 }
 
 // ParseVersion returns the first x.y.z token in s, for example "2026.6.0"
-// from "cloudflared version 2026.6.0 (built 2026-06-08T11:16 UTC)".
+// from "<name> version 2026.6.0 (built 2026-06-08T11:16 UTC)".
 func ParseVersion(s string) string {
 	for _, f := range strings.Fields(s) {
 		f = strings.Trim(f, "()")
@@ -337,7 +368,7 @@ var (
 	}
 )
 
-// childEnvPrefix admits cloudflared's own TUNNEL_* settings (log level,
+// childEnvPrefix admits the transport's own TUNNEL_* settings (log level,
 // protocol, metrics); TUNNEL_TOKEN is always replaced by the agent's token.
 // The agent passes --metrics on the command line, which takes precedence
 // over a TUNNEL_METRICS variable.

@@ -175,11 +175,11 @@ func cards(s status.Snapshot) []card {
 		ready = map[bool]string{true: "yes", false: "no"}[*t.Ready]
 	}
 	tunnel := card{Name: "Tunnel", State: okOr(t.State == status.TunnelRunning && t.Ready != nil && *t.Ready), Rows: []row{
-		{"cloudflared", t.State},
-		{"Connected to the edge", ready},
-		{"Edge connections", strconv.Itoa(t.Connections)},
+		{"Transport", t.State},
+		{"Connected to the connector network", ready},
+		{"Connections", strconv.Itoa(t.Connections)},
 		{"Restarts", strconv.Itoa(t.RestartCount)},
-		{"cloudflared version", orDash(t.CloudflaredVersion)},
+		{"Transport version", orDash(t.TransportVersion)},
 		{"Readiness last read", when(t.LastMetricsReadAt)},
 	}}
 	if t.LastExitReason != "" {

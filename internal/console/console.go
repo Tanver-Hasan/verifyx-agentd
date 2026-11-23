@@ -103,7 +103,7 @@ type Settings struct {
 	Version          string
 	StatePath        string
 	BridgeConfigPath string
-	Cloudflared      string
+	Transport        string
 	StatusListen     string
 	TunnelMetrics    string
 }
