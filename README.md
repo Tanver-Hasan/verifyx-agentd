@@ -132,6 +132,154 @@ Each archive holds everything the agent needs: `verifyx-agentd`, the connector t
 
 Every release is signed. See [Verify a release](#verify-a-release).
 
+### Before you install
+
+1. **A host inside your network** that can reach the service you want to expose (for a directory: a domain controller or LDAP server on its LDAPS port). Windows Server or Linux, x64; Linux arm64 is also supported. It needs no inbound port.
+2. **Outbound access** from that host to the destinations under [Network requirements](#network-requirements).
+3. **A connector and its enrollment code.** In the VerifyX console, an owner of the tenant opens Connectors, creates a connector and presses Reveal. The code starts with `vxe_`, works once, and expires with the connector's enrollment window.
+4. **For a directory only:** a dedicated, read-only directory account for the bridge, its password in a file, and the certificate (or issuing CA) of your directory server in PEM form if it is not publicly trusted.
+
+### Install on Windows
+
+Run these in an elevated PowerShell window. `<version>` is a release version such as `0.1.0`.
+
+1. **Download and check the archive.** Get `verifyx-agentd_<version>_windows_amd64.zip` and `SHA256SUMS` from the [Releases](https://github.com/Tanver-Hasan/verifyx-agentd/releases) page, then compare the two hashes (see [Verify a release](#verify-a-release) to also check the signature):
+
+   ```powershell
+   (Get-FileHash .\verifyx-agentd_<version>_windows_amd64.zip -Algorithm SHA256).Hash.ToLower()
+   Select-String -Path .\SHA256SUMS -Pattern "windows_amd64.zip"
+   ```
+
+2. **Unpack it into a folder of its own.** Keep `verifyx-transport.exe` beside `verifyx-agentd.exe`.
+
+   ```powershell
+   New-Item -ItemType Directory -Force "C:\Program Files\verifyx-agentd", "C:\ProgramData\verifyx-agentd" | Out-Null
+   Expand-Archive .\verifyx-agentd_<version>_windows_amd64.zip -DestinationPath "C:\Program Files\verifyx-agentd" -Force
+   [Environment]::SetEnvironmentVariable("VERIFYX_AGENTD_STATE", "C:\ProgramData\verifyx-agentd\state.json", "Machine")
+   $env:VERIFYX_AGENTD_STATE = "C:\ProgramData\verifyx-agentd\state.json"
+   Set-Location "C:\Program Files\verifyx-agentd"
+   ```
+
+3. **Check the network before enrolling.** Every line should say `ok`.
+
+   ```powershell
+   .\verifyx-agentd.exe doctor
+   ```
+
+4. **Enroll.** Paste the enrollment code when prompted; it is read from standard input, so it never appears on a command line or in history.
+
+   ```powershell
+   Read-Host "Enrollment code" | .\verifyx-agentd.exe enroll --code-file - --control-plane https://api.verify.tanver.xyz
+   ```
+
+5. **For a directory, add the bridge config.** Save a config like the example under [Directory bridge](#directory-bridge-preview) as `C:\ProgramData\verifyx-agentd\bridge.json`, with `connector_id` set to the id the enroll step printed and `issuer` set to your tenant's issuer URL. Put the service account's password in `C:\ProgramData\verifyx-agentd\bind.pw` and restrict it:
+
+   ```powershell
+   icacls "C:\ProgramData\verifyx-agentd\bind.pw" /inheritance:r /grant:r *S-1-5-18:F *S-1-5-32-544:F
+   .\verifyx-agentd.exe doctor --bridge-config C:\ProgramData\verifyx-agentd\bridge.json
+   ```
+
+   The second command also tests the connection, the certificate, the service account and the lockout policy of your directory.
+
+6. **Run it at startup.** There is no Windows service yet, so register a Scheduled Task that runs as `SYSTEM`. Leave out `--bridge-config` and its path if you have no directory.
+
+   ```powershell
+   $action  = New-ScheduledTaskAction -Execute "C:\Program Files\verifyx-agentd\verifyx-agentd.exe" -Argument 'run --state "C:\ProgramData\verifyx-agentd\state.json" --bridge-config "C:\ProgramData\verifyx-agentd\bridge.json"' -WorkingDirectory "C:\Program Files\verifyx-agentd"
+   $trigger = New-ScheduledTaskTrigger -AtStartup
+   $settings = New-ScheduledTaskSettingsSet -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit ([TimeSpan]::Zero)
+   Register-ScheduledTask -TaskName "verifyx-agentd" -Action $action -Trigger $trigger -Settings $settings -User "SYSTEM" -RunLevel Highest
+   Start-ScheduledTask -TaskName "verifyx-agentd"
+   ```
+
+7. **Check it.** The overall line should read `ok`, and the connector should show as Operational in the VerifyX console within a minute.
+
+   ```powershell
+   .\verifyx-agentd.exe status
+   ```
+
+More on file permissions and probes is under [Windows notes](#windows-notes).
+
+### Install on Linux
+
+`<arch>` is `amd64` or `arm64`.
+
+1. **Download and check the archive.** Get `verifyx-agentd_<version>_linux_<arch>.tar.gz` and `SHA256SUMS` from the [Releases](https://github.com/Tanver-Hasan/verifyx-agentd/releases) page (see [Verify a release](#verify-a-release) to also check the signature):
+
+   ```sh
+   sha256sum --ignore-missing -c SHA256SUMS
+   ```
+
+2. **Unpack it and create an account for it.** Keep `verifyx-transport` beside `verifyx-agentd`.
+
+   ```sh
+   sudo useradd --system --home-dir /var/lib/verifyx-agentd --create-home --shell /usr/sbin/nologin verifyx-agentd
+   sudo mkdir -p /opt/verifyx-agentd
+   sudo tar -xzf verifyx-agentd_<version>_linux_<arch>.tar.gz -C /opt/verifyx-agentd
+   sudo chmod 700 /var/lib/verifyx-agentd
+   ```
+
+3. **Check the network before enrolling.** Every line should say `ok`.
+
+   ```sh
+   /opt/verifyx-agentd/verifyx-agentd doctor --control-plane https://api.verify.tanver.xyz
+   ```
+
+4. **Enroll as that account.** Paste the enrollment code and press Enter, then Ctrl-D.
+
+   ```sh
+   sudo -u verifyx-agentd /opt/verifyx-agentd/verifyx-agentd enroll --code-file - \
+     --control-plane https://api.verify.tanver.xyz --state /var/lib/verifyx-agentd/state.json
+   ```
+
+5. **For a directory, add the bridge config.** Save a config like the example under [Directory bridge](#directory-bridge-preview) as `/etc/verifyx-agentd/bridge.json`, and the service account's password as `/etc/verifyx-agentd/bind.pw`, both owned by `verifyx-agentd` with mode `0600`. Then test it:
+
+   ```sh
+   sudo -u verifyx-agentd /opt/verifyx-agentd/verifyx-agentd doctor \
+     --state /var/lib/verifyx-agentd/state.json --bridge-config /etc/verifyx-agentd/bridge.json
+   ```
+
+6. **Run it as a service.** Save this as `/etc/systemd/system/verifyx-agentd.service`. Leave out `--bridge-config` and its path if you have no directory.
+
+   ```ini
+   [Unit]
+   Description=VerifyX connector agent
+   After=network-online.target
+   Wants=network-online.target
+
+   [Service]
+   User=verifyx-agentd
+   Group=verifyx-agentd
+   ExecStart=/opt/verifyx-agentd/verifyx-agentd run --state /var/lib/verifyx-agentd/state.json --bridge-config /etc/verifyx-agentd/bridge.json
+   Restart=always
+   RestartSec=5
+   NoNewPrivileges=true
+   ProtectSystem=strict
+   ProtectHome=true
+   PrivateTmp=true
+   ReadWritePaths=/var/lib/verifyx-agentd
+
+   [Install]
+   WantedBy=multi-user.target
+   ```
+
+   ```sh
+   sudo systemctl daemon-reload
+   sudo systemctl enable --now verifyx-agentd
+   ```
+
+7. **Check it.**
+
+   ```sh
+   sudo -u verifyx-agentd /opt/verifyx-agentd/verifyx-agentd status --state /var/lib/verifyx-agentd/state.json
+   ```
+
+### After installing
+
+- **Connect a directory in the console.** In the VerifyX console open Directories, choose Connect a directory, pick this connector, and say which sign-in names belong to it. The console sets up the connection, lets you run a test, and then you turn sign-in on.
+- **Look at the agent.** `status` and `doctor` show its health at any time. For a read-only web view of the same information on the host, see [Local admin console](#local-admin-console).
+- **Upgrade.** Stop the agent, replace the files in the install folder with a newer archive's, and start it again. The state file and the bridge config are kept.
+- **Move or reinstall.** Enrollment is one-time. An owner allows re-enrollment for the connector in the console and reveals a new code first.
+
 ### Quick start (Docker)
 
 Create a connector in the VerifyX console and copy its enrollment code. Then pin the image by digest after checking its signature (see [Verify a release](#verify-a-release)):
@@ -161,7 +309,7 @@ docker exec verifyx-agentd verifyx-agentd status
 
 **Enrollment is one-time.** The VerifyX control plane accepts a connector's enrollment code once. To enroll again (a new host, or a lost state volume), the tenant owner opens a re-enrollment window for the connector in the VerifyX console first. This is how the VerifyX service behaves; the agent does not enforce it.
 
-### Windows
+### Windows notes
 
 There is no Windows service yet; run the agent from a Scheduled Task (for example as `SYSTEM`, at startup). Keep its files in a folder of their own, such as `C:\ProgramData\verifyx-agentd`, and pass `--state C:\ProgramData\verifyx-agentd\state.json` (or set `VERIFYX_AGENTD_STATE`) to every command.
 
