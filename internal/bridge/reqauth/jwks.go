@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"sort"
 	"sync"
 	"time"
 
@@ -24,7 +25,7 @@ type jwksCache struct {
 	ttl      time.Duration
 	minFetch time.Duration
 	now      func() time.Time
-	onFetch  func(ok bool, keys int)
+	onFetch  func(ok bool, kids []string)
 
 	mu          sync.Mutex
 	keys        map[string]*ecdsa.PublicKey
@@ -68,7 +69,12 @@ func (c *jwksCache) refresh(ctx context.Context, now time.Time) {
 	c.fetches++
 	keys, err := c.fetch(ctx)
 	if c.onFetch != nil {
-		c.onFetch(err == nil, len(keys))
+		kids := make([]string, 0, len(keys))
+		for kid := range keys {
+			kids = append(kids, kid)
+		}
+		sort.Strings(kids)
+		c.onFetch(err == nil, kids)
 	}
 	if err != nil {
 		return

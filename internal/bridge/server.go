@@ -55,11 +55,20 @@ type Deps struct {
 // must not block.
 type Reporter interface {
 	BridgeAuth(allowed bool, reason string)
-	BridgeLDAPHealth(reachable bool)
-	BridgeJWKSFetch(ok bool, keys int)
+	// BridgeLDAPHealth reports a directory health check: errKind is "" when
+	// reachable, otherwise errorKind's code ("bind_failed" when the
+	// directory refused the service account, "unavailable", ...).
+	BridgeLDAPHealth(reachable bool, errKind string)
+	// BridgeJWKSFetch reports a JWKS fetch and, on success, the key ids of
+	// the usable keys (public identifiers).
+	BridgeJWKSFetch(ok bool, kids []string)
 	// BridgeAuthentication counts one completed credential check by result
-	// code (one of VerifyResults).
-	BridgeAuthentication(result string)
+	// code (one of VerifyResults) and how long it took.
+	BridgeAuthentication(result string, d time.Duration)
+	// BridgeDirectoryInfo reports what the rootDSE says: the directory kind
+	// (KindActiveDirectory or KindLDAP) and how many naming contexts it
+	// publishes.
+	BridgeDirectoryInfo(kind string, namingContexts int)
 	// BridgeLockoutPolicy records the directory lockout policy the bridge
 	// read and the failure budget it applies to users without a
 	// fine-grained policy: policy is one of PolicyDomain, PolicyUnreadable,
@@ -76,9 +85,10 @@ type PasswordKeys interface {
 type nopReporter struct{}
 
 func (nopReporter) BridgeAuth(bool, string)                             {}
-func (nopReporter) BridgeLDAPHealth(bool)                               {}
-func (nopReporter) BridgeJWKSFetch(bool, int)                           {}
-func (nopReporter) BridgeAuthentication(string)                         {}
+func (nopReporter) BridgeLDAPHealth(bool, string)                       {}
+func (nopReporter) BridgeJWKSFetch(bool, []string)                      {}
+func (nopReporter) BridgeAuthentication(string, time.Duration)          {}
+func (nopReporter) BridgeDirectoryInfo(string, int)                     {}
 func (nopReporter) BridgeLockoutPolicy(string, int, int, int, int, int) {}
 
 // Server is the directory bridge HTTP server.
@@ -341,13 +351,15 @@ func (s *Server) handleHealth(ctx context.Context, w http.ResponseWriter, log *s
 			ServerName: s.cfg.LDAP.serverName,
 		},
 	}
+	errKind := ""
 	if err := s.dir.Ping(ctx); err != nil {
-		log.Warn("bridge_health_degraded", "error_kind", errorKind(err))
+		errKind = errorKind(err)
+		log.Warn("bridge_health_degraded", "error_kind", errKind)
 		resp.Status = "degraded"
 		resp.LDAP.Reachable = false
 	}
 	if ctx.Err() == nil { // a caller that went away says nothing about the directory
-		s.report.BridgeLDAPHealth(resp.LDAP.Reachable)
+		s.report.BridgeLDAPHealth(resp.LDAP.Reachable, errKind)
 	}
 	writeJSON(w, http.StatusOK, resp)
 }

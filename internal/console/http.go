@@ -36,13 +36,17 @@ type route struct {
 // routes maps path -> method -> route. Anything else is 404 (unknown path)
 // or 405 (known path, other method).
 var routes = map[string]map[string]route{
-	"/static/console.css": {http.MethodGet: {authNone, (*Server).handleCSS}},
+	"/static/console.css":         {http.MethodGet: {authNone, (*Server).handleCSS}},
+	"/static/kumo-standalone.css": {http.MethodGet: {authNone, (*Server).handleCSS}},
 	"/login": {
 		http.MethodGet:  {authNone, (*Server).handleLoginPage},
 		http.MethodPost: {authLogin, (*Server).handleLogin},
 	},
 	"/logout":                {http.MethodPost: {authSession, (*Server).handleLogout}},
 	"/":                      {http.MethodGet: {authSession, (*Server).handleOverview}},
+	"/connection":            {http.MethodGet: {authSession, (*Server).handleConnectionPage}},
+	"/activity":              {http.MethodGet: {authSession, (*Server).handleActivityPage}},
+	"/keys":                  {http.MethodGet: {authSession, (*Server).handleKeysPage}},
 	"/checks":                {http.MethodGet: {authSession, (*Server).handleChecksPage}},
 	"/checks/run":            {http.MethodPost: {authSession, (*Server).handleChecksRun}},
 	"/routes":                {http.MethodGet: {authSession, (*Server).handleRoutesPage}},

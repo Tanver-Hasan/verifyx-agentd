@@ -1,0 +1,49 @@
+{{define "content"}}{{with .Body}}
+{{template "tiles" .Tiles}}
+<section class="card" aria-labelledby="results-h">
+<div class="card-head"><h2 id="results-h">Results by cause</h2></div>
+{{if .Results}}{{with .ResultBars}}{{template "bars" .}}{{end}}
+<div class="table-wrap"><table>
+<caption class="visually-hidden">Credential checks by result since the agent started</caption>
+<thead><tr><th scope="col">Result</th><th scope="col">Meaning</th><th scope="col" class="num">Checks</th></tr></thead>
+<tbody>
+{{range .Results}}<tr><th scope="row"><code>{{.Code}}</code></th><td>{{.Meaning}}</td><td class="num">{{.Count}}</td></tr>
+{{end}}</tbody>
+</table></div>
+{{else}}<p class="empty">No credential check has run since the agent started. VerifyX sends one when a user signs in with a directory password.</p>
+{{end}}</section>
+<section class="card" aria-labelledby="latency-h">
+<div class="card-head"><h2 id="latency-h">How long checks take</h2></div>
+{{if .Latency.Samples}}<table class="kv">
+<caption class="visually-hidden">Credential check duration over the last {{.Latency.Samples}} checks</caption>
+<tbody>
+<tr><th scope="row">Median</th><td>{{ms .Latency.P50}}</td></tr>
+<tr><th scope="row">95th percentile</th><td>{{ms .Latency.P95}}</td></tr>
+<tr><th scope="row">Longest</th><td>{{ms .Latency.Max}}</td></tr>
+<tr><th scope="row">Over the last</th><td>{{.Latency.Samples}} check{{plural .Latency.Samples "" "s"}}</td></tr>
+</tbody>
+</table>
+{{with .Spark}}{{template "spark" .}}{{end}}
+<p class="muted">A check searches for the user, binds as them on a separate connection and reads their groups. Slow checks usually mean a slow or distant domain controller.</p>
+{{else}}<p class="empty">No durations yet.</p>
+{{end}}</section>
+<section class="card" aria-labelledby="authz-h">
+<div class="card-head"><h2 id="authz-h">Request authorisation</h2></div>
+<p class="muted">Every request from VerifyX must carry a token signed by VerifyX for this connector. Denied requests never reach the directory.</p>
+<table class="kv">
+<caption class="visually-hidden">Requests from VerifyX since the agent started</caption>
+<tbody>
+{{range .Requests.Rows}}<tr><th scope="row">{{.Key}}</th><td>{{.Value}}</td></tr>
+{{end}}</tbody>
+</table>
+{{if .Denials}}{{with .DenyBars}}{{template "bars" .}}{{end}}
+<div class="table-wrap"><table>
+<caption>Denials by reason</caption>
+<thead><tr><th scope="col">Reason</th><th scope="col" class="num">Requests</th></tr></thead>
+<tbody>{{range .Denials}}<tr><th scope="row"><code>{{.Code}}</code></th><td class="num">{{.Count}}</td></tr>
+{{end}}</tbody>
+</table></div>
+{{else}}<p class="empty">No request has been denied since the agent started.</p>
+{{end}}</section>
+<p class="cli">Command line: <code>verifyx-agentd status</code> (the sign-ins line; <code>--json</code> for latency, in-flight and paused counts) and <code>verifyx-agentd events --event bridge_verify_credentials</code>.</p>
+{{end}}{{end}}

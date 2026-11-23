@@ -6,23 +6,37 @@ import (
 	"os"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/bridge/ldapconn"
 )
 
 type fakeReporter struct {
-	mu      sync.Mutex
-	auth    []string // "allow" or the deny reason
-	health  []bool
-	fetches [][2]any
-	results []string
-	lockout []lockoutReport
+	mu          sync.Mutex
+	auth        []string // "allow" or the deny reason
+	health      []bool
+	fetches     [][2]any
+	results     []string
+	lockout     []lockoutReport
+	dirInfo     [][2]any
+	healthKinds []string
+	durations   []time.Duration
 }
 
-func (r *fakeReporter) BridgeAuthentication(result string) {
+func (r *fakeReporter) BridgeAuthentication(result string, d time.Duration) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.results = append(r.results, result)
+	r.durations = append(r.durations, d)
+}
+
+func (r *fakeReporter) lastDuration() time.Duration {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.durations) == 0 {
+		return -1
+	}
+	return r.durations[len(r.durations)-1]
 }
 
 func (r *fakeReporter) BridgeAuth(allowed bool, reason string) {
@@ -35,16 +49,23 @@ func (r *fakeReporter) BridgeAuth(allowed bool, reason string) {
 	r.auth = append(r.auth, reason)
 }
 
-func (r *fakeReporter) BridgeLDAPHealth(reachable bool) {
+func (r *fakeReporter) BridgeLDAPHealth(reachable bool, kind string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.health = append(r.health, reachable)
+	r.healthKinds = append(r.healthKinds, kind)
 }
 
-func (r *fakeReporter) BridgeJWKSFetch(ok bool, keys int) {
+func (r *fakeReporter) BridgeJWKSFetch(ok bool, kids []string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.fetches = append(r.fetches, [2]any{ok, keys})
+	r.fetches = append(r.fetches, [2]any{ok, len(kids)})
+}
+
+func (r *fakeReporter) BridgeDirectoryInfo(kind string, ncs int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.dirInfo = append(r.dirInfo, [2]any{kind, ncs})
 }
 
 // newReportingHarness is newHarness with a reporter wired in.
@@ -77,16 +98,23 @@ func TestBridgeReportsAuthHealthAndJWKS(t *testing.T) {
 	if w := h.do(http.MethodGet, routeHealth, nil, true); w.Code != http.StatusOK {
 		t.Fatalf("status = %d", w.Code)
 	}
+	h.dir.mu.Lock()
+	h.dir.pingErr = ldapconn.ErrBindFailed
+	h.dir.mu.Unlock()
+	h.do(http.MethodGet, routeHealth, nil, true)
 	// Unknown paths are not authorisation decisions.
 	h.do(http.MethodGet, "/healthz", nil, true)
 
 	rep.mu.Lock()
 	defer rep.mu.Unlock()
-	if len(rep.auth) != 3 || rep.auth[0] != "missing_authorization" || rep.auth[1] != "allow" || rep.auth[2] != "allow" {
+	if len(rep.auth) != 4 || rep.auth[0] != "missing_authorization" || rep.auth[1] != "allow" || rep.auth[2] != "allow" {
 		t.Fatalf("auth = %v", rep.auth)
 	}
-	if len(rep.health) != 2 || !rep.health[0] || rep.health[1] {
+	if len(rep.health) != 3 || !rep.health[0] || rep.health[1] || rep.health[2] {
 		t.Fatalf("health = %v", rep.health)
+	}
+	if rep.healthKinds[0] != "" || rep.healthKinds[1] != "unavailable" || rep.healthKinds[2] != "bind_failed" {
+		t.Fatalf("health error kinds = %q", rep.healthKinds)
 	}
 	if len(rep.fetches) != 1 || rep.fetches[0] != [2]any{true, 1} {
 		t.Fatalf("jwks fetches = %v", rep.fetches)
@@ -173,4 +201,36 @@ func (r *fakeReporter) lockouts() []lockoutReport {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return append([]lockoutReport(nil), r.lockout...)
+}
+
+func TestPausedUsersAndInFlightAreCountsOnly(t *testing.T) {
+	now := time.Date(2026, 11, 23, 9, 0, 0, 0, time.UTC)
+	th := newFailureThrottle(time.Minute, func() time.Time { return now })
+	b := Budget{MaxFailures: 2, Cooldown: time.Minute}
+	for _, dn := range []string{"CN=a,DC=x", "CN=b,DC=x", "CN=c,DC=x"} {
+		k := th.key(dn)
+		for range 2 {
+			if _, ok := th.begin(k, b); ok {
+				th.end(k, dn != "CN=c,DC=x", false, b)
+			}
+		}
+	}
+	if got := th.paused(); got != 2 {
+		t.Fatalf("paused = %d, want 2", got)
+	}
+	now = now.Add(2 * time.Minute)
+	if got := th.paused(); got != 0 {
+		t.Fatalf("paused after the cool-down = %d", got)
+	}
+	g := newRateGate(3, 60, func() time.Time { return now })
+	r1, _ := g.acquire()
+	r2, _ := g.acquire()
+	if g.inFlight() != 2 {
+		t.Fatalf("in flight = %d", g.inFlight())
+	}
+	r1()
+	r2()
+	if g.inFlight() != 0 {
+		t.Fatal("in flight after release")
+	}
 }

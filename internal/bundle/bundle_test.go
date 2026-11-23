@@ -423,3 +423,28 @@ func TestBundleTransportDebugSectionIsSeparate(t *testing.T) {
 		}
 	}
 }
+
+func TestContentsDescribesEveryFileWritten(t *testing.T) {
+	reg := status.New(status.Config{Version: "9.9.9", ConnectorID: "conn_abc", ControlPlane: "https://127.0.0.1:1"})
+	reg.AddTransportDebugLine(`{"level":"info"}`)
+	f := newFixture(t, false)
+	files, _ := build(t, f)
+	for name := range bundleFiles(t, reg) {
+		files[name] = nil
+	}
+	described := map[string]bool{}
+	for _, c := range Contents {
+		described[c.Name] = true
+		if c.Holds == "" {
+			t.Errorf("%s has no description", c.Name)
+		}
+		if _, ok := files[c.Name]; !ok {
+			t.Errorf("Contents lists %s, which Write never produced here", c.Name)
+		}
+	}
+	for name := range files {
+		if !described[name] {
+			t.Errorf("Write produced %s, which Contents does not describe", name)
+		}
+	}
+}

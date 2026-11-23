@@ -14,18 +14,83 @@ import (
 
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/allowlist"
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/bridge"
+	"github.com/Tanver-Hasan/verifyx-agentd/internal/bundle"
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/doctor"
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/status"
 )
 
-func (s *Server) handleCSS(w http.ResponseWriter, _ *http.Request, _ *session) {
-	css, err := assets.ReadFile("static/console.css")
+func (s *Server) handleCSS(w http.ResponseWriter, r *http.Request, _ *session) {
+	css, err := assets.ReadFile("static/" + strings.TrimPrefix(r.URL.Path, "/static/"))
 	if err != nil {
 		http.Error(w, "not found", http.StatusNotFound)
 		return
 	}
 	w.Header().Set("Content-Type", "text/css; charset=utf-8")
 	_, _ = w.Write(css)
+}
+
+// ---- shared view pieces ------------------------------------------------------
+
+// row is one key/value line of a card.
+type row struct{ Key, Value string }
+
+// card is a titled key/value table with an optional state badge.
+type card struct {
+	ID    string
+	Name  string
+	State string // "ok", "warn", "bad", "off" or "" (no badge)
+	Word  string // the badge text
+	Note  string
+	Rows  []row
+}
+
+type tile struct{ Label, Value, Note string }
+
+func okOr(ok bool) string {
+	if ok {
+		return "ok"
+	}
+	return "warn"
+}
+
+var stateWords = map[string]string{"ok": "Working", "warn": "Attention", "bad": "Failing", "off": "Not checked yet"}
+
+func badge(c card) card {
+	if c.Word == "" {
+		c.Word = stateWords[c.State]
+	}
+	return c
+}
+
+func orDash(v string) string {
+	if v == "" {
+		return "–"
+	}
+	return v
+}
+
+func yesNo(b *bool, unknown string) string {
+	if b == nil {
+		return unknown
+	}
+	if *b {
+		return "yes"
+	}
+	return "no"
+}
+
+func skewWords(sec *int64) string {
+	if sec == nil {
+		return "not measured yet"
+	}
+	return fmt.Sprintf("%+d s (this host minus the control plane)", *sec)
+}
+
+var healthReportWords = map[string]string{
+	status.HealthReportStored:   "stored by the control plane",
+	status.HealthReportRejected: "rejected by the control plane (the heartbeat still counted)",
+	status.HealthReportAbsent:   "not received by the control plane",
+	status.HealthReportUnknown:  "unknown (no answer yet, or an older control plane)",
 }
 
 // ---- sign-in -------------------------------------------------------------
@@ -99,188 +164,56 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request, _ *session
 	seeOther(w, r, "/login", url.Values{"m": {"out"}})
 }
 
-// ---- overview --------------------------------------------------------------
+// ---- diagnostics -------------------------------------------------------------
 
-type row struct{ Key, Value string }
-
-type card struct {
-	Name  string
-	State string // "ok", "attention", "off"
-	Rows  []row
+type checkRow struct {
+	Name, Status, Duration, Summary, Hint string
 }
-
-type reasonView struct {
-	Code    string
-	Summary string
-	Action  string
-}
-
-type overviewView struct {
-	Snap    status.Snapshot
-	Reasons []reasonView
-	Cards   []card
-}
-
-var refreshChoices = map[string]int{"": 0, "10": 10, "30": 30, "60": 60}
-
-func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request, sess *session) {
-	refresh, ok := refreshChoices[r.URL.Query().Get("refresh")]
-	if !ok {
-		s.renderMessage(w, r, sess, http.StatusBadRequest, "Unknown refresh interval", "Use 10, 30 or 60 seconds, or turn refresh off.")
-		return
-	}
-	snap := s.deps.Status.Snapshot()
-	v := overviewView{Snap: snap, Cards: cards(snap)}
-	for _, code := range snap.Overall.Reasons {
-		e := status.Explain(code)
-		v.Reasons = append(v.Reasons, reasonView{Code: code, Summary: e.Summary, Action: e.Action})
-	}
-	p := s.basePage(sess, "Overview", "overview")
-	p.Refresh = refresh
-	p.Body = v
-	s.render(w, http.StatusOK, "overview", p)
-}
-
-func when(t *time.Time) string {
-	if t == nil || t.IsZero() {
-		return "never"
-	}
-	return t.UTC().Format("2006-01-02 15:04:05 UTC")
-}
-
-func okOr(ok bool) string {
-	if ok {
-		return "ok"
-	}
-	return "attention"
-}
-
-func cards(s status.Snapshot) []card {
-	cp := s.ControlPlane
-	hb := card{Name: "Control plane", State: okOr(cp.LastAttemptAt != nil && cp.ConsecutiveFailures == 0), Rows: []row{
-		{"Host", s.Agent.ControlPlaneHost},
-		{"Last heartbeat sent", when(cp.LastAttemptAt)},
-		{"Last heartbeat accepted", when(cp.LastSuccessAt)},
-		{"Failures in a row", strconv.Itoa(cp.ConsecutiveFailures)},
-		{"Health report", healthReportWords[cp.HealthReport]},
-		{"Clock skew", skewWords(cp.ClockSkewSeconds)},
-	}}
-	if cp.LastErrorKind != "" {
-		hb.Rows = append(hb.Rows, row{"Last error", cp.LastErrorKind})
-	}
-
-	t := s.Tunnel
-	ready := "unknown"
-	if t.Ready != nil {
-		ready = map[bool]string{true: "yes", false: "no"}[*t.Ready]
-	}
-	tunnel := card{Name: "Tunnel", State: okOr(t.State == status.TunnelRunning && t.Ready != nil && *t.Ready), Rows: []row{
-		{"Transport", t.State},
-		{"Connected to the connector network", ready},
-		{"Connections", strconv.Itoa(t.Connections)},
-		{"Restarts", strconv.Itoa(t.RestartCount)},
-		{"Transport version", orDash(t.TransportVersion)},
-		{"Readiness last read", when(t.LastMetricsReadAt)},
-	}}
-	if t.LastExitReason != "" {
-		tunnel.Rows = append(tunnel.Rows, row{"Last exit", t.LastExitReason})
-	}
-
-	rt := s.Routes
-	routes := card{Name: "Routes", State: okOr(!rt.FailClosed && rt.LastSyncSuccessAt != nil && rt.LastSyncErrorKind == ""), Rows: []row{
-		{"Allowed routes", strconv.Itoa(rt.Count)},
-		{"Agent routes", strconv.Itoa(rt.CountByKind[status.RouteKindAgent])},
-		{"First-party routes", strconv.Itoa(rt.CountByKind[status.RouteKindFirstParty])},
-		{"Last sync", when(rt.LastSyncSuccessAt)},
-	}}
-	if rt.LastSyncErrorKind != "" {
-		routes.Rows = append(routes.Rows, row{"Last sync error", rt.LastSyncErrorKind})
-	}
-	if rt.FailClosed {
-		routes.Rows = append(routes.Rows, row{"Denying all routes", rt.FailClosedReason})
-	}
-
-	b := s.Bridge
-	bridgeCard := card{Name: "Directory bridge", State: "off", Rows: []row{{"Enabled", "no"}}}
-	jwks := card{Name: "Token keys (JWKS)", State: "off", Rows: []row{{"Used by", "the directory bridge, which is off"}}}
-	if b.Enabled {
-		reach := "not checked yet"
-		if b.LDAPReachable != nil {
-			reach = map[bool]string{true: "yes", false: "no"}[*b.LDAPReachable]
-		}
-		bridgeCard = card{Name: "Directory bridge", State: okOr(b.LDAPReachable == nil || *b.LDAPReachable), Rows: []row{
-			{"Listening on", b.Listen},
-			{"Directory", b.LDAPServerName + " (" + b.LDAPTLSMode + ")"},
-			{"Directory reachable", reach},
-			{"Last health check", when(b.LDAPCheckedAt)},
-			{"Open paged searches", strconv.Itoa(b.OpenCursors)},
-			{"Requests allowed", strconv.FormatUint(b.Requests.Authorized, 10)},
-			{"Requests denied", strconv.FormatUint(b.Requests.Denied, 10)},
-		}}
-		fetched := "not fetched yet"
-		if b.JWKS.LastFetchOK != nil {
-			fetched = map[bool]string{true: "ok", false: "failed"}[*b.JWKS.LastFetchOK]
-		}
-		jwks = card{Name: "Token keys (JWKS)", State: okOr(b.JWKS.LastFetchOK == nil || *b.JWKS.LastFetchOK), Rows: []row{
-			{"Last fetch", fetched},
-			{"Last fetch at", when(b.JWKS.LastFetchAt)},
-			{"Last success", when(b.JWKS.LastSuccessAt)},
-			{"Signing keys", strconv.Itoa(b.JWKS.KeyCount)},
-		}}
-	}
-	return []card{hb, tunnel, routes, bridgeCard, jwks}
-}
-
-var healthReportWords = map[string]string{
-	status.HealthReportStored:   "stored by the control plane",
-	status.HealthReportRejected: "rejected by the control plane (the heartbeat still counted)",
-	status.HealthReportAbsent:   "not received by the control plane",
-	status.HealthReportUnknown:  "unknown (no answer yet, or an older control plane)",
-}
-
-func skewWords(sec *int64) string {
-	if sec == nil {
-		return "not measured yet"
-	}
-	return fmt.Sprintf("%+d s (this host minus the control plane)", *sec)
-}
-
-func orDash(v string) string {
-	if v == "" {
-		return "–"
-	}
-	return v
-}
-
-// ---- checks ----------------------------------------------------------------
 
 type checksView struct {
-	Result  *checksResult
-	Running bool
-	Bridge  bool
-	Failed  int
-	Warned  int
+	At       time.Time
+	Duration time.Duration
+	Has      bool
+	Rows     []checkRow
+	Running  bool
+	Bridge   bool
+	Tiles    []tile
+	Failed   int
+	Warned   int
 }
 
 func (s *Server) handleChecksPage(w http.ResponseWriter, r *http.Request, sess *session) {
-	p := s.basePage(sess, "Checks", "checks")
+	p := s.basePage(sess, "Diagnostics", "checks")
 	switch r.URL.Query().Get("m") {
 	case "":
 	case "busy":
 		p.Notice, p.NoticeBad = "A check run is already in progress. Wait for it to finish, then run the checks again.", true
 	default:
-		s.renderMessage(w, r, sess, http.StatusBadRequest, "Unknown parameter", "Open the checks page without parameters.")
+		s.renderMessage(w, r, sess, http.StatusBadRequest, "Unknown parameter", "Open the diagnostics page without parameters.")
 		return
 	}
-	v := checksView{Result: s.sessionChecks(sess), Running: s.checksRunning.Load(), Bridge: s.deps.Directory != nil}
-	if v.Result != nil {
-		for _, rep := range v.Result.Reports {
-			switch {
-			case rep.Failed():
-				v.Failed++
-			case rep.Status == doctor.StatusWarn:
-				v.Warned++
+	v := checksView{Running: s.checksRunning.Load(), Bridge: s.deps.Directory != nil}
+	if res := s.sessionChecks(sess); res != nil {
+		v.Has, v.At, v.Duration = true, res.At, res.Duration
+		counts := map[string]int{}
+		for _, rep := range res.Reports {
+			st := rep.Status
+			if rep.Failed() {
+				st = doctor.StatusFail
 			}
+			counts[st]++
+			// Text(false): the summary without host names (Detail may hold
+			// the connector network's host names; never rendered).
+			v.Rows = append(v.Rows, checkRow{Name: rep.Name, Status: st,
+				Duration: (time.Duration(rep.DurationMS) * time.Millisecond).String(), Summary: rep.Text(false), Hint: rep.Hint})
+		}
+		v.Failed, v.Warned = counts[doctor.StatusFail], counts[doctor.StatusWarn]
+		v.Tiles = []tile{
+			{"Checks", strconv.Itoa(len(res.Reports)), "in " + res.Duration.Round(time.Millisecond).String()},
+			{"Passed", strconv.Itoa(counts[doctor.StatusOK]), ""},
+			{"Warnings", strconv.Itoa(v.Warned), ""},
+			{"Failed", strconv.Itoa(v.Failed), ""},
+			{"Skipped", strconv.Itoa(counts[doctor.StatusSkipped]), "after a failure they depend on"},
 		}
 	}
 	p.Body = v
@@ -312,7 +245,7 @@ func (s *Server) handleChecksRun(w http.ResponseWriter, r *http.Request, sess *s
 	seeOther(w, r, "/checks", nil)
 }
 
-// ---- routes ----------------------------------------------------------------
+// ---- synced from VerifyX -----------------------------------------------------
 
 type routeRow struct {
 	Name     string
@@ -320,11 +253,23 @@ type routeRow struct {
 	Upstream string
 	Methods  string
 	Paths    string
+	Scopes   string
+	VPC      string
 }
 
+type reportField struct{ Field, Value string }
+
+type placeRow struct{ What, Where, How string }
+
 type routesView struct {
-	Routes []routeRow
-	State  status.Routes
+	Routes     []routeRow
+	Sync       card
+	Report     []reportField
+	ReportAt   string
+	ReportSent bool
+	Answer     string
+	Places     []placeRow
+	Bridge     bool
 }
 
 var syncNotices = map[string]struct {
@@ -336,27 +281,128 @@ var syncNotices = map[string]struct {
 	"limited": {"A sync ran less than 10 seconds ago. Wait a moment and try again.", true},
 }
 
+var failClosedWords = map[string]string{
+	"load_failed":      "the saved list on this host could not be read",
+	"unauthorized":     "the control plane no longer accepts this agent's credential",
+	"forbidden":        "the control plane refused this connector",
+	"not_found":        "the control plane does not know this connector (deleted?)",
+	"invalid_response": "the control plane sent a list the agent could not accept",
+}
+
 func (s *Server) handleRoutesPage(w http.ResponseWriter, r *http.Request, sess *session) {
-	p := s.basePage(sess, "Routes", "routes")
+	p := s.basePage(sess, "Synced from VerifyX", "routes")
 	if m := r.URL.Query().Get("m"); m != "" {
 		n, ok := syncNotices[m]
 		if !ok {
-			s.renderMessage(w, r, sess, http.StatusBadRequest, "Unknown parameter", "Open the routes page without parameters.")
+			s.renderMessage(w, r, sess, http.StatusBadRequest, "Unknown parameter", "Open the page without parameters.")
 			return
 		}
 		p.Notice, p.NoticeBad = n.text, n.bad
 	}
 	list := s.deps.Routes()
 	sort.Slice(list, func(i, j int) bool { return list[i].RouteName < list[j].RouteName })
-	v := routesView{State: s.deps.Status.Snapshot().Routes}
+	snap := s.deps.Status.Snapshot()
+	st := snap.Routes
+	v := routesView{Bridge: s.deps.Directory != nil}
+	state := okOr(!st.FailClosed && st.LastSyncSuccessAt != nil && st.LastSyncErrorKind == "")
+	if st.FailClosed {
+		state = "bad"
+	}
+	v.Sync = badge(card{ID: "sync-h", Name: "Route list", State: state, Rows: []row{
+		{"Routes allowed", strconv.Itoa(st.Count)},
+		{"Agent routes", strconv.Itoa(st.CountByKind[status.RouteKindAgent])},
+		{"First-party routes", strconv.Itoa(st.CountByKind[status.RouteKindFirstParty])},
+		{"Last sync attempt", when(st.LastSyncAttemptAt)},
+		{"Last successful sync", when(st.LastSyncSuccessAt)},
+		{"Last sync error", orDash(st.LastSyncErrorKind)},
+	}})
+	if st.FailClosed {
+		reason := failClosedWords[st.FailClosedReason]
+		if reason == "" {
+			reason = st.FailClosedReason
+		}
+		v.Sync.Rows = append(v.Sync.Rows, row{"Denying every route", "yes, because " + reason})
+		v.Sync.Word = "Denying all routes"
+	} else {
+		v.Sync.Rows = append(v.Sync.Rows, row{"Denying every route", "no"})
+	}
 	for _, rt := range list {
 		v.Routes = append(v.Routes, routeRow{
 			Name: rt.RouteName, Kind: kindOf(rt), Upstream: rt.Upstream,
 			Methods: orAll(rt.Allow.Methods), Paths: orAll(rt.Allow.Paths),
+			Scopes: orNone(rt.RequiredGrantScopes), VPC: orDash(rt.VpcType),
 		})
 	}
+	v.Answer = healthReportWords[snap.ControlPlane.HealthReport]
+	if s.deps.LastReport != nil {
+		if rep := s.deps.LastReport(); rep != nil {
+			v.ReportSent, v.ReportAt = true, at(rep.At)
+			v.Report = reportFields(rep.Health)
+		}
+	}
+	v.Places = places(v.Bridge)
 	p.Body = v
 	s.render(w, http.StatusOK, "routes", p)
+}
+
+// reportFields lists the health report's fields as sent, except the
+// connector transport's version tag (agent-to-service only; see package
+// heartbeat).
+func reportFields(h heartbeatHealth) []reportField {
+	out := []reportField{{"overall", orDash(h.Overall)}, {"reasons", orNone(h.Reasons)}}
+	if h.UptimeSeconds != nil {
+		out = append(out, reportField{"uptime_seconds", strconv.FormatInt(*h.UptimeSeconds, 10)})
+	}
+	out = append(out, reportField{"os", orDash(h.OS)}, reportField{"arch", orDash(h.Arch)})
+	if t := h.Tunnel; t != nil {
+		out = append(out, reportField{"tunnel.ready", yesNo(t.Ready, "unknown (not sent)")},
+			reportField{"tunnel.connections", strconv.Itoa(t.Connections)})
+	}
+	if rt := h.Routes; rt != nil {
+		out = append(out, reportField{"routes.count", strconv.Itoa(rt.Count)},
+			reportField{"routes.agent", strconv.Itoa(rt.Agent)},
+			reportField{"routes.first_party", strconv.Itoa(rt.FirstParty)},
+			reportField{"routes.fail_closed", strconv.FormatBool(rt.FailClosed)})
+	}
+	if b := h.Bridge; b != nil {
+		out = append(out, reportField{"bridge.enabled", strconv.FormatBool(b.Enabled)})
+		if b.Enabled {
+			tls := b.TLSMode
+			if tls == "" {
+				tls = "null"
+			}
+			out = append(out, reportField{"bridge.ldap_reachable", yesNo(b.LDAPReachable, "null (not checked yet)")},
+				reportField{"bridge.tls_mode", tls},
+				reportField{"bridge.open_cursors", strconv.Itoa(b.OpenCursors)},
+				reportField{"bridge.denied_requests", strconv.FormatInt(b.DeniedRequests, 10)})
+		}
+	}
+	skew := "not sent (not measured yet)"
+	if h.ClockSkewSeconds != nil {
+		skew = strconv.FormatInt(*h.ClockSkewSeconds, 10)
+	}
+	return append(out, reportField{"clock_skew_seconds", skew})
+}
+
+// places says, for each group of settings, where it is defined.
+func places(bridgeOn bool) []placeRow {
+	rows := []placeRow{
+		{"Routes this connector may reach (upstreams, methods, paths, grant scopes)", "VerifyX", "Edited in the VerifyX console; this agent pulls the list every 30 seconds (Sync now above)."},
+		{"Which sign-in names use this directory, and who may use it", "VerifyX", "The tenant's connection settings in the VerifyX console."},
+		{"The connector's identity (connector id, credential)", "This agent", "The state file, written once by \"verifyx-agentd enroll\"."},
+	}
+	if bridgeOn {
+		rows = append(rows,
+			placeRow{"Directory server, TLS, base DN", "Bridge config file on this host", "ldap.url, ldap.start_tls, ldap.server_name, ldap.ca_file, ldap.base_dn."},
+			placeRow{"Service account", "Bridge config file on this host", "ldap.bind_dn and the bind password file or variable; never sent to VerifyX."},
+			placeRow{"Attributes VerifyX may read and search", "Bridge config file on this host", "ldap.allowed_attributes, login_attributes, default_attributes."},
+			placeRow{"Sign-in limits", "Bridge config file on this host", "auth.max_failures, failure_window, cooldown, max_concurrent, rate_per_minute; capped by the directory's lockout policy."},
+			placeRow{"Password-encryption key", "This agent", "bridge-hpke.key beside the state file; rotated with \"verifyx-agentd bridge key rotate\"; only the public key goes to VerifyX."},
+		)
+	} else {
+		rows = append(rows, placeRow{"Directory bridge (directory server, service account, attributes, limits)", "Bridge config file on this host", "Off: start the agent with --bridge-config to enable it."})
+	}
+	return rows
 }
 
 func kindOf(r allowlist.Route) string {
@@ -369,6 +415,13 @@ func kindOf(r allowlist.Route) string {
 func orAll(v []string) string {
 	if len(v) == 0 {
 		return "all"
+	}
+	return strings.Join(v, ", ")
+}
+
+func orNone(v []string) string {
+	if len(v) == 0 {
+		return "none"
 	}
 	return strings.Join(v, ", ")
 }
@@ -391,265 +444,6 @@ func (s *Server) handleRoutesSync(w http.ResponseWriter, r *http.Request, _ *ses
 	seeOther(w, r, "/routes", url.Values{"m": {"ok"}})
 }
 
-// ---- directory -------------------------------------------------------------
-
-const (
-	defaultTestFilter = "(objectClass=*)"
-	testPageSize      = 100
-	shownEntries      = 5
-	maxFilterInput    = 4096
-)
-
-type resultView struct {
-	Kind    string // "test" or "lookup"
-	Count   int
-	More    bool
-	Entries []bridge.QueryEntry
-	Groups  []string
-}
-
-type directoryView struct {
-	Config          bridge.EffectiveConfig
-	Host            string
-	Cert            *certResult
-	State           status.Bridge
-	DenyReasons     []row
-	Verify          bridge.VerifySettings
-	AuthResults     []row
-	KeyAge          string
-	LoginAttributes []string
-	Filter          string
-	Scope           string
-	LookupAttribute string
-	LookupValue     string
-	Result          *resultView
-	Error           string
-}
-
-func (s *Server) directoryView() directoryView {
-	d := s.deps.Directory
-	cfg := d.Effective()
-	v := directoryView{Config: cfg, LoginAttributes: d.LoginAttributes(), Filter: defaultTestFilter, Scope: "sub"}
-	if u, err := url.Parse(cfg.LDAP.URL); err == nil {
-		v.Host = u.Host
-	}
-	if len(v.LoginAttributes) > 0 {
-		v.LookupAttribute = v.LoginAttributes[0]
-	}
-	s.mu.Lock()
-	v.Cert = s.lastCert
-	s.mu.Unlock()
-	v.State = s.deps.Status.Snapshot().Bridge
-	for reason, n := range v.State.Requests.DeniedByReason {
-		v.DenyReasons = append(v.DenyReasons, row{reason, strconv.FormatUint(n, 10)})
-	}
-	sort.Slice(v.DenyReasons, func(i, j int) bool { return v.DenyReasons[i].Key < v.DenyReasons[j].Key })
-	v.Verify = d.VerifySettings()
-	for code, n := range v.State.Authentications.ByResult {
-		v.AuthResults = append(v.AuthResults, row{code, strconv.FormatUint(n, 10)})
-	}
-	sort.Slice(v.AuthResults, func(i, j int) bool { return v.AuthResults[i].Key < v.AuthResults[j].Key })
-	if k := v.State.HPKEKey.CreatedAt; k != nil {
-		v.KeyAge = humanAge(s.now().Sub(*k))
-	}
-	return v
-}
-
-func (s *Server) handleDirectoryPage(w http.ResponseWriter, r *http.Request, sess *session) {
-	if s.deps.Directory == nil {
-		s.renderMessage(w, r, sess, http.StatusNotFound, "Directory bridge is off",
-			"Start the agent with --bridge-config to enable the directory bridge and this page.")
-		return
-	}
-	p := s.basePage(sess, "Directory", "directory")
-	if m := r.URL.Query().Get("m"); m != "" {
-		switch m {
-		case "cert-limited":
-			p.Notice, p.NoticeBad = "The certificate was read less than 10 seconds ago. Wait a moment and try again.", true
-		default:
-			s.renderMessage(w, r, sess, http.StatusBadRequest, "Unknown parameter", "Open the directory page without parameters.")
-			return
-		}
-	}
-	p.Body = s.directoryView()
-	s.render(w, http.StatusOK, "directory", p)
-}
-
-// failureMessages explains search refusals and directory errors.
-var failureMessages = map[string]string{
-	"filter_attribute_not_allowed":       "The filter uses an attribute that is not on the allow-list (ldap.allowed_attributes in the bridge config).",
-	"attribute_not_allowed":              "An attribute is not on the allow-list (ldap.allowed_attributes in the bridge config).",
-	"malformed_filter":                   "The filter is not a valid LDAP filter. Use the RFC 4515 form, for example (objectClass=user).",
-	"bad_filter_length":                  "Enter a filter of at most 4096 characters.",
-	"filter_too_complex":                 "The filter has too many parts. Simplify it.",
-	"matching_rule_not_allowed":          "The filter uses a matching rule the bridge does not allow.",
-	"dn_attributes_not_allowed":          "The filter uses :dn:, which the bridge does not allow.",
-	"extensible_match_without_attribute": "An extensible match in the filter must name an attribute.",
-	"bad_scope":                          "Choose a scope: base, one level or subtree.",
-	"lookup_attribute_not_allowed":       "Choose a sign-in attribute from the list.",
-	"bad_lookup_value":                   "Enter a value of 1 to 256 characters.",
-	"page_size_out_of_range":             "The page size is outside the bridge's limit.",
-	"unavailable":                        "The directory could not be reached. Run the checks to see whether TCP, TLS or the bind fails.",
-	"bind_failed":                        "The directory rejected the service account. Check ldap.bind_dn and the bind password.",
-	"result_too_large":                   "The result is larger than the bridge returns in one page. Narrow the filter.",
-	"search_failed":                      "The directory refused the search. Check that the base DN exists and the service account may read it.",
-}
-
-func failureMessage(code string) string {
-	if m, ok := failureMessages[code]; ok {
-		return m
-	}
-	return "The search was refused (" + code + ")."
-}
-
-// oneField returns the single value of a form field, or "" and false when
-// it is missing or repeated.
-func oneField(r *http.Request, name string) (string, bool) {
-	v := r.PostForm[name]
-	if len(v) != 1 {
-		return "", false
-	}
-	return v[0], true
-}
-
-var scopes = map[string]bool{"base": true, "one": true, "sub": true}
-
-func (s *Server) handleDirectoryTest(w http.ResponseWriter, r *http.Request, sess *session) {
-	if s.deps.Directory == nil {
-		s.renderMessage(w, r, sess, http.StatusNotFound, "Directory bridge is off", "Start the agent with --bridge-config to use this tool.")
-		return
-	}
-	v := s.directoryView()
-	filter, ok1 := oneField(r, "filter")
-	scope, ok2 := oneField(r, "scope")
-	filter = strings.TrimSpace(filter)
-	v.Filter, v.Scope = filter, scope
-	p := s.basePage(sess, "Directory", "directory")
-	if !ok1 || !ok2 || filter == "" || len(filter) > maxFilterInput || !scopes[scope] {
-		s.action("directory_test", "invalid_input")
-		v.Error = "Enter a filter (at most 4096 characters) and choose a scope."
-		p.Body = v
-		s.render(w, http.StatusBadRequest, "directory", p)
-		return
-	}
-	if !s.dirLimit.allow(s.now()) {
-		s.action("directory_test", "rate_limited")
-		v.Error = "Too many directory queries in the last minute. Wait a moment and try again."
-		p.Body = v
-		s.render(w, http.StatusTooManyRequests, "directory", p)
-		return
-	}
-	ctx, cancel := context.WithTimeout(r.Context(), directoryTimout)
-	defer cancel()
-	res, err := s.deps.Directory.Query(ctx, bridge.Query{Scope: scope, Filter: filter, PageSize: min(testPageSize, v.Config.MaxPageSize)})
-	if err != nil {
-		code := bridge.QueryFailure(err)
-		outcome := "failed"
-		status := http.StatusBadGateway
-		if bridge.IsRejected(err) {
-			outcome, status = "rejected", http.StatusBadRequest
-		}
-		s.action("directory_test", outcome)
-		v.Error = failureMessage(code)
-		p.Body = v
-		s.render(w, status, "directory", p)
-		return
-	}
-	s.action("directory_test", "ok")
-	shown := res.Entries
-	if len(shown) > shownEntries {
-		shown = shown[:shownEntries]
-	}
-	v.Result = &resultView{Kind: "test", Count: len(res.Entries), More: res.More, Entries: shown}
-	p.Body = v
-	s.render(w, http.StatusOK, "directory", p)
-}
-
-func (s *Server) handleDirectoryLookup(w http.ResponseWriter, r *http.Request, sess *session) {
-	if s.deps.Directory == nil {
-		s.renderMessage(w, r, sess, http.StatusNotFound, "Directory bridge is off", "Start the agent with --bridge-config to use this tool.")
-		return
-	}
-	v := s.directoryView()
-	attr, ok1 := oneField(r, "attribute")
-	value, ok2 := oneField(r, "value")
-	v.LookupAttribute = attr
-	p := s.basePage(sess, "Directory", "directory")
-	allowed := false
-	for _, a := range v.LoginAttributes {
-		allowed = allowed || a == attr
-	}
-	if !ok1 || !ok2 || !allowed || value == "" || len(value) > 256 {
-		s.action("directory_lookup", "invalid_input")
-		v.Error = "Choose a sign-in attribute and enter a value of 1 to 256 characters."
-		p.Body = v
-		s.render(w, http.StatusBadRequest, "directory", p)
-		return
-	}
-	v.LookupValue = value
-	if !s.dirLimit.allow(s.now()) {
-		s.action("directory_lookup", "rate_limited")
-		v.Error = "Too many directory queries in the last minute. Wait a moment and try again."
-		p.Body = v
-		s.render(w, http.StatusTooManyRequests, "directory", p)
-		return
-	}
-	ctx, cancel := context.WithTimeout(r.Context(), directoryTimout)
-	defer cancel()
-	res, err := s.deps.Directory.Lookup(ctx, attr, value)
-	if err != nil {
-		outcome, status := "failed", http.StatusBadGateway
-		if bridge.IsRejected(err) {
-			outcome, status = "rejected", http.StatusBadRequest
-		}
-		s.action("directory_lookup", outcome)
-		v.Error = failureMessage(bridge.QueryFailure(err))
-		p.Body = v
-		s.render(w, status, "directory", p)
-		return
-	}
-	s.action("directory_lookup", "ok")
-	rv := &resultView{Kind: "lookup", Count: len(res.Entries), More: res.More}
-	if len(res.Entries) > 0 {
-		rv.Entries = res.Entries[:1]
-		for _, a := range res.Entries[0].Attributes {
-			if strings.EqualFold(a.Name, "memberOf") || strings.HasPrefix(strings.ToLower(a.Name), "memberof;") {
-				rv.Groups = append(rv.Groups, a.Values...)
-			}
-		}
-	}
-	v.Result = rv
-	p.Body = v
-	s.render(w, http.StatusOK, "directory", p)
-}
-
-func (s *Server) handleDirectoryCertificate(w http.ResponseWriter, r *http.Request, sess *session) {
-	if s.deps.Directory == nil {
-		s.renderMessage(w, r, sess, http.StatusNotFound, "Directory bridge is off", "Start the agent with --bridge-config to use this tool.")
-		return
-	}
-	if !s.certLimit.allow(s.now()) {
-		s.action("directory_certificate", "rate_limited")
-		seeOther(w, r, "/directory", url.Values{"m": {"cert-limited"}})
-		return
-	}
-	ctx, cancel := context.WithTimeout(r.Context(), directoryTimout)
-	defer cancel()
-	info, err := s.deps.Directory.ProbeTLS(ctx)
-	res := &certResult{At: s.now(), Info: info}
-	outcome := "ok"
-	if err != nil {
-		outcome = "failed"
-		res.Info = nil
-		res.Err = "The TLS connection failed. Check ldap.ca_file and ldap.server_name, then run the checks for detail."
-	}
-	s.mu.Lock()
-	s.lastCert = res
-	s.mu.Unlock()
-	s.action("directory_certificate", outcome)
-	seeOther(w, r, "/directory", nil)
-}
-
 // ---- configuration ---------------------------------------------------------
 
 type configView struct {
@@ -657,6 +451,7 @@ type configView struct {
 	ConsoleListen string
 	Bridge        *bridge.EffectiveConfig
 	Verify        *bridge.VerifySettings
+	KeyFile       string
 }
 
 func (s *Server) handleConfigPage(w http.ResponseWriter, _ *http.Request, sess *session) {
@@ -666,13 +461,14 @@ func (s *Server) handleConfigPage(w http.ResponseWriter, _ *http.Request, sess *
 		v.Bridge = &e
 		vs := s.deps.Directory.VerifySettings()
 		v.Verify = &vs
+		v.KeyFile = keyFile(s.deps.Settings.StatePath)
 	}
 	p := s.basePage(sess, "Configuration", "config")
 	p.Body = v
 	s.render(w, http.StatusOK, "config", p)
 }
 
-// ---- logs ------------------------------------------------------------------
+// ---- events ------------------------------------------------------------------
 
 const logsPerPage = 50
 
@@ -682,10 +478,12 @@ var (
 )
 
 type logRow struct {
-	Time   time.Time
-	Level  string
-	Event  string
-	Fields string
+	Time      time.Time
+	Level     string
+	LevelCls  string
+	Event     string
+	RequestID string
+	Fields    string
 }
 
 type logsView struct {
@@ -699,6 +497,8 @@ type logsView struct {
 	FilterRejected bool
 }
 
+var levelClass = map[string]string{"debug": "off", "info": "info", "warn": "warn", "error": "bad"}
+
 func (s *Server) handleLogsPage(w http.ResponseWriter, r *http.Request, sess *session) {
 	q := r.URL.Query()
 	level, event, pageStr := q.Get("level"), q.Get("event"), q.Get("page")
@@ -706,7 +506,7 @@ func (s *Server) handleLogsPage(w http.ResponseWriter, r *http.Request, sess *se
 	if pageStr != "" {
 		n, err := strconv.Atoi(pageStr)
 		if err != nil || n < 1 || n > 1000 {
-			s.renderMessage(w, r, sess, http.StatusBadRequest, "Invalid page number", "Use a page number from the links at the bottom of the logs page.")
+			s.renderMessage(w, r, sess, http.StatusBadRequest, "Invalid page number", "Use a page number from the links at the bottom of the events page.")
 			return
 		}
 		page = n
@@ -726,7 +526,9 @@ func (s *Server) handleLogsPage(w http.ResponseWriter, r *http.Request, sess *se
 		if event != "" && !strings.Contains(e.Event, event) {
 			continue
 		}
-		rows = append(rows, logRow{Time: e.Time, Level: e.Level, Event: e.Event, Fields: formatFields(e.Fields)})
+		reqID, _ := e.Fields["request_id"].(string)
+		rows = append(rows, logRow{Time: e.Time, Level: e.Level, LevelCls: levelClass[e.Level], Event: e.Event,
+			RequestID: reqID, Fields: formatFields(e.Fields, "request_id")})
 	}
 	v := logsView{Level: level, Event: event, Total: len(rows), Page: page, LevelOptions: []string{"debug", "info", "warn", "error"}}
 	v.Pages = max(1, (len(rows)+logsPerPage-1)/logsPerPage)
@@ -753,18 +555,20 @@ func (s *Server) handleLogsPage(w http.ResponseWriter, r *http.Request, sess *se
 	if page < v.Pages {
 		v.NextURL = link(page + 1)
 	}
-	p := s.basePage(sess, "Logs", "logs")
+	p := s.basePage(sess, "Events", "logs")
 	p.Body = v
 	s.render(w, http.StatusOK, "logs", p)
 }
 
-func formatFields(f map[string]any) string {
+// formatFields prints the allow-listed fields as key=value, sorted, without
+// the keys in skip.
+func formatFields(f map[string]any, skip ...string) string {
 	if len(f) == 0 {
 		return ""
 	}
 	keys := make([]string, 0, len(f))
 	for k := range f {
-		if status.AllowedEventField(k) {
+		if status.AllowedEventField(k) && !contains(skip, k) {
 			keys = append(keys, k)
 		}
 	}
@@ -776,10 +580,24 @@ func formatFields(f map[string]any) string {
 	return strings.Join(parts, " ")
 }
 
+func contains(list []string, v string) bool {
+	for _, x := range list {
+		if x == v {
+			return true
+		}
+	}
+	return false
+}
+
 // ---- support bundle --------------------------------------------------------
 
+type bundleView struct {
+	Files  []bundle.File
+	Bridge bool
+}
+
 func (s *Server) handleBundlePage(w http.ResponseWriter, r *http.Request, sess *session) {
-	p := s.basePage(sess, "Support bundle", "bundle")
+	p := s.basePage(sess, "Support", "bundle")
 	switch r.URL.Query().Get("m") {
 	case "":
 	case "limited":
@@ -787,9 +605,10 @@ func (s *Server) handleBundlePage(w http.ResponseWriter, r *http.Request, sess *
 	case "failed":
 		p.Notice, p.NoticeBad = "The bundle could not be built. Run \"verifyx-agentd bundle\" on the host and read its error.", true
 	default:
-		s.renderMessage(w, r, sess, http.StatusBadRequest, "Unknown parameter", "Open the support bundle page without parameters.")
+		s.renderMessage(w, r, sess, http.StatusBadRequest, "Unknown parameter", "Open the support page without parameters.")
 		return
 	}
+	p.Body = bundleView{Files: bundle.Contents, Bridge: s.deps.Directory != nil}
 	s.render(w, http.StatusOK, "bundle", p)
 }
 

@@ -86,10 +86,10 @@ func TestSnapshotJSONNamesAreStable(t *testing.T) {
 	want := map[string][]string{
 		"overall":       {"state", "reasons"},
 		"agent":         {"version", "os", "arch", "pid", "started_at", "uptime_seconds", "connector_id", "control_plane_host", "state_path", "stuck_loops"},
-		"control_plane": {"last_heartbeat_attempt_at", "last_heartbeat_success_at", "last_http_status", "consecutive_failures", "last_error_kind", "health_report", "clock_skew_seconds"},
+		"control_plane": {"last_heartbeat_attempt_at", "last_heartbeat_success_at", "last_http_status", "consecutive_failures", "last_error_kind", "health_report", "clock_skew_seconds", "last_round_trip_ms", "round_trips"},
 		"routes":        {"count", "count_by_kind", "last_sync_attempt_at", "last_sync_success_at", "last_sync_error_kind", "fail_closed", "fail_closed_reason"},
-		"tunnel":        {"state", "restart_count", "last_exit_reason", "transport_version", "metrics_address", "ready", "connections", "last_metrics_read_at", "last_metrics_error_kind"},
-		"bridge":        {"enabled", "listen", "ldap_tls_mode", "ldap_server_name", "ldap_reachable", "ldap_checked_at", "open_cursors", "jwks", "requests", "authentications", "hpke_key", "lockout"},
+		"tunnel":        {"state", "restart_count", "last_exit_reason", "transport_version", "metrics_address", "ready", "connections", "last_metrics_read_at", "last_metrics_error_kind", "backoff_seconds", "next_start_at"},
+		"bridge":        {"enabled", "listen", "ldap_tls_mode", "ldap_server_name", "ldap_reachable", "ldap_checked_at", "ldap_error_kind", "directory_kind", "naming_contexts", "directory_info_read_at", "open_cursors", "jwks", "requests", "authentications", "hpke_key", "lockout"},
 	}
 	for section, keys := range want {
 		got, ok := doc[section]
@@ -160,7 +160,7 @@ func TestOverallRules(t *testing.T) {
 		{"bridge ldap unreachable", func(r *Registry) {
 			readyTunnel(r)
 			r.EnableBridge(BridgeInfo{Listen: "127.0.0.1:7391"}, nil)
-			r.BridgeLDAPHealth(false)
+			r.BridgeLDAPHealth(false, "unavailable")
 		}, OverallDegraded, []string{ReasonLDAPUnreachable}},
 		{"bridge ldap unchecked is not degraded", func(r *Registry) {
 			readyTunnel(r)
@@ -169,11 +169,11 @@ func TestOverallRules(t *testing.T) {
 		{"bridge jwks fetch failed", func(r *Registry) {
 			readyTunnel(r)
 			r.EnableBridge(BridgeInfo{}, nil)
-			r.BridgeJWKSFetch(false, 0)
+			r.BridgeJWKSFetch(false, nil)
 		}, OverallDegraded, []string{ReasonJWKSUnavailable}},
 		{"ldap health ignored when bridge disabled", func(r *Registry) {
 			readyTunnel(r)
-			r.BridgeLDAPHealth(false)
+			r.BridgeLDAPHealth(false, "unavailable")
 		}, OverallOK, nil},
 		{"down and degraded together, down first", func(r *Registry) {
 			r.TunnelState(TunnelRunning, "", "")
@@ -246,8 +246,8 @@ func TestBridgeCountersAndGauge(t *testing.T) {
 	for i := range maxDenyReasons + 5 {
 		r.BridgeAuth(false, "reason_"+strings.Repeat("x", i))
 	}
-	r.BridgeJWKSFetch(true, 2)
-	r.BridgeJWKSFetch(false, 0)
+	r.BridgeJWKSFetch(true, []string{"k1", "k2"})
+	r.BridgeJWKSFetch(false, nil)
 	open = 3
 	b := r.Snapshot().Bridge
 	if !b.Enabled || b.Listen != "127.0.0.1:7391" || b.OpenCursors != 3 || b.Requests.Authorized != 1 {
@@ -354,10 +354,10 @@ func TestHealthReportAndClockSkew(t *testing.T) {
 func TestBridgeAuthenticationsAndHPKEKey(t *testing.T) {
 	r := New(Config{Version: "1"})
 	for _, res := range []string{"ok", "ok", "invalid_credentials", ""} {
-		r.BridgeAuthentication(res)
+		r.BridgeAuthentication(res, time.Millisecond)
 	}
 	for i := range 40 {
-		r.BridgeAuthentication("code_" + strings.Repeat("x", i))
+		r.BridgeAuthentication("code_"+strings.Repeat("x", i), time.Millisecond)
 	}
 	s := r.Snapshot().Bridge.Authentications
 	if s.Total != 44 || s.ByResult["ok"] != 2 || s.ByResult["invalid_credentials"] != 1 || s.ByResult["unknown"] != 1 {

@@ -1,8 +1,11 @@
 {{define "content"}}{{with .Body}}
-<p class="notice ok" role="note">The configuration is read-only here. To change the directory bridge, edit its config file, check it with <code>verifyx-agentd doctor --bridge-config {{if .Settings.BridgeConfigPath}}{{.Settings.BridgeConfigPath}}{{else}}&lt;file&gt;{{end}}</code>, then restart the agent.</p>
-<section aria-labelledby="agent-h">
-<h2 id="agent-h">Agent</h2>
-<table class="kv"><tbody>
+<p class="notice info" role="note">Read-only. To change the directory bridge, edit its config file, check it with <code>verifyx-agentd doctor --bridge-config {{if .Settings.BridgeConfigPath}}{{.Settings.BridgeConfigPath}}{{else}}&lt;file&gt;{{end}}</code>, then restart the agent. Routes and who may use this directory are set in VerifyX.</p>
+<div class="grid">
+<section class="card" aria-labelledby="agent-h">
+<div class="card-head"><h2 id="agent-h">Agent</h2></div>
+<table class="kv">
+<caption class="visually-hidden">Agent settings</caption>
+<tbody>
 <tr><th scope="row">Version</th><td>{{.Settings.Version}}</td></tr>
 <tr><th scope="row">State file</th><td><code>{{.Settings.StatePath}}</code></td></tr>
 <tr><th scope="row">Bridge config file</th><td>{{if .Settings.BridgeConfigPath}}<code>{{.Settings.BridgeConfigPath}}</code>{{else}}none (bridge off){{end}}</td></tr>
@@ -10,16 +13,27 @@
 <tr><th scope="row">Console listener</th><td><code>{{.ConsoleListen}}</code></td></tr>
 <tr><th scope="row">Status listener</th><td>{{if .Settings.StatusListen}}<code>{{.Settings.StatusListen}}</code>{{else}}off{{end}}</td></tr>
 <tr><th scope="row">Transport metrics</th><td><code>{{.Settings.TunnelMetrics}}</code></td></tr>
-</tbody></table>
+</tbody>
+</table>
 </section>
-{{with .Bridge}}<section aria-labelledby="bridge-h">
-<h2 id="bridge-h">Directory bridge</h2>
-<table class="kv"><tbody>
+{{with .Bridge}}<section class="card" aria-labelledby="bridge-h">
+<div class="card-head"><h2 id="bridge-h">Bridge</h2></div>
+<table class="kv">
+<caption class="visually-hidden">Bridge settings</caption>
+<tbody>
 <tr><th scope="row">listen</th><td><code>{{.Listen}}</code></td></tr>
 <tr><th scope="row">issuer</th><td><code>{{.Issuer}}</code></td></tr>
 <tr><th scope="row">connector_id</th><td><code>{{.ConnectorID}}</code></td></tr>
 <tr><th scope="row">max_page_size</th><td>{{.MaxPageSize}}</td></tr>
 <tr><th scope="row">timeouts</th><td>dial {{.Timeouts.Dial}}, TLS handshake {{.Timeouts.TLSHandshake}}, operation {{.Timeouts.Operation}}</td></tr>
+</tbody>
+</table>
+</section>
+<section class="card" aria-labelledby="dir-h">
+<div class="card-head"><h2 id="dir-h">Directory</h2></div>
+<table class="kv">
+<caption class="visually-hidden">Directory settings</caption>
+<tbody>
 <tr><th scope="row">ldap.url</th><td><code>{{.LDAP.URL}}</code></td></tr>
 <tr><th scope="row">ldap.start_tls</th><td>{{if .LDAP.StartTLS}}yes{{else}}no{{end}}</td></tr>
 <tr><th scope="row">ldap.server_name</th><td><code>{{.LDAP.ServerName}}</code></td></tr>
@@ -28,19 +42,44 @@
 <tr><th scope="row">bind password</th><td>{{.LDAP.BindPasswordSource}}</td></tr>
 <tr><th scope="row">ldap.base_dn</th><td><code>{{.LDAP.BaseDN}}</code></td></tr>
 <tr><th scope="row">ldap.allowed_attributes</th><td>{{join .LDAP.AllowedAttributes ", "}}</td></tr>
-</tbody></table>
+{{with $.Body.Verify}}<tr><th scope="row">ldap.trust_account_state_codes</th><td>{{if .TrustAccountStateCodes}}true: on Active Directory, account-state answers (disabled, expired, must change) prove the password{{else}}false: account-state answers never prove the password{{end}}</td></tr>
+{{end}}</tbody>
+</table>
 </section>
-{{end}}{{with .Verify}}<section aria-labelledby="verify-h">
-<h2 id="verify-h">Sign-in with directory passwords</h2>
-<table class="kv"><tbody>
+{{end}}{{with .Verify}}<section class="card" aria-labelledby="verify-h">
+<div class="card-head"><h2 id="verify-h">Sign-in with directory passwords</h2></div>
+<table class="kv">
+<caption class="visually-hidden">Sign-in settings</caption>
+<tbody>
 <tr><th scope="row">login_attributes</th><td>{{if .Enabled}}{{join .LoginAttributes ", "}}{{else}}none (sign-in is off){{end}}</td></tr>
 <tr><th scope="row">user_filter</th><td><code>{{.UserFilter}}</code></td></tr>
 <tr><th scope="row">default_attributes</th><td>{{join .DefaultAttributes ", "}}</td></tr>
 <tr><th scope="row">group_name_attribute</th><td><code>{{.GroupNameAttribute}}</code></td></tr>
 <tr><th scope="row">nested_group_limit</th><td>{{.NestedGroupLimit}}</td></tr>
-<tr><th scope="row">auth</th><td>max_failures {{.MaxFailures}}, failure_window {{.FailureWindow}}, cooldown {{.Cooldown}}, max_concurrent {{.MaxConcurrent}}, rate_per_minute {{.RatePerMinute}}</td></tr>
-<tr><th scope="row">hpke.previous_key_grace</th><td>{{.PreviousKeyGrace}}</td></tr>
-</tbody></table>
+</tbody>
+</table>
 </section>
-{{end}}<p class="cli">Command line: <code>verifyx-agentd config show --bridge-config &lt;file&gt;</code></p>
+<section class="card" aria-labelledby="limits-h">
+<div class="card-head"><h2 id="limits-h">Sign-in limits</h2></div>
+<table class="kv">
+<caption class="visually-hidden">Sign-in limits</caption>
+<tbody>
+<tr><th scope="row">auth</th><td>max_failures {{.MaxFailures}}, failure_window {{.FailureWindow}}, cooldown {{.Cooldown}}, max_concurrent {{.MaxConcurrent}}, rate_per_minute {{.RatePerMinute}}</td></tr>
+<tr><th scope="row">auth.cooldown</th><td>{{if .CooldownSet}}set in the file{{else}}default; shortened to the directory's lockout duration when that is shorter{{end}}</td></tr>
+<tr><th scope="row">Lockout</th><td>On Active Directory, max_failures is capped at the lockout threshold minus 2 (Directory page)</td></tr>
+</tbody>
+</table>
+</section>
+<section class="card" aria-labelledby="keyset-h">
+<div class="card-head"><h2 id="keyset-h">Key settings</h2></div>
+<table class="kv">
+<caption class="visually-hidden">Key settings</caption>
+<tbody>
+<tr><th scope="row">hpke.previous_key_grace</th><td>{{.PreviousKeyGrace}}</td></tr>
+<tr><th scope="row">Key file</th><td><code>{{$.Body.KeyFile}}</code></td></tr>
+</tbody>
+</table>
+</section>
+{{end}}</div>
+<p class="cli">Command line: <code>verifyx-agentd config show --bridge-config &lt;file&gt;</code></p>
 {{end}}{{end}}

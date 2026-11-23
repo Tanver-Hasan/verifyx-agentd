@@ -92,6 +92,7 @@ type harness struct {
 	checks   atomic.Int32
 	bundles  atomic.Int32
 	block    chan struct{} // when set, RunChecks waits on it
+	report   atomic.Pointer[SentReport]
 	jarMu    sync.Mutex
 	cookies  map[string]*http.Cookie
 }
@@ -176,9 +177,11 @@ func newHarness(t *testing.T, opts ...options) *harness {
 			_, err := w.Write([]byte("PK-fake-zip"))
 			return err
 		},
-		Settings: Settings{Version: "1.2.3", StatePath: filepath.Join(h.stateDir, "state.json"), StatusListen: "127.0.0.1:7393", TunnelMetrics: "auto", Transport: "verifyx-transport"},
-		Logger:   logger,
-		Now:      c.now,
+		LastReport: func() *SentReport { return h.report.Load() },
+		Settings: Settings{Version: "1.2.3", StatePath: filepath.Join(h.stateDir, "state.json"), StatusListen: "127.0.0.1:7393", TunnelMetrics: "auto", Transport: "verifyx-transport",
+			ControlPlaneURL: "https://cp.example"},
+		Logger: logger,
+		Now:    c.now,
 	}
 	if o.writeBundle != nil {
 		deps.WriteBundle = o.writeBundle

@@ -96,6 +96,7 @@ func (s *Server) rootInfo(ctx context.Context, read rootDSEFunc) (*rootInfo, err
 	s.infoMu.Lock()
 	s.root = ri
 	s.infoMu.Unlock()
+	s.report.BridgeDirectoryInfo(ri.kind, len(ri.ncs))
 	return ri, nil
 }
 

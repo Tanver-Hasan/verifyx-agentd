@@ -170,7 +170,10 @@ func TestStatusTextShowsEveryDependency(t *testing.T) {
 	reg.RouteSync("")
 	reg.RouteStateChanged(status.RouteState{Count: 2, CountByKind: map[string]int{"agent": 1, "first_party": 1}})
 	reg.EnableBridge(status.BridgeInfo{Listen: "127.0.0.1:7391", LDAPTLSMode: "ldaps", LDAPServerName: "dc1"}, nil)
-	reg.BridgeLDAPHealth(false)
+	reg.BridgeLDAPHealth(false, "bind_failed")
+	reg.BridgeDirectoryInfo("active_directory", 4)
+	reg.BridgeAuthentication("ok", 30*time.Millisecond)
+	reg.HeartbeatRoundTrip(80 * time.Millisecond)
 	snap := reg.Snapshot()
 	var out bytes.Buffer
 	writeStatusText(&out, &snap, now)
@@ -180,9 +183,13 @@ func TestStatusTextShowsEveryDependency(t *testing.T) {
 		"tunnel        ok          running, ready, 4 connection(s), 0 restart(s), transport 2026.6.0",
 		"heartbeat     attention   1 consecutive failure(s), last error connect_failed, last success never, health report unknown",
 		"routes        ok          2 route(s) (agent 1, first_party 1)",
-		"bridge        attention   127.0.0.1:7391, ldaps dc1, ldap unreachable",
+		"bridge        attention   127.0.0.1:7391, ldaps dc1, ldap unreachable 0s ago (bind_failed)",
+		"directory     ok          active_directory, 4 naming context(s)",
+		"round trip 80ms",
+		"last 1: median 30ms, p95 30ms, max 30ms; 0 in progress, 0 user(s) paused, last ok 0s ago",
+		"failing hop: " + status.HopServiceAccount,
 		"bridge key    attention   none yet",
-		"sign-ins      ok          0 check(s)",
+		"sign-ins      ok          1 check(s)",
 		"lockout       unknown     not read yet",
 	} {
 		if !strings.Contains(text, want) {
@@ -193,11 +200,11 @@ func TestStatusTextShowsEveryDependency(t *testing.T) {
 	if !found {
 		t.Fatalf("no next steps:\n%s", text)
 	}
-	if n := strings.Count(deps, "\n"); n != 9 {
+	if n := strings.Count(deps, "\n"); n != 10 {
 		t.Fatalf("%d dependency lines:\n%s", n, text)
 	}
 	for _, code := range []string{status.ReasonHeartbeatFailing, status.ReasonLDAPUnreachable} {
-		if !strings.Contains(steps, code+": "+status.Explain(code).Summary) || !strings.Contains(steps, status.Explain(code).Action) {
+		if e := status.ExplainIn(code, snap); !strings.Contains(steps, code+": "+e.Summary) || !strings.Contains(steps, e.Action) {
 			t.Errorf("next steps miss %s:\n%s", code, steps)
 		}
 	}

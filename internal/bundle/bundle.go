@@ -109,6 +109,27 @@ func WriteFile(ctx context.Context, path string, force bool, opts Options) error
 	return nil
 }
 
+// File describes one file of the bundle, for people deciding whether to
+// build and share it (the console shows this list before the download).
+type File struct {
+	Name  string
+	Holds string
+	// When is "" for a file that is always present, otherwise when it is.
+	When string
+}
+
+// Contents lists every file Write can produce, in order. A test keeps it in
+// step with Write.
+var Contents = []File{
+	{"version.txt", "The agent version and when the bundle was made.", ""},
+	{"status.json", "The status snapshot (the same as \"verifyx-agentd status --json\"): states, counters, times, the connector id, the control plane and directory host names. No tokens.", ""},
+	{"events.jsonl", "Recent agent events with their allow-listed fields only (event names, result codes, durations, request ids). Never tokens, passwords, filters or DNs.", ""},
+	{"doctor.json", "The diagnostic checks, run without secrets: the bind and base-DN checks are skipped. Names hosts and addresses.", ""},
+	{"environment.txt", "The operating system, Go and transport versions, and which known environment variables are set (never their values).", ""},
+	{"bridge-config.redacted.json", "The directory bridge config with the bind DN and base DN replaced by a marker and only the password source named.", "when the directory bridge is configured"},
+	{"debug/transport-output.log", "The connector transport's raw output, credential masked.", "only when the agent runs at the debug log level"},
+}
+
 // Write writes the bundle zip to w.
 func Write(ctx context.Context, w io.Writer, opts Options) error {
 	now := time.Now

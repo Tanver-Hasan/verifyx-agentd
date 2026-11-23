@@ -103,8 +103,8 @@ func writeStatusText(w io.Writer, s *status.Snapshot, now time.Time) {
 	}
 	fmt.Fprintln(w, "\nnext steps:")
 	for _, code := range s.Overall.Reasons {
-		e := status.Explain(code)
-		fmt.Fprintf(w, "  %s: %s\n    %s\n", code, e.Summary, e.Action)
+		e := status.ExplainIn(code, *s)
+		fmt.Fprintf(w, "  %s: %s\n    failing hop: %s\n    %s\n", code, e.Summary, e.Hop, e.Action)
 	}
 }
 
@@ -140,6 +140,9 @@ func writeDependencyLines(w io.Writer, s *status.Snapshot, now time.Time) {
 	if t.LastMetricsErrorKind != "" {
 		tunnelDetail += ", metrics " + t.LastMetricsErrorKind
 	}
+	if t.State == status.TunnelBackingOff && t.BackoffSeconds > 0 {
+		tunnelDetail += fmt.Sprintf(", next start in %s", (time.Duration(t.BackoffSeconds) * time.Second).String())
+	}
 	line("tunnel", word(t.State == status.TunnelRunning && t.Ready != nil && *t.Ready), tunnelDetail)
 
 	cp := s.ControlPlane
@@ -157,6 +160,9 @@ func writeDependencyLines(w io.Writer, s *status.Snapshot, now time.Time) {
 		hb += ", last success " + ago(cp.LastSuccessAt, now)
 	}
 	hb += ", health report " + cp.HealthReport
+	if cp.LastRoundTripMS != nil {
+		hb += fmt.Sprintf(", round trip %dms", *cp.LastRoundTripMS)
+	}
 	if cp.ClockSkewSeconds != nil {
 		hb += fmt.Sprintf(", clock skew %ds", *cp.ClockSkewSeconds)
 	}
@@ -187,6 +193,9 @@ func writeDependencyLines(w io.Writer, s *status.Snapshot, now time.Time) {
 			ldap = "reachable"
 		}
 		ldap += " " + ago(b.LDAPCheckedAt, now)
+		if b.LDAPErrorKind != "" {
+			ldap += " (" + b.LDAPErrorKind + ")"
+		}
 	}
 	jwks := "not fetched yet"
 	if b.JWKS.LastFetchOK != nil {
@@ -198,6 +207,9 @@ func writeDependencyLines(w io.Writer, s *status.Snapshot, now time.Time) {
 	bridgeOK := (b.LDAPReachable == nil || *b.LDAPReachable) && (b.JWKS.LastFetchOK == nil || *b.JWKS.LastFetchOK)
 	line("bridge", word(bridgeOK), fmt.Sprintf("%s, %s %s, ldap %s; jwks %s; %d authorised, %d denied, %d open cursor(s)",
 		b.Listen, b.LDAPTLSMode, b.LDAPServerName, ldap, jwks, b.Requests.Authorized, b.Requests.Denied, b.OpenCursors))
+	if b.DirectoryKind != "" {
+		line("directory", "ok", fmt.Sprintf("%s, %d naming context(s)", b.DirectoryKind, b.NamingContexts))
+	}
 	key := "none yet"
 	if b.HPKEKey.KID != "" {
 		key = "kid " + b.HPKEKey.KID + ", created " + ago(b.HPKEKey.CreatedAt, now)
@@ -219,6 +231,10 @@ func writeDependencyLines(w io.Writer, s *status.Snapshot, now time.Time) {
 		}
 		auth += ": " + strings.Join(parts, ", ")
 	}
+	if l := b.Authentications.Latency; l.Samples > 0 {
+		auth += fmt.Sprintf("; last %d: median %dms, p95 %dms, max %dms", l.Samples, l.P50, l.P95, l.Max)
+	}
+	auth += fmt.Sprintf("; %d in progress, %d user(s) paused, last ok %s", b.Authentications.InFlight, b.Authentications.ThrottledUsers, ago(b.Authentications.LastSuccessAt, now))
 	line("sign-ins", "ok", auth)
 	line("lockout", lockoutWord(b.Lockout), lockoutDetail(b.Lockout))
 }

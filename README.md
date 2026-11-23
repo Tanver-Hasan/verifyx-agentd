@@ -561,11 +561,24 @@ The agent also gives the connector transport a loopback metrics address (a free 
 
 ### Local admin console
 
-`run --console-listen 127.0.0.1:7394` (or `VERIFYX_CONSOLE_LISTEN`) starts a small web console on that loopback address. It is off by default. It shows the overview, runs the checks, lists routes, shows the directory connection and its test tools, the configuration, recent events, and builds the support bundle. Every screen has a command-line equivalent, so a host without a browser loses nothing.
+`run --console-listen 127.0.0.1:7394` (or `VERIFYX_CONSOLE_LISTEN`) starts a small web console on that loopback address. It is off by default. Its screens, in the order of its sidebar:
+
+| Screen | What it shows | Command-line equivalent |
+| --- | --- | --- |
+| Overview | One verdict that names the failing hop (VerifyX control plane, connector network, signing keys, directory server, service account, this host's clock) with the next step; uptime, connections, sign-ins since start, last successful sign-in; version, OS, host name, process id | `status` |
+| Connection | Transport state, connections, restarts, last exit, current backoff; heartbeat times, round-trip time and its recent history, failures, last HTTP status, clock skew, health report answer; which proxy each destination uses; connect and disconnect history | `status`, `status --json`, `events --event transport` |
+| Directory (bridge on) | Server, TLS, directory type, naming contexts, reachability, certificate expiry, service account bind result, the lockout policy in force, the test query and the user lookup with its steps | `status`, `directory test`, `directory lookup`, `doctor` |
+| Sign-in activity (bridge on) | Results by cause, median, 95th percentile and longest check time, checks in progress, users paused by the failure limit (a count, never who), request authorisation by reason | `status`, `status --json` |
+| Synced from VerifyX | The routes as received (with grant scopes and VPC type), sync state and Sync now, the last health report sent and VerifyX's answer, and which settings live on this host and which in VerifyX | `routes`, `status` |
+| Keys (bridge on) | The password-encryption key (kid, age, previous key and its grace), how to rotate it, and the request-signing key ids fetched from VerifyX | `bridge key show`, `status --json` |
+| Diagnostics | The `doctor` checks with status, time, summary and what to do | `doctor` |
+| Events | Recent events by level and name, with request ids to match VerifyX's logs | `events` |
+| Support | What each file of the support bundle holds, and the download | `bundle` |
+| Configuration | The configuration in force, grouped (agent, bridge, directory, sign-in limits, key settings) | `config show` |
 
 To sign in, run `verifyx-agentd console url` as an account that can read the agent's state directory. It prints the address and a one-time code. Enter the code on the sign-in page. Each code works once; a new one is written for the next sign-in, and all sessions end when the agent restarts. To reach the console from another machine, forward the port over SSH (`ssh -L 7394:127.0.0.1:7394 <host>`) and open `http://127.0.0.1:7394/`.
 
-The console needs no JavaScript and loads nothing from the network. It cannot change the configuration, and it never shows a token, a password or the bind DN.
+The console needs no JavaScript and loads nothing from the network: its pages, charts and two stylesheets (the VerifyX design system's, and its own) are built into the agent. It follows the browser's light or dark setting and needs a current browser (Edge, Chrome, Firefox or Safari). It is read-only: it cannot change the configuration, never asks for a user's password, and never shows a token, a password or the bind DN.
 
 ## Environment variables
 

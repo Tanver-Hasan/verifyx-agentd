@@ -423,6 +423,15 @@ func TestLockoutPolicyReportedAndCached(t *testing.T) {
 	if n := baseReadsAt(h, ldaptest.BaseDN); n != 1 {
 		t.Fatalf("domain head read %d times", n)
 	}
+	h.rep.mu.Lock()
+	info := append([][2]any(nil), h.rep.dirInfo...)
+	h.rep.mu.Unlock()
+	if len(info) != 1 || info[0][0] != KindActiveDirectory || info[0][1].(int) < 1 {
+		t.Fatalf("directory info reported %v, want once, active_directory with naming contexts", info)
+	}
+	if d := h.rep.lastDuration(); d < 0 {
+		t.Fatalf("check duration %v", d)
+	}
 	if !strings.Contains(h.logs.String(), `"event":"bridge_lockout_policy"`) && !strings.Contains(h.logs.String(), `"msg":"bridge_lockout_policy"`) {
 		t.Fatalf("no policy log: %s", h.logs.String())
 	}

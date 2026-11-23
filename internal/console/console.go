@@ -19,13 +19,16 @@
 //   - Every non-GET: a same-origin signal (Sec-Fetch-Site / Origin, see
 //     checkOrigin) and a per-session synchronizer token. GET handlers change
 //     nothing; the support bundle download is a POST.
-//   - html/template escaping everywhere, no script, no external resource.
+//   - html/template escaping everywhere, no script, no inline style, no
+//     external resource: two embedded stylesheets (the design system's
+//     standalone sheet and console.css) and charts drawn as inline SVG on
+//     the server.
 //   - Every state-changing action is logged as agentd_console_action with
 //     its name and outcome only.
 //
 // It never serves /v1/* (the bridge), /status or /events (the status
 // listener), and never shows a token, password, session id, or anything from
-// bridge traffic other than counts.
+// bridge traffic other than counts, durations and result codes.
 package console
 
 import (
@@ -53,6 +56,7 @@ import (
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/bridge"
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/bridge/ldapconn"
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/doctor"
+	"github.com/Tanver-Hasan/verifyx-agentd/internal/heartbeat"
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/localfile"
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/loopback"
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/status"
@@ -93,6 +97,7 @@ type Directory interface {
 	Lookup(ctx context.Context, attribute, value string) (*bridge.QueryResult, error)
 	LoginAttributes() []string
 	ProbeTLS(ctx context.Context) (*ldapconn.TLSInfo, error)
+	LookupFilter(attribute, value string) (string, error)
 	Effective() bridge.EffectiveConfig
 	VerifySettings() bridge.VerifySettings
 }
@@ -106,6 +111,15 @@ type Settings struct {
 	Transport        string
 	StatusListen     string
 	TunnelMetrics    string
+	// ControlPlaneURL is the enrolled control plane (no credentials); the
+	// connection screen shows which proxy, if any, reaches it.
+	ControlPlaneURL string
+}
+
+// SentReport is the health report the agent last built for a heartbeat.
+type SentReport struct {
+	At     time.Time
+	Health heartbeat.Health
 }
 
 // Deps are the agent functions the console calls. Every action goes through
@@ -122,8 +136,11 @@ type Deps struct {
 	Directory Directory
 	// WriteBundle writes the support bundle zip.
 	WriteBundle func(context.Context, io.Writer) error
-	Settings    Settings
-	Logger      *slog.Logger
+	// LastReport returns the last health report sent, or nil before the
+	// first heartbeat. Optional.
+	LastReport func() *SentReport
+	Settings   Settings
+	Logger     *slog.Logger
 	// Now overrides the clock (tests).
 	Now func() time.Time
 }

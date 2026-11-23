@@ -61,8 +61,15 @@ func fakeCloudflared() {
 }
 
 type recorder struct {
-	mu     sync.Mutex
-	events [][3]string
+	mu       sync.Mutex
+	events   [][3]string
+	backoffs []time.Duration
+}
+
+func (r *recorder) TunnelBackoff(d time.Duration) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.backoffs = append(r.backoffs, d)
 }
 
 func (r *recorder) TunnelState(state, exitReason, metricsAddr string) {
@@ -113,6 +120,12 @@ func TestRunPinsMetricsToLoopbackAndReportsTransitions(t *testing.T) {
 	events := rec.snapshot()
 	if events[0][0] != StateStarting || events[1][0] != StateRunning || events[2] != [3]string{StateBackingOff, "exit_code_3", ""} {
 		t.Fatalf("transitions = %v", events)
+	}
+	rec.mu.Lock()
+	backoffs := slices.Clone(rec.backoffs)
+	rec.mu.Unlock()
+	if len(backoffs) == 0 || backoffs[0] != time.Second {
+		t.Fatalf("backoffs = %v, want the first to be 1s", backoffs)
 	}
 	if events[len(events)-1][0] != StateStopped {
 		t.Fatalf("last transition = %v", events[len(events)-1])

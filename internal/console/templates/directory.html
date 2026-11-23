@@ -1,97 +1,84 @@
 {{define "content"}}{{with .Body}}
-<section aria-labelledby="conn-h">
-<h2 id="conn-h">Connection</h2>
-<table class="kv"><tbody>
-<tr><th scope="row">Directory host</th><td>{{.Host}}</td></tr>
-<tr><th scope="row">TLS</th><td>{{if eq .Config.LDAP.TLSMode "ldaps"}}LDAPS{{else}}LDAP with StartTLS{{end}}; certificate checked for <code>{{.Config.LDAP.ServerName}}</code></td></tr>
-<tr><th scope="row">Base DN</th><td><code>{{.Config.LDAP.BaseDN}}</code> (every search stays under it)</td></tr>
-<tr><th scope="row">Reachable</th><td>{{if .State.LDAPReachable}}{{if deref .State.LDAPReachable}}yes{{else}}no{{end}}, checked {{when .State.LDAPCheckedAt}}{{else}}not checked yet (the bridge checks when the tenant calls its health endpoint){{end}}</td></tr>
-<tr><th scope="row">Open paged searches</th><td>{{.State.OpenCursors}}</td></tr>
-</tbody></table>
-</section>
-<section aria-labelledby="cert-h">
-<h2 id="cert-h">Directory certificate</h2>
-{{with .Cert}}{{if .Info}}<table class="kv"><tbody>
-<tr><th scope="row">Subject</th><td>{{.Info.Subject}}</td></tr>
-<tr><th scope="row">Issuer</th><td>{{.Info.Issuer}}</td></tr>
-<tr><th scope="row">Expires</th><td>{{at .Info.NotAfter}}</td></tr>
-<tr><th scope="row">TLS version</th><td>{{.Info.Version}}</td></tr>
-<tr><th scope="row">Read at</th><td>{{at .At}}</td></tr>
-</tbody></table>
-{{else}}<p class="notice bad" role="status">{{.Err}} (tried {{at .At}})</p>
-{{end}}{{else}}<p>Not read yet.</p>
+<div class="grid">
+{{template "kvcard" .Server}}
+{{template "kvcard" .Reach}}
+{{template "kvcard" .Account}}
+<section class="card" aria-labelledby="cert-h">
+<div class="card-head"><h2 id="cert-h">Directory certificate</h2>{{with .Cert}}{{if .Err}}<span class="badge bad"><span aria-hidden="true">✕</span> Failed</span>{{else if .Expired}}<span class="badge bad"><span aria-hidden="true">✕</span> Expired</span>{{else if .Soon}}<span class="badge warn"><span aria-hidden="true">!</span> Expires soon</span>{{else}}<span class="badge ok"><span aria-hidden="true">✓</span> Valid</span>{{end}}{{end}}</div>
+{{with .Cert}}{{if .Err}}<p class="notice bad" role="status">{{.Err}} (tried {{.At}})</p>
+{{else}}{{if .Expired}}<p class="notice bad" role="status">The directory's certificate has expired. The bridge refuses it, so every directory call fails. Renew it on the directory server.</p>
+{{else if .Soon}}<p class="notice warn" role="status">The directory's certificate expires in {{.DaysLeft}} day{{plural .DaysLeft "" "s"}}. Renew it before then, or every directory call will fail.</p>
+{{end}}<table class="kv">
+<caption class="visually-hidden">Directory certificate</caption>
+<tbody>
+<tr><th scope="row">Subject</th><td>{{.Subject}}</td></tr>
+<tr><th scope="row">Issuer</th><td>{{.Issuer}}</td></tr>
+<tr><th scope="row">Expires</th><td>{{.Expires}}{{if not .Expired}} ({{.DaysLeft}} day{{plural .DaysLeft "" "s"}} left){{end}}</td></tr>
+<tr><th scope="row">TLS version</th><td>{{.Version}}</td></tr>
+<tr><th scope="row">Read at</th><td>{{.At}}</td></tr>
+</tbody>
+</table>
+{{end}}{{else}}<p class="empty">Not read yet. Reading it opens one TLS connection to the directory without binding.</p>
 {{end}}<form method="post" action="/directory/certificate">
 <input type="hidden" name="csrf" value="{{$.CSRF}}">
-<button type="submit">Read the certificate</button>
+<button class="btn" type="submit">Read the certificate</button>
 </form>
 </section>
-<section aria-labelledby="req-h">
-<h2 id="req-h">Requests from VerifyX since the agent started</h2>
-<table class="kv"><tbody>
-<tr><th scope="row">Allowed</th><td>{{.State.Requests.Authorized}}</td></tr>
-<tr><th scope="row">Denied</th><td>{{.State.Requests.Denied}}</td></tr>
-</tbody></table>
-{{if .DenyReasons}}<table>
-<caption>Denials by reason</caption>
-<thead><tr><th scope="col">Reason</th><th scope="col">Count</th></tr></thead>
-<tbody>{{range .DenyReasons}}<tr><th scope="row"><code>{{.Key}}</code></th><td>{{.Value}}</td></tr>{{end}}</tbody>
-</table>{{end}}
+</div>
+{{template "kvcard" .Lockout}}
+<section class="card" aria-labelledby="attr-h">
+<div class="card-head"><h2 id="attr-h">Attribute allow-list</h2></div>
+<p>Searches may filter on and return only these attributes (ldap.allowed_attributes):</p>
+<p>{{range $i, $a := .AllowedAttrs}}{{if $i}}, {{end}}<code>{{$a}}</code>{{end}}</p>
 </section>
-<section aria-labelledby="signin-h">
-<h2 id="signin-h">Sign-in with directory passwords</h2>
-<p>VerifyX sends each password encrypted to this agent's key; the agent checks it with a bind as the user. To try a sign-in, use <code>verifyx-agentd directory verify --login &lt;name&gt;</code> on this host: it performs a real bind, which counts toward the account's lockout policy.</p>
-<table class="kv"><tbody>
-<tr><th scope="row">Encryption key</th><td>{{if .State.HPKEKey.KID}}<code>{{.State.HPKEKey.KID}}</code>, created {{when .State.HPKEKey.CreatedAt}} ({{.KeyAge}} old){{if .State.HPKEKey.PreviousKID}}; previous key <code>{{.State.HPKEKey.PreviousKID}}</code> still accepted until {{when .State.HPKEKey.PreviousNotAfter}}{{end}}{{else}}none yet{{end}}</td></tr>
-<tr><th scope="row">Login attributes</th><td>{{if .Verify.Enabled}}{{range $i, $a := .Verify.LoginAttributes}}{{if $i}}, {{end}}<code>{{$a}}</code>{{end}}{{else}}none (sign-in is off: no login attribute is on the allow-list){{end}}</td></tr>
-<tr><th scope="row">Failed-attempt limit</th><td>{{.Verify.MaxFailures}} wrong passwords within {{.Verify.FailureWindow}} pause that user for {{.Verify.Cooldown}} without contacting the directory (keep it below the directory's lockout threshold)</td></tr>
-<tr><th scope="row">Load limits</th><td>{{.Verify.MaxConcurrent}} at a time, {{.Verify.RatePerMinute}} a minute</td></tr>
-<tr><th scope="row">Checks since the agent started</th><td>{{.State.Authentications.Total}}</td></tr>
-</tbody></table>
-{{if .AuthResults}}<table>
-<caption>Checks by result</caption>
-<thead><tr><th scope="col">Result</th><th scope="col">Count</th></tr></thead>
-<tbody>{{range .AuthResults}}<tr><th scope="row"><code>{{.Key}}</code></th><td>{{.Value}}</td></tr>{{end}}</tbody>
-</table>{{end}}
-</section>
-<section aria-labelledby="attr-h">
-<h2 id="attr-h">Attribute allow-list</h2>
-<p>Searches may filter on and return only these attributes:</p>
-<p>{{range $i, $a := .Config.LDAP.AllowedAttributes}}{{if $i}}, {{end}}<code>{{$a}}</code>{{end}}</p>
-</section>
-<section aria-labelledby="tools-h">
-<h2 id="tools-h">Tools</h2>
-<p>These run with the bridge's service account and the same rules as a bridge search. Results are shown here only; they are not logged. At most 10 queries a minute.</p>
+<section class="card" aria-labelledby="tools-h">
+<div class="card-head"><h2 id="tools-h">Tools</h2></div>
+<p class="muted">These run with the bridge's service account and the same rules as a bridge search. Results are shown here only; they are not logged. At most 10 queries a minute. To try a sign-in, use <code>verifyx-agentd directory verify --login &lt;name&gt;</code> on this host: it performs a real bind, which counts toward the account's lockout policy. This console never asks for a user's password.</p>
 {{if .Error}}<p class="notice bad" role="alert">{{.Error}}</p>
-{{end}}<form method="post" action="/directory/test" class="stack">
+{{end}}<div class="grid">
+<form method="post" action="/directory/test">
 <h3>Test query</h3>
 <input type="hidden" name="csrf" value="{{$.CSRF}}">
+<div class="field">
 <label for="filter">LDAP filter</label>
 <input id="filter" name="filter" type="text" value="{{.Filter}}" maxlength="4096" spellcheck="false" required>
+</div>
+<div class="field">
 <label for="scope">Scope</label>
 <select id="scope" name="scope">
 <option value="sub"{{if eq .Scope "sub"}} selected{{end}}>Subtree (the base DN and everything under it)</option>
 <option value="one"{{if eq .Scope "one"}} selected{{end}}>One level (direct children of the base DN)</option>
 <option value="base"{{if eq .Scope "base"}} selected{{end}}>Base (the base DN entry only)</option>
 </select>
-<button type="submit">Run query</button>
+</div>
+<button class="btn primary" type="submit">Run query</button>
 </form>
-{{if .LoginAttributes}}<form method="post" action="/directory/lookup" class="stack">
+{{if .LoginAttributes}}<form method="post" action="/directory/lookup">
 <h3>User lookup</h3>
 <input type="hidden" name="csrf" value="{{$.CSRF}}">
+<div class="field">
 <label for="attribute">Sign-in attribute</label>
 <select id="attribute" name="attribute">
 {{range .LoginAttributes}}<option value="{{.}}"{{if eq . $.Body.LookupAttribute}} selected{{end}}>{{.}}</option>
 {{end}}</select>
+</div>
+<div class="field">
 <label for="value">Value</label>
 <input id="value" name="value" type="text" value="{{.LookupValue}}" maxlength="256" spellcheck="false" autocomplete="off" required>
-<button type="submit">Look up</button>
+</div>
+<button class="btn primary" type="submit">Look up</button>
 </form>
-{{else}}<p>User lookup needs at least one of sAMAccountName, userPrincipalName, mail, uid or cn on the allow-list.</p>
-{{end}}{{with .Result}}<section aria-labelledby="result-h" class="result">
+{{else}}<p class="empty">User lookup needs at least one of sAMAccountName, userPrincipalName, mail, uid or cn on the allow-list.</p>
+{{end}}</div>
+{{with .Result}}<section aria-labelledby="result-h">
 <h3 id="result-h">{{if eq .Kind "lookup"}}Lookup result{{else}}Query result{{end}}</h3>
-{{if eq .Kind "lookup"}}{{if eq .Count 0}}<p>No entry matches.</p>{{else if or .More (gt .Count 1)}}<p class="notice bad" role="status">More than one entry matches; showing the first. Sign-in by this attribute would be ambiguous.</p>{{end}}
+{{if eq .Kind "lookup"}}<ol class="steps">
+<li><strong>Filter built</strong>{{if .Filter}}: <code>{{.Filter}}</code>{{end}}, searched under the base DN with the service account.</li>
+<li><strong>Entries found: {{.Count}}{{if .More}}+{{end}}</strong>. {{if eq .Count 0}}No entry matches: a sign-in with this name would answer not_found.{{else if or .More (gt .Count 1)}}More than one entry matches; showing the first. A sign-in by this name would be refused as ambiguous.{{else}}Exactly one entry: a sign-in would bind as it.{{end}}</li>
+<li><strong>Groups resolved: {{len .Groups}}</strong> direct memberOf value{{plural (len .Groups) "" "s"}}{{if .Groups}} (listed below){{end}}. A sign-in can also add nested and primary groups.</li>
+</ol>
 {{else}}<p>{{.Count}} entr{{if eq .Count 1}}y{{else}}ies{{end}} on the first page{{if .More}}, and the directory has more{{end}}. Showing up to 5.</p>
-{{end}}{{range .Entries}}<div class="scroll"><table>
+{{end}}{{range .Entries}}<div class="table-wrap"><table>
 <caption><code>{{.DN}}</code></caption>
 <thead><tr><th scope="col">Attribute</th><th scope="col">Values</th></tr></thead>
 <tbody>{{range .Attributes}}<tr><th scope="row">{{.Name}}</th><td>{{range $i, $v := .Values}}{{if $i}}<br>{{end}}{{$v}}{{end}}{{if .UUID}}<br>(UUID {{.UUID}}){{end}}{{if .Encoding}} <span class="muted">({{.Encoding}})</span>{{end}}</td></tr>
@@ -101,5 +88,5 @@
 <ul>{{range .Groups}}<li><code>{{.}}</code></li>{{end}}</ul>
 {{end}}</section>
 {{end}}</section>
-<p class="cli">Command line: <code>verifyx-agentd directory test --bridge-config &lt;file&gt; --filter '(objectClass=*)'</code> and <code>verifyx-agentd directory lookup --bridge-config &lt;file&gt; --attribute sAMAccountName --value &lt;login&gt;</code></p>
+<p class="cli">Command line: <code>verifyx-agentd status</code> (directory, lockout and service-account lines), <code>verifyx-agentd directory test --bridge-config &lt;file&gt; --filter '(objectClass=*)'</code>, <code>verifyx-agentd directory lookup --bridge-config &lt;file&gt; --attribute sAMAccountName --value &lt;login&gt;</code> and <code>verifyx-agentd doctor --bridge-config &lt;file&gt;</code> for the certificate.</p>
 {{end}}{{end}}

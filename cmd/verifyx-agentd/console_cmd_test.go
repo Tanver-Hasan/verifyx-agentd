@@ -105,13 +105,15 @@ func TestRoutesCommand(t *testing.T) {
 	if err := cmdRoutes([]string{"--state", statePath}, &out); err != nil || !strings.Contains(out.String(), "no routes are allowed") {
 		t.Fatalf("empty: %v %s", err, out.String())
 	}
-	doc := map[string]allowlist.Route{"crm": {RouteName: "crm", Upstream: "http://10.0.0.5:8080", Kind: "agent", Allow: allowlist.Allow{Methods: []string{"GET"}}}}
+	doc := map[string]allowlist.Route{"crm": {RouteName: "crm", Upstream: "http://10.0.0.5:8080", Kind: "agent", Allow: allowlist.Allow{Methods: []string{"GET"}},
+		RequiredGrantScopes: []string{"crm.read"}, VpcType: "private"}}
 	raw, _ := json.Marshal(doc)
 	if err := os.WriteFile(filepath.Join(dir, "routes.json"), raw, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	out.Reset()
-	if err := cmdRoutes([]string{"--state", statePath}, &out); err != nil || !strings.Contains(out.String(), "crm") || !strings.Contains(out.String(), "methods=GET") {
+	if err := cmdRoutes([]string{"--state", statePath}, &out); err != nil || !strings.Contains(out.String(), "crm") || !strings.Contains(out.String(), "methods=GET") ||
+		!strings.Contains(out.String(), "scopes=crm.read vpc_type=private") {
 		t.Fatalf("list: %v %s", err, out.String())
 	}
 	if err := os.WriteFile(filepath.Join(dir, "routes.json"), []byte("{broken"), 0o600); err != nil {
