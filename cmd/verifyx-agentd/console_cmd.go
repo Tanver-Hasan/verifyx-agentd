@@ -56,6 +56,26 @@ func cmdConsole(args []string, out io.Writer) error {
 	return nil
 }
 
+// osExecutable is os.Executable, replaced in tests.
+var osExecutable = os.Executable
+
+// agentExecutable is this program's own path, symlinks resolved, for the
+// console's sign-in command; "" when the platform cannot say (the console
+// then shows the bare program name).
+func agentExecutable() string {
+	exe, err := osExecutable()
+	if err != nil || exe == "" {
+		return ""
+	}
+	if resolved, err := filepath.EvalSymlinks(exe); err == nil {
+		exe = resolved
+	}
+	if abs, err := filepath.Abs(exe); err == nil {
+		exe = abs
+	}
+	return exe
+}
+
 // cmdRoutes lists the persisted route allow-list (routes.json beside the
 // state file). It reads the same file the running agent writes.
 func cmdRoutes(args []string, out io.Writer) error {

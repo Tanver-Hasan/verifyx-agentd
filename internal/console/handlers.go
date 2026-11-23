@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -109,6 +110,27 @@ type loginView struct {
 	Token   string
 	Message string
 	Bad     bool
+	Help    signInHelp
+}
+
+// loginHelp is the sign-in page's command. The page needs no session, so
+// it names only the executable (any local account can see it in the
+// process list), never the state file: the status listener serves the
+// state path only with its token, and this page must not widen that.
+func (s *Server) loginHelp() signInHelp {
+	return signInHelp{
+		Commands:  signInCommands(runtime.GOOS, s.deps.Settings.Executable, ""),
+		RunAs:     signInRunAs(runtime.GOOS),
+		StateHint: true,
+	}
+}
+
+// fullSignInHelp is the same command with --state, for signed-in pages.
+func (s *Server) fullSignInHelp() signInHelp {
+	return signInHelp{
+		Commands: signInCommands(runtime.GOOS, s.deps.Settings.Executable, s.deps.Settings.StatePath),
+		RunAs:    signInRunAs(runtime.GOOS),
+	}
 }
 
 func (s *Server) handleLoginPage(w http.ResponseWriter, r *http.Request, _ *session) {
@@ -133,6 +155,7 @@ func (s *Server) handleLoginPage(w http.ResponseWriter, r *http.Request, _ *sess
 // renderLogin issues a fresh form token (cookie plus hidden field).
 func (s *Server) renderLogin(w http.ResponseWriter, code int, v loginView) {
 	v.Token = newSecret()
+	v.Help = s.loginHelp()
 	s.setCookie(w, s.loginCookieName(), v.Token, "/login", int(loginCookieAge/time.Second))
 	p := s.basePage(nil, "Sign in", "")
 	p.Body = v
@@ -604,6 +627,7 @@ func contains(list []string, v string) bool {
 type bundleView struct {
 	Files  []bundle.File
 	Bridge bool
+	SignIn signInHelp
 }
 
 func (s *Server) handleBundlePage(w http.ResponseWriter, r *http.Request, sess *session) {
@@ -618,7 +642,7 @@ func (s *Server) handleBundlePage(w http.ResponseWriter, r *http.Request, sess *
 		s.renderMessage(w, r, sess, http.StatusBadRequest, "Unknown parameter", "Open the support page without parameters.")
 		return
 	}
-	p.Body = bundleView{Files: bundle.Contents, Bridge: s.deps.Directory != nil}
+	p.Body = bundleView{Files: bundle.Contents, Bridge: s.deps.Directory != nil, SignIn: s.fullSignInHelp()}
 	s.render(w, http.StatusOK, "bundle", p)
 }
 

@@ -140,6 +140,7 @@ func testBridge(t *testing.T, dir ldapconn.Directory) *bridge.Server {
 type options struct {
 	noDirectory bool
 	writeBundle func(context.Context, io.Writer) error
+	executable  string
 }
 
 func newHarness(t *testing.T, opts ...options) *harness {
@@ -186,6 +187,7 @@ func newHarness(t *testing.T, opts ...options) *harness {
 	if o.writeBundle != nil {
 		deps.WriteBundle = o.writeBundle
 	}
+	deps.Settings.Executable = o.executable
 	if !o.noDirectory {
 		deps.Directory = testBridge(t, h.dir)
 		deps.Settings.BridgeConfigPath = "/etc/verifyx/bridge.json"

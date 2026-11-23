@@ -412,7 +412,7 @@ func cmdRun(args []string) error {
 				})
 			},
 			Settings: console.Settings{
-				Version: version, StatePath: path, BridgeConfigPath: *bridgeConfig, Transport: sup.Binary(),
+				Version: version, Executable: agentExecutable(), StatePath: path, BridgeConfigPath: *bridgeConfig, Transport: sup.Binary(),
 				StatusListen: *statusListen, TunnelMetrics: *tunnelMetrics, ControlPlaneURL: state.ControlPlane,
 			},
 			LastReport: lastReport.Load,

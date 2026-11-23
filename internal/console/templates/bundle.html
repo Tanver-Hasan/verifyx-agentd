@@ -14,5 +14,12 @@
 <button class="btn primary" type="submit">Download support bundle</button>
 </form>
 </section>
+<section class="card" aria-labelledby="signin-h">
+<div class="card-head"><h2 id="signin-h">Sign-in code for this agent</h2></div>
+<p>The exact command that prints this console's address and the next one-time code, with this agent's program and state file:</p>
+{{range .SignIn.Commands}}<h3>{{.Shell}}</h3>
+<pre>{{.Line}}</pre>
+{{end}}<p>{{.SignIn.RunAs}}</p>
+</section>
 <p class="cli">Command line: <code>verifyx-agentd bundle --output &lt;file.zip&gt;</code></p>
 {{end}}{{end}}
