@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -119,6 +120,9 @@ type LDAPConfig struct {
 	tlsMode      string
 	serverName   string
 	baseDN       *ldap.DN
+	// droppedSecret lists the never-returned names removed from
+	// AllowedAttributes (neverreturn.go).
+	droppedSecret []string
 }
 
 // TLSMode reports "ldaps" or "starttls".
@@ -325,12 +329,33 @@ func (l *LDAPConfig) validate(secrets bool) error {
 	if len(l.AllowedAttributes) == 0 {
 		l.AllowedAttributes = append([]string(nil), DefaultAllowedAttributes...)
 	}
+	// A never-returned (secret-bearing) name is dropped, not refused: the
+	// bridge still starts, and doctor, status and "config show" report it.
+	// It is checked before the name pattern so that a spelling with an
+	// option ("unicodePwd;binary") is dropped as well.
+	kept := make([]string, 0, len(l.AllowedAttributes))
+	l.droppedSecret = nil
 	for _, a := range l.AllowedAttributes {
+		if canonical, ok := neverReturnedName(a); ok {
+			if !slices.Contains(l.droppedSecret, canonical) {
+				l.droppedSecret = append(l.droppedSecret, canonical)
+			}
+			continue
+		}
 		if !attributeNamePattern.MatchString(a) {
 			return fmt.Errorf("ldap.allowed_attributes: invalid attribute name %q", a)
 		}
+		kept = append(kept, a)
 	}
+	l.AllowedAttributes = kept
 	return nil
+}
+
+// DroppedSecretAttributes returns the never-returned (secret-bearing)
+// attribute names that ldap.allowed_attributes listed and the bridge
+// dropped, in table spelling; nil when none.
+func (c *Config) DroppedSecretAttributes() []string {
+	return slices.Clone(c.LDAP.droppedSecret)
 }
 
 func (l *LDAPConfig) validateURL() error {

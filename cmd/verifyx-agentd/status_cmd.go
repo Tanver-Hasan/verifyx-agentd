@@ -210,6 +210,10 @@ func writeDependencyLines(w io.Writer, s *status.Snapshot, now time.Time) {
 	if b.DirectoryKind != "" {
 		line("directory", "ok", fmt.Sprintf("%s, %d naming context(s)", b.DirectoryKind, b.NamingContexts))
 	}
+	if b.SecretAttributesDropped > 0 {
+		line("attributes", "attention", fmt.Sprintf("%d secret-bearing attribute(s) dropped from ldap.allowed_attributes and never returned; see config show or doctor",
+			b.SecretAttributesDropped))
+	}
 	key := "none yet"
 	if b.HPKEKey.KID != "" {
 		key = "kid " + b.HPKEKey.KID + ", created " + ago(b.HPKEKey.CreatedAt, now)

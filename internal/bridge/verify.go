@@ -236,6 +236,9 @@ func (s *Server) normalizeVerify(req VerifyRequest) (normalizedVerify, error) {
 	}
 	n.requested = map[string]bool{}
 	for _, a := range names {
+		if isNeverReturned(a) {
+			return n, reject("attribute_not_allowed")
+		}
 		canonical, ok := s.allow[strings.ToLower(a)]
 		if !ok {
 			return n, reject("attribute_not_allowed")

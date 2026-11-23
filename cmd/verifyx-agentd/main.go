@@ -348,6 +348,8 @@ func cmdRun(args []string) error {
 			Listen:         bcfg.Listen,
 			LDAPTLSMode:    bcfg.LDAP.TLSMode(),
 			LDAPServerName: bcfg.LDAP.EffectiveServerName(),
+
+			SecretAttributesDropped: len(bcfg.DroppedSecretAttributes()),
 		}, srv.OpenCursors)
 		reg.SetBridgeGauges(srv.InFlightChecks, srv.PausedUsers)
 		// Serve closes open paged searches and their LDAP connections when
