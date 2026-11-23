@@ -171,6 +171,10 @@ type Reporter interface {
 	// ClockSkew is local time minus the control plane's, measured from a
 	// recorded heartbeat's Date header.
 	ClockSkew(d time.Duration)
+	// HeartbeatRoundTrip is the time from sending a heartbeat to its HTTP
+	// response (any status), reported before HeartbeatResult. A heartbeat
+	// without a response reports none.
+	HeartbeatRoundTrip(d time.Duration)
 }
 
 func New(controlPlane, connectorID, agentToken, version string, interval time.Duration) *Sender {
@@ -250,9 +254,12 @@ func (s *Sender) send(ctx context.Context, payload Payload) {
 	if len(payload.BridgeKeys) > MaxBridgeKeys {
 		payload.BridgeKeys = payload.BridgeKeys[:MaxBridgeKeys]
 	}
-	status, errKind, result, skew := s.post(ctx, payload)
+	status, errKind, result, skew, rtt := s.post(ctx, payload)
 	if s.reporter == nil || ctx.Err() != nil {
 		return
+	}
+	if status != 0 {
+		s.reporter.HeartbeatRoundTrip(rtt)
 	}
 	s.reporter.HeartbeatResult(status, errKind)
 	if errKind != "" {
@@ -264,17 +271,17 @@ func (s *Sender) send(ctx context.Context, payload Payload) {
 	}
 }
 
-func (s *Sender) post(ctx context.Context, payload Payload) (status int, errKind, result string, skew *time.Duration) {
+func (s *Sender) post(ctx context.Context, payload Payload) (status int, errKind, result string, skew *time.Duration, rtt time.Duration) {
 	body, err := json.Marshal(payload)
 	if err != nil {
 		slog.Error("heartbeat marshal failed", "event", "agentd_heartbeat_failed", "connector_id", s.connectorID, "error", err.Error())
-		return 0, "internal", "", nil
+		return 0, "internal", "", nil, 0
 	}
 	url := fmt.Sprintf("%s/connectors/%s/heartbeat", trimSlash(s.controlPlane), s.connectorID)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
 		slog.Error("heartbeat request failed", "event", "agentd_heartbeat_failed", "connector_id", s.connectorID, "error", err.Error())
-		return 0, "internal", "", nil
+		return 0, "internal", "", nil, 0
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+s.agentToken)
@@ -286,13 +293,13 @@ func (s *Sender) post(ctx context.Context, payload Payload) (status int, errKind
 		if ctx.Err() == nil {
 			slog.Warn("heartbeat failed", "event", "agentd_heartbeat_failed", "connector_id", s.connectorID, "error_kind", kind, "error", err.Error())
 		}
-		return 0, kind, "", nil
+		return 0, kind, "", nil, 0
 	}
 	defer res.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(res.Body, maxResponseBytes+1))
 	if res.StatusCode != http.StatusOK {
 		slog.Warn("heartbeat rejected", "event", "agentd_heartbeat_rejected", "connector_id", s.connectorID, "status", res.StatusCode)
-		return res.StatusCode, "http_status", "", nil
+		return res.StatusCode, "http_status", "", nil, received.Sub(sent)
 	}
 	result = parseResult(raw)
 	if result == ResultRejected && (s.lastRejectedWarn.IsZero() || received.Sub(s.lastRejectedWarn) >= rejectedWarnEvery) {
@@ -302,7 +309,7 @@ func (s *Sender) post(ctx context.Context, payload Payload) (status int, errKind
 	if d, ok := MeasureSkew(sent, received, res.Header.Get("Date")); ok {
 		skew = &d
 	}
-	return res.StatusCode, "", result, skew
+	return res.StatusCode, "", result, skew, received.Sub(sent)
 }
 
 // parseResult reads {"health": "..."} defensively: an oversized, empty,

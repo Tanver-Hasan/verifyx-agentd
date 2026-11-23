@@ -45,6 +45,9 @@ const MetricsAuto = "auto"
 // with StateBackingOff; metricsAddr is set with StateStarting.
 type Reporter interface {
 	TunnelState(state, exitReason, metricsAddr string)
+	// TunnelBackoff is how long the supervisor waits before the next start,
+	// reported right after each StateBackingOff.
+	TunnelBackoff(d time.Duration)
 }
 
 // Config configures a Supervisor.
@@ -179,6 +182,9 @@ func (s *Supervisor) Run(ctx context.Context) error {
 		}
 		restarts++
 		s.report(StateBackingOff, reason, "")
+		if s.reporter != nil {
+			s.reporter.TunnelBackoff(backoff)
+		}
 		s.log.Warn("transport exited; restarting", "event", "agentd_tunnel_exited",
 			"exit_reason", reason, "backoff", backoff, "restart_count", restarts)
 		if !s.sleep(ctx, backoff) {

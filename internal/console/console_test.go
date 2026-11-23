@@ -24,7 +24,7 @@ import (
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/status"
 )
 
-var getPages = []string{"/", "/checks", "/routes", "/directory", "/config", "/logs", "/bundle"}
+var getPages = []string{"/", "/connection", "/directory", "/activity", "/routes", "/keys", "/checks", "/logs", "/bundle", "/config"}
 
 func TestOneTimeCodeIsSingleUseAndRotates(t *testing.T) {
 	h := newHarness(t)
@@ -650,17 +650,22 @@ func TestOverviewExplainsReasons(t *testing.T) {
 			t.Errorf("overview misses %s", code)
 		}
 	}
-	for _, card := range []string{"Control plane", "Tunnel", "Routes", "Directory bridge", "Token keys (JWKS)"} {
-		if !strings.Contains(body, card) {
-			t.Errorf("card %s missing", card)
+	// The verdict names the first failing hop and its next step.
+	if !strings.Contains(body, "Failing hop: "+status.HopNetwork) {
+		t.Error("verdict does not name the failing hop")
+	}
+	for _, area := range []string{`href="/connection"`, `href="/routes"`, `href="/directory"`, `href="/activity"`, `href="/keys"`, `href="/checks"`} {
+		if !strings.Contains(body, area) {
+			t.Errorf("area link %s missing", area)
 		}
 	}
-	if !strings.Contains(body, "unknown (no answer yet, or an older control plane)") || !strings.Contains(body, "not measured yet") {
-		t.Fatal("control plane card misses the health report or clock skew")
+	conn := h.get("/connection").body
+	if !strings.Contains(conn, "unknown (no answer yet, or an older control plane)") || !strings.Contains(conn, "not measured yet") {
+		t.Fatal("connection page misses the health report or clock skew")
 	}
 	h.reg.HealthReportResult("stored")
 	h.reg.ClockSkew(-3 * time.Second)
-	if body := h.get("/").body; !strings.Contains(body, "stored by the control plane") || !strings.Contains(body, "-3 s (this host minus the control plane)") {
+	if body := h.get("/connection").body; !strings.Contains(body, "stored by the control plane") || !strings.Contains(body, "-3 s (this host minus the control plane)") {
 		t.Fatal("health report or skew not shown")
 	}
 	if !strings.Contains(body, "Overall: down") || !strings.Contains(body, "conn_test") {
@@ -774,23 +779,32 @@ func TestDirectoryPageShowsSignInStateWithoutAPasswordForm(t *testing.T) {
 	h := newHarnessLoggedIn(t, options{})
 	created := h.clock.now().Add(-72 * time.Hour)
 	h.reg.BridgeHPKEKey("kid-test-123", created, "", nil)
-	h.reg.BridgeAuthentication("ok")
-	h.reg.BridgeAuthentication("invalid_credentials")
-	h.reg.BridgeAuthentication("invalid_credentials")
-	r := h.get("/directory")
-	if r.code != http.StatusOK {
-		t.Fatalf("status %d", r.code)
+	h.reg.BridgeAuthentication("ok", 40*time.Millisecond)
+	h.reg.BridgeAuthentication("invalid_credentials", 40*time.Millisecond)
+	h.reg.BridgeAuthentication("invalid_credentials", 40*time.Millisecond)
+	want := map[string][]string{
+		"/keys":      {"kid-test-123", "<td>3 days</td>", "bridge key rotate"},
+		"/activity":  {`<p class="tile-value">3</p>`, "<code>invalid_credentials</code></th><td>Wrong password</td><td class=\"num\">2</td>", "Median</th><td>40ms"},
+		"/directory": {"directory verify --login", `<option value="userPrincipalName"`},
+		"/config":    {"userPrincipalName, sAMAccountName, mail", "max_failures 5, failure_window 15m0s"},
 	}
-	for _, want := range []string{"kid-test-123", "3 days old", "Login attributes", "<code>userPrincipalName</code>",
-		"5 wrong passwords within 15m0s", "Checks since the agent started</th><td>3</td>", "<code>invalid_credentials</code></th><td>2</td>",
-		"directory verify --login"} {
-		if !strings.Contains(r.body, want) {
-			t.Errorf("missing %q", want)
+	for path, wants := range want {
+		r := h.get(path)
+		if r.code != http.StatusOK {
+			t.Fatalf("%s: status %d", path, r.code)
+		}
+		for _, w := range wants {
+			if !strings.Contains(r.body, w) {
+				t.Errorf("%s misses %q", path, w)
+			}
 		}
 	}
-	// No form to type a user's password into.
-	if strings.Contains(r.body, `type="password"`) || strings.Contains(r.body, "/directory/verify") {
-		t.Fatal("the console must not offer a password test form")
+	// No form anywhere to type a user's password into.
+	for _, p := range append(getPages, "/login") {
+		r := h.get(p)
+		if strings.Contains(r.body, "/directory/verify") || (p != "/login" && strings.Contains(r.body, `type="password"`)) {
+			t.Fatalf("%s offers a password test form", p)
+		}
 	}
 	if r := h.post("/directory/verify", h.csrf(), url.Values{"login": {"x"}, "password": {"y"}}); r.code != http.StatusNotFound {
 		t.Fatalf("POST /directory/verify = %d", r.code)

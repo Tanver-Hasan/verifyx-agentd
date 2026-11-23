@@ -1,9 +1,18 @@
-{{define "content"}}
-<p>Builds the same support bundle as <code>verifyx-agentd bundle</code> and downloads it: the version, the status snapshot, the check results, recent events, the bridge config with its secrets removed, and environment facts.</p>
-<p>It never contains the tunnel token, the agent credential, the bind password, the bind DN or the base DN. It does name hosts, addresses and the connector. Read it before you share it.</p>
+{{define "content"}}{{with .Body}}
+<section class="card" aria-labelledby="contents-h">
+<div class="card-head"><h2 id="contents-h">What the bundle contains</h2></div>
+<p>The same zip as <code>verifyx-agentd bundle</code>. It never contains the tunnel token, the agent credential, the bind password, the bind DN or the base DN. It does name hosts, addresses and the connector: read it before you share it.</p>
+<div class="table-wrap"><table>
+<caption class="visually-hidden">Files in the support bundle</caption>
+<thead><tr><th scope="col">File</th><th scope="col">What it holds</th><th scope="col">Included</th></tr></thead>
+<tbody>
+{{range .Files}}<tr><th scope="row"><code>{{.Name}}</code></th><td>{{.Holds}}</td><td>{{if .When}}{{.When}}{{else}}always{{end}}</td></tr>
+{{end}}</tbody>
+</table></div>
 <form method="post" action="/bundle">
-<input type="hidden" name="csrf" value="{{.CSRF}}">
-<button type="submit">Download support bundle</button>
+<input type="hidden" name="csrf" value="{{$.CSRF}}">
+<button class="btn primary" type="submit">Download support bundle</button>
 </form>
+</section>
 <p class="cli">Command line: <code>verifyx-agentd bundle --output &lt;file.zip&gt;</code></p>
-{{end}}
+{{end}}{{end}}

@@ -4,39 +4,81 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="no-referrer">
+<meta name="color-scheme" content="light dark">
 {{if .Refresh}}<meta http-equiv="refresh" content="{{.Refresh}}">
 {{end}}<title>{{.Title}} - verifyx-agentd console</title>
-<link rel="stylesheet" href="/static/console.css">
-</head>
+{{range .Stylesheets}}<link rel="stylesheet" href="/static/{{.}}">
+{{end}}</head>
 <body>
 <a class="skip" href="#main">Skip to content</a>
-<header class="top">
-<p class="brand">verifyx-agentd console</p>
-{{if .Authed}}<div class="who">
-<span>Connector <code>{{.Connector}}</code></span>
-<span class="badge {{stateClass .Overall.State}}"><span aria-hidden="true">{{stateSymbol .Overall.State}}</span> Overall: {{.Overall.State}}</span>
-<form method="post" action="/logout" class="inline"><input type="hidden" name="csrf" value="{{.CSRF}}"><button type="submit">Sign out</button></form>
-</div>{{end}}
-</header>
-{{if .Authed}}<nav aria-label="Main">
-<ul>
-<li><a href="/"{{if eq .Nav "overview"}} aria-current="page"{{end}}>Overview</a></li>
-<li><a href="/checks"{{if eq .Nav "checks"}} aria-current="page"{{end}}>Checks</a></li>
-<li><a href="/routes"{{if eq .Nav "routes"}} aria-current="page"{{end}}>Routes</a></li>
-{{if .Directory}}<li><a href="/directory"{{if eq .Nav "directory"}} aria-current="page"{{end}}>Directory</a></li>
-{{end}}<li><a href="/config"{{if eq .Nav "config"}} aria-current="page"{{end}}>Configuration</a></li>
-<li><a href="/logs"{{if eq .Nav "logs"}} aria-current="page"{{end}}>Logs</a></li>
-<li><a href="/bundle"{{if eq .Nav "bundle"}} aria-current="page"{{end}}>Support bundle</a></li>
-</ul>
+{{if .Authed}}<div class="shell">
+<nav class="sidebar" aria-label="Main">
+<a class="brand" href="/">verifyx-agentd <span>Local admin console</span></a>
+<div class="nav-groups">
+{{range .NavGroups}}<div>
+<p class="nav-label" id="{{.ID}}">{{.Label}}</p>
+<ul class="nav-list" aria-labelledby="{{.ID}}">
+{{range .Items}}<li><a href="{{.Href}}"{{if eq .Key $.Nav}} aria-current="page"{{end}}>{{.Label}}</a></li>
+{{end}}</ul>
+</div>
+{{end}}</div>
 </nav>
-{{end}}<main id="main">
+<div class="content">
+<header class="topbar">
+<p class="who">Connector <code>{{.Connector}}</code></p>
+<span class="badge {{stateClass .Overall.State}}"><span aria-hidden="true">{{stateSymbol .Overall.State}}</span> Overall: {{.Overall.State}}</span>
+<form method="post" action="/logout"><input type="hidden" name="csrf" value="{{.CSRF}}"><button class="btn" type="submit">Sign out</button></form>
+</header>
+<main id="main">
+<div class="page-header">
 <h1>{{.Title}}</h1>
+{{if .Lede}}<p class="lede">{{.Lede}}</p>
+{{end}}</div>
 {{if .Notice}}<p class="notice {{if .NoticeBad}}bad{{else}}ok{{end}}" role="status">{{.Notice}}</p>
 {{end}}{{template "content" .}}
 </main>
-<footer>
-<p>This console is local to this host and read-only except for the actions on its pages. Every page has a command-line equivalent.</p>
+<footer class="site">
+<p>This console is local to this host and read-only, apart from the actions on its pages. Every page names its command-line equivalent at its foot.</p>
 </footer>
-</body>
+</div>
+</div>
+{{else}}<div class="solo">
+<header><p class="brand">verifyx-agentd <span>Local admin console</span></p></header>
+<main id="main">
+<div class="card">
+<div class="page-header">
+<h1>{{.Title}}</h1>
+</div>
+{{template "content" .}}
+</div>
+</main>
+<footer class="site">
+<p>This console is local to this host. It never asks for a password.</p>
+</footer>
+</div>
+{{end}}</body>
 </html>
+{{end}}
+
+{{define "kvcard"}}<section class="card" aria-labelledby="{{.ID}}">
+<div class="card-head"><h2 id="{{.ID}}">{{.Name}}</h2>{{if .State}}<span class="badge {{stateClass .State}}"><span aria-hidden="true">{{stateSymbol .State}}</span> {{.Word}}</span>{{end}}</div>
+{{if .Note}}<p class="muted">{{.Note}}</p>
+{{end}}{{if .Rows}}<table class="kv">
+<caption class="visually-hidden">{{.Name}}</caption>
+<tbody>
+{{range .Rows}}<tr><th scope="row">{{.Key}}</th><td>{{.Value}}</td></tr>
+{{end}}</tbody>
+</table>
+{{end}}</section>
+{{end}}
+
+{{define "tiles"}}<ul class="tiles">
+{{range .}}<li class="tile"><p class="tile-label">{{.Label}}</p><p class="tile-value">{{.Value}}</p>{{if .Note}}<p class="tile-note">{{.Note}}</p>{{end}}</li>
+{{end}}</ul>
+{{end}}
+
+{{define "spark"}}<svg class="chart" viewBox="0 0 {{.Width}} {{.Height}}" role="img" aria-label="{{.Label}}" focusable="false"><title>{{.Label}}</title><line class="axis" x1="0" y1="{{.Baseline}}" x2="{{.Width}}" y2="{{.Baseline}}"/><polyline class="line" points="{{.Points}}"/><circle class="dot" cx="{{.LastX}}" cy="{{.LastY}}" r="3"/></svg>
+{{end}}
+
+{{define "bars"}}<svg class="chart" viewBox="0 0 {{.Width}} {{.Height}}" role="img" aria-label="{{.Label}}" focusable="false"><title>{{.Label}}</title>{{range .Bars}}<g><title>{{.Label}}: {{.Value}}</title><text x="0" y="{{.TextY}}">{{.Label}}</text><rect class="track" x="{{.X}}" y="{{.Y}}" width="{{.TrackW}}" height="16" rx="3"/><rect class="bar {{.Class}}" x="{{.X}}" y="{{.Y}}" width="{{.W}}" height="16" rx="3"/><text class="value" x="{{.ValueX}}" y="{{.TextY}}">{{.Value}}</text></g>{{end}}</svg>
 {{end}}

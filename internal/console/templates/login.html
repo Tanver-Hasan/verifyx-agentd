@@ -2,11 +2,14 @@
 {{if .Message}}<p class="notice {{if .Bad}}bad{{else}}ok{{end}}" role="status">{{.Message}}</p>
 {{end}}<p>Sign in with a one-time code. On the agent host, as an account that can read the agent's state directory, run:</p>
 <pre>verifyx-agentd console url</pre>
-<p>It prints this console's address and the current code. A code works once; after you sign in, the command prints a new one.</p>
-<form method="post" action="/login" class="stack">
+<p class="muted">It prints this console's address and the current code. A code works once; after you sign in, the command prints a new one. Add <code>--state &lt;file&gt;</code> if the agent does not use the default state file.</p>
+<form method="post" action="/login">
 <input type="hidden" name="login_token" value="{{.Token}}">
+<div class="field">
 <label for="code">One-time code</label>
 <input id="code" name="code" type="password" autocomplete="off" spellcheck="false" required>
-<button type="submit">Sign in</button>
+<p class="hint">The code is 64 characters. Spaces from copying are ignored.</p>
+</div>
+<button class="btn primary" type="submit">Sign in</button>
 </form>
 {{end}}{{end}}

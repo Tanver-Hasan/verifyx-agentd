@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -19,9 +20,9 @@ func TestOnJWKSFetchReportsEveryAttempt(t *testing.T) {
 		ConnectorID: connectorID,
 		HTTPClient:  f.srv.Client(),
 		Now:         func() time.Time { return f.now },
-		OnJWKSFetch: func(ok bool, keys int) {
+		OnJWKSFetch: func(ok bool, kids []string) {
 			mu.Lock()
-			calls = append(calls, [2]any{ok, keys})
+			calls = append(calls, [2]any{ok, strings.Join(kids, ",")})
 			mu.Unlock()
 		},
 		JWKSMinRefreshInterval: time.Nanosecond,
@@ -39,7 +40,7 @@ func TestOnJWKSFetchReportsEveryAttempt(t *testing.T) {
 	_, _ = v.Verify(context.Background(), request(http.MethodGet, "/v1/health", "", f.token(tokenOpts{claims: f.claims("GET", "/v1/health", "")})))
 	mu.Lock()
 	defer mu.Unlock()
-	if len(calls) < 2 || calls[0] != [2]any{true, 2} || calls[len(calls)-1] != [2]any{false, 0} {
+	if len(calls) < 2 || calls[0][0] != true || strings.Count(calls[0][1].(string), ",") != 1 || !strings.Contains(calls[0][1].(string), "k2") || calls[len(calls)-1] != [2]any{false, ""} {
 		t.Fatalf("calls = %v", calls)
 	}
 }

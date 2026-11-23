@@ -19,3 +19,23 @@ func TestEveryReasonHasAnExplanation(t *testing.T) {
 		t.Fatalf("unknown code: %+v", e)
 	}
 }
+
+func TestEveryReasonNamesAHop(t *testing.T) {
+	for code, e := range explanations {
+		if e.Hop == "" {
+			t.Errorf("%s has no hop", code)
+		}
+	}
+	s := Snapshot{}
+	s.Bridge.LDAPErrorKind = "unavailable"
+	if e := ExplainIn(ReasonLDAPUnreachable, s); e.Hop != HopDirectory {
+		t.Fatalf("unavailable directory = %q", e.Hop)
+	}
+	s.Bridge.LDAPErrorKind = "bind_failed"
+	if e := ExplainIn(ReasonLDAPUnreachable, s); e.Hop != HopServiceAccount || e.Action == "" {
+		t.Fatalf("refused bind = %+v", e)
+	}
+	if e := ExplainIn(ReasonClockSkew, s); e != Explain(ReasonClockSkew) {
+		t.Fatal("ExplainIn changed another reason")
+	}
+}

@@ -69,6 +69,13 @@ type recorder struct {
 	results []outcome
 	health  []string
 	skews   []time.Duration
+	rtts    []time.Duration
+}
+
+func (r *recorder) HeartbeatRoundTrip(d time.Duration) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.rtts = append(r.rtts, d)
 }
 
 func (r *recorder) HeartbeatResult(status int, errKind string) {
@@ -381,5 +388,30 @@ func TestRunTicksEveryIteration(t *testing.T) {
 	defer mu.Unlock()
 	if ticks < 3 {
 		t.Fatalf("ticks = %d", ticks)
+	}
+}
+
+func TestRoundTripReportedOnlyWithAResponse(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("fail") != "" {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		_, _ = w.Write([]byte(`{"ok":true,"health":"stored"}`))
+	}))
+	defer srv.Close()
+	s, rec := newSender(srv.URL)
+	clock := time.Date(2026, 11, 23, 9, 0, 0, 0, time.UTC)
+	s.now = func() time.Time { clock = clock.Add(25 * time.Millisecond); return clock }
+	s.send(context.Background(), healthPayload())
+	srv.Close()
+	s.send(context.Background(), healthPayload()) // no response: no round trip
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	if len(rec.rtts) != 1 || rec.rtts[0] != 25*time.Millisecond {
+		t.Fatalf("round trips = %v", rec.rtts)
+	}
+	if len(rec.results) != 2 || rec.results[1].status != 0 {
+		t.Fatalf("results = %v", rec.results)
 	}
 }

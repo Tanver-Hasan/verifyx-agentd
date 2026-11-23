@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -348,6 +349,7 @@ func cmdRun(args []string) error {
 			LDAPTLSMode:    bcfg.LDAP.TLSMode(),
 			LDAPServerName: bcfg.LDAP.EffectiveServerName(),
 		}, srv.OpenCursors)
+		reg.SetBridgeGauges(srv.InFlightChecks, srv.PausedUsers)
 		// Serve closes open paged searches and their LDAP connections when
 		// it shuts down.
 		serveBridge = srv.Serve
@@ -360,6 +362,9 @@ func cmdRun(args []string) error {
 
 	// Heartbeat with the health report. Started after the bridge is set up,
 	// so the first report already describes it.
+	// lastReport keeps the health report last built for a heartbeat, for the
+	// console's "Reported to VerifyX" card.
+	var lastReport atomic.Pointer[console.SentReport]
 	sender := heartbeat.New(state.ControlPlane, state.ConnectorID, state.AgentToken, version, 30*time.Second)
 	sender.SetReporter(reg)
 	sender.SetTick(func() { reg.LoopTick(status.LoopHeartbeat) })
@@ -368,6 +373,7 @@ func cmdRun(args []string) error {
 		// and the bridge's HPKE public keys (re-read first, so a rotation by
 		// "bridge key rotate" is published within one interval).
 		p := heartbeat.Payload{Health: healthreport.Build(reg.Snapshot())}
+		lastReport.Store(&console.SentReport{At: time.Now().UTC(), Health: *p.Health})
 		if bridgeKeys != nil {
 			if err := bridgeKeys.Refresh(); err != nil {
 				slog.Error("bridge key refresh failed", "event", "agentd_bridge_key_refresh_failed", "error_kind", "key_file")
@@ -407,9 +413,10 @@ func cmdRun(args []string) error {
 			},
 			Settings: console.Settings{
 				Version: version, StatePath: path, BridgeConfigPath: *bridgeConfig, Transport: sup.Binary(),
-				StatusListen: *statusListen, TunnelMetrics: *tunnelMetrics,
+				StatusListen: *statusListen, TunnelMetrics: *tunnelMetrics, ControlPlaneURL: state.ControlPlane,
 			},
-			Logger: slog.Default(),
+			LastReport: lastReport.Load,
+			Logger:     slog.Default(),
 		}
 		if bridgeSrv != nil { // never a typed nil in the interface
 			deps.Directory = bridgeSrv

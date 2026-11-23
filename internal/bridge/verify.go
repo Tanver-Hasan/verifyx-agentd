@@ -287,7 +287,7 @@ func (s *Server) verifyCredentials(ctx context.Context, log *slog.Logger, req Ve
 	defer release()
 	start := s.now()
 	res := s.verify(ctx, n, req.Password)
-	s.report.BridgeAuthentication(res.Result)
+	s.report.BridgeAuthentication(res.Result, s.now().Sub(start))
 	// The one event per completed check: result code, duration, whether a
 	// user was found, directory kind. Never the login, DN, password,
 	// ciphertext or attributes.

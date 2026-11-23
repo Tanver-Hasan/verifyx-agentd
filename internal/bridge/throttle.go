@@ -183,3 +183,27 @@ func (g *rateGate) acquire() (func(), string) {
 		return nil, "busy"
 	}
 }
+
+// paused counts the users in cool-down now (a count; the table holds no DN).
+func (t *failureThrottle) paused() int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	now := t.now()
+	n := 0
+	for _, e := range t.entries {
+		if now.Before(e.lockedUntil) {
+			n++
+		}
+	}
+	return n
+}
+
+// inFlight is the number of credential checks holding a concurrency slot.
+func (g *rateGate) inFlight() int { return len(g.sem) }
+
+// InFlightChecks reports the credential checks running now.
+func (s *Server) InFlightChecks() int { return s.gate.inFlight() }
+
+// PausedUsers reports how many users the failure throttle is pausing now
+// (a count only; the throttle keys users by a salted hash, never a DN).
+func (s *Server) PausedUsers() int { return s.throttle.paused() }

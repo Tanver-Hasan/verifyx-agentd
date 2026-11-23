@@ -1,21 +1,52 @@
 {{define "content"}}{{with .Body}}
-<p>The routes the control plane allows this connector to reach, as last synced. A route the control plane has not declared is denied.</p>
-<table class="kv"><tbody>
-<tr><th scope="row">Last sync</th><td>{{when .State.LastSyncSuccessAt}}</td></tr>
-<tr><th scope="row">Last sync attempt</th><td>{{when .State.LastSyncAttemptAt}}{{if .State.LastSyncErrorKind}} (failed: {{.State.LastSyncErrorKind}}){{end}}</td></tr>
-<tr><th scope="row">Denying all routes</th><td>{{if .State.FailClosed}}<span class="badge bad"><span aria-hidden="true">✕</span> yes</span> because: {{.State.FailClosedReason}}{{else}}no{{end}}</td></tr>
-</tbody></table>
+<div class="grid">
+<section class="card" aria-labelledby="sync-h">
+<div class="card-head"><h2 id="sync-h">Route list</h2><span class="badge {{stateClass .Sync.State}}"><span aria-hidden="true">{{stateSymbol .Sync.State}}</span> {{.Sync.Word}}</span></div>
+<table class="kv">
+<caption class="visually-hidden">Route list sync state</caption>
+<tbody>
+{{range .Sync.Rows}}<tr><th scope="row">{{.Key}}</th><td>{{.Value}}</td></tr>
+{{end}}</tbody>
+</table>
 <form method="post" action="/routes/sync">
 <input type="hidden" name="csrf" value="{{$.CSRF}}">
-<button type="submit">Sync now</button>
+<button class="btn primary" type="submit">Sync now</button>
 </form>
-{{if .Routes}}<div class="scroll"><table>
-<caption>{{len .Routes}} allowed route(s)</caption>
-<thead><tr><th scope="col">Name</th><th scope="col">Kind</th><th scope="col">Upstream</th><th scope="col">Methods</th><th scope="col">Paths</th></tr></thead>
+</section>
+<section class="card" aria-labelledby="report-h">
+<div class="card-head"><h2 id="report-h">Reported to VerifyX</h2></div>
+{{if .ReportSent}}<p class="muted">The health report sent with the last heartbeat ({{.ReportAt}}). VerifyX keeps only the latest; it is advisory and never grants access.</p>
+<table class="kv">
+<caption class="visually-hidden">Fields of the last health report</caption>
 <tbody>
-{{range .Routes}}<tr><th scope="row">{{.Name}}</th><td>{{.Kind}}</td><td><code>{{.Upstream}}</code></td><td>{{.Methods}}</td><td>{{.Paths}}</td></tr>
+{{range .Report}}<tr><th scope="row"><code>{{.Field}}</code></th><td>{{.Value}}</td></tr>
+{{end}}<tr><th scope="row">VerifyX's answer</th><td>{{.Answer}}</td></tr>
+</tbody>
+</table>
+{{else}}<p class="empty">No heartbeat sent yet. The first goes out right after the agent starts, then every 30 seconds.</p>
+{{end}}</section>
+</div>
+<section class="card" aria-labelledby="routes-h">
+<div class="card-head"><h2 id="routes-h">Routes as received</h2></div>
+<p class="muted">The routes VerifyX allows this connector to reach. A route VerifyX has not declared is denied.</p>
+{{if .Routes}}<div class="table-wrap"><table>
+<caption class="visually-hidden">{{len .Routes}} allowed route(s)</caption>
+<thead><tr><th scope="col">Name</th><th scope="col">Kind</th><th scope="col">Upstream</th><th scope="col">Methods</th><th scope="col">Paths</th><th scope="col">Required grant scopes</th><th scope="col">VPC type</th></tr></thead>
+<tbody>
+{{range .Routes}}<tr><th scope="row">{{.Name}}</th><td><span class="badge {{if eq .Kind "first_party"}}info{{else}}off{{end}}">{{.Kind}}</span></td><td><code>{{.Upstream}}</code></td><td>{{.Methods}}</td><td>{{.Paths}}</td><td>{{.Scopes}}</td><td>{{.VPC}}</td></tr>
 {{end}}</tbody>
 </table></div>
-{{else}}<p>No routes are allowed{{if .State.FailClosed}}: the list was emptied to deny every route{{end}}.</p>
-{{end}}<p class="cli">Command line: <code>verifyx-agentd routes</code></p>
+{{else}}<p class="empty">No routes are allowed. Add routes for this connector in the VerifyX console, then sync.</p>
+{{end}}</section>
+<section class="card" aria-labelledby="where-h">
+<div class="card-head"><h2 id="where-h">Defined here and defined in VerifyX</h2></div>
+<div class="table-wrap"><table>
+<caption class="visually-hidden">Where each group of settings is defined</caption>
+<thead><tr><th scope="col">Settings</th><th scope="col">Defined in</th><th scope="col">How to change them</th></tr></thead>
+<tbody>
+{{range .Places}}<tr><th scope="row">{{.What}}</th><td class="nowrap">{{.Where}}</td><td>{{.How}}</td></tr>
+{{end}}</tbody>
+</table></div>
+</section>
+<p class="cli">Command line: <code>verifyx-agentd routes</code> (add <code>--json</code>) and <code>verifyx-agentd status</code> for the sync state; the health report is built from <code>verifyx-agentd status --json</code>.</p>
 {{end}}{{end}}

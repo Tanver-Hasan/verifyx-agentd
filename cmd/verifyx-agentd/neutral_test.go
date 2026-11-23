@@ -125,19 +125,28 @@ func TestNoUpstreamNameInStatusOutput(t *testing.T) {
 
 func TestNoUpstreamNameInConsoleTemplatesBundleOrDocs(t *testing.T) {
 	root := filepath.Join("..", "..")
-	err := filepath.WalkDir(filepath.Join(root, "internal", "console", "templates"), func(p string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
-			return err
-		}
-		b, err := os.ReadFile(p)
+	// The templates and the embedded stylesheets (including the third-party
+	// one) are served to the customer's browser.
+	scanned := 0
+	for _, dir := range []string{"templates", "static"} {
+		err := filepath.WalkDir(filepath.Join(root, "internal", "console", dir), func(p string, d fs.DirEntry, err error) error {
+			if err != nil || d.IsDir() {
+				return err
+			}
+			b, err := os.ReadFile(p)
+			if err != nil {
+				return err
+			}
+			scanned++
+			assertNeutral(t, p, string(b))
+			return nil
+		})
 		if err != nil {
-			return err
+			t.Fatal(err)
 		}
-		assertNeutral(t, p, string(b))
-		return nil
-	})
-	if err != nil {
-		t.Fatal(err)
+	}
+	if scanned < 3 {
+		t.Fatalf("scanned only %d console files", scanned)
 	}
 	assertNeutral(t, "bundle debug header", bundle.DebugSectionHeader)
 	assertNeutral(t, "bundle environment names", strings.Join(bundle.KnownEnv, " "))

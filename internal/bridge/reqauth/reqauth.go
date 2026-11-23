@@ -58,17 +58,17 @@ import (
 
 // Profile constants.
 const (
-	TokenType       = "verifyx-bridge+jwt"
-	AudiencePrefix  = "urn:verifyx:connector:"
-	MaxLifetime     = 120 * time.Second
-	ClockSkew       = 30 * time.Second
-	MaxBodyBytes    = 1 << 20
-	maxTokenBytes   = 8 << 10
-	maxJTILength    = 256
-	JWKSPath        = "/.well-known/jwks.json"
-	defaultCacheTTL = 10 * time.Minute
-	defaultMinFetch = 30 * time.Second
-	defaultReplay   = 10000
+	TokenType           = "verifyx-bridge+jwt"
+	AudiencePrefix      = "urn:verifyx:connector:"
+	MaxLifetime         = 120 * time.Second
+	ClockSkew           = 30 * time.Second
+	MaxBodyBytes        = 1 << 20
+	maxTokenBytes       = 8 << 10
+	maxJTILength        = 256
+	JWKSPath            = "/.well-known/jwks.json"
+	DefaultJWKSCacheTTL = 10 * time.Minute
+	defaultMinFetch     = 30 * time.Second
+	defaultReplay       = 10000
 )
 
 // Error is a verification failure. Reason is a stable snake_case code for
@@ -100,9 +100,10 @@ type Config struct {
 	// ReplayCacheSize bounds remembered jti values (default 10000).
 	ReplayCacheSize int
 	// OnJWKSFetch, when not nil, is called after every JWKS fetch attempt
-	// with whether it succeeded and the number of usable keys. It runs with
-	// the key cache locked and must not block.
-	OnJWKSFetch func(ok bool, keys int)
+	// with whether it succeeded and the key ids of the usable keys (sorted;
+	// empty on failure). It runs with the key cache locked and must not
+	// block.
+	OnJWKSFetch func(ok bool, kids []string)
 }
 
 // Verifier checks request tokens.
@@ -141,7 +142,7 @@ func New(cfg Config) (*Verifier, error) {
 	client := jwksClient(cfg.HTTPClient)
 	ttl := cfg.JWKSCacheTTL
 	if ttl <= 0 {
-		ttl = defaultCacheTTL
+		ttl = DefaultJWKSCacheTTL
 	}
 	minFetch := cfg.JWKSMinRefreshInterval
 	if minFetch <= 0 {

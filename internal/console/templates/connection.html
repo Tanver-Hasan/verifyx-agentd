@@ -1,0 +1,42 @@
+{{define "content"}}{{with .Body}}
+<div class="grid">
+{{template "kvcard" .Transport}}
+{{template "kvcard" .Heartbeat}}
+</div>
+<section class="card" aria-labelledby="rtt-h">
+<div class="card-head"><h2 id="rtt-h">Heartbeat round-trip time</h2></div>
+{{if .RoundTrips}}{{with .Spark}}{{template "spark" .}}{{end}}
+<div class="table-wrap"><table>
+<caption>Last {{len .RoundTrips}} heartbeat{{plural (len .RoundTrips) "" "s"}} that got an answer, newest first</caption>
+<thead><tr><th scope="col">Time (UTC)</th><th scope="col" class="num">Round trip</th></tr></thead>
+<tbody>
+{{range .RoundTrips}}<tr><td>{{at .At}}</td><td class="num">{{ms .MS}}</td></tr>
+{{end}}</tbody>
+</table></div>
+{{else}}<p class="empty">No heartbeat has been answered yet. The agent sends one every 30 seconds.</p>
+{{end}}</section>
+<div class="grid">
+<section class="card" aria-labelledby="path-h">
+<div class="card-head"><h2 id="path-h">Outbound path</h2></div>
+<div class="table-wrap"><table>
+<caption class="visually-hidden">Outbound path per destination</caption>
+<thead><tr><th scope="col">Destination</th><th scope="col">Protocol</th><th scope="col">Path</th></tr></thead>
+<tbody>
+{{range .Proxies}}<tr><th scope="row">{{.Destination}}</th><td class="nowrap">{{.Path}}</td><td>{{.Used}}</td></tr>
+{{end}}</tbody>
+</table></div>
+</section>
+<section class="card" aria-labelledby="hist-h">
+<div class="card-head"><h2 id="hist-h">Connect and disconnect history</h2></div>
+{{if .History}}<div class="table-wrap"><table>
+<caption class="visually-hidden">Connector transport events, newest first</caption>
+<thead><tr><th scope="col">Time (UTC)</th><th scope="col">Event</th></tr></thead>
+<tbody>
+{{range .History}}<tr><td class="nowrap">{{.Time}}</td><td>{{.What}}</td></tr>
+{{end}}</tbody>
+</table></div>
+{{else}}<p class="empty">No connect or disconnect events in the recent event list.</p>
+{{end}}</section>
+</div>
+<p class="cli">Command line: <code>verifyx-agentd status</code> (add <code>--json</code> for round trips and backoff), <code>verifyx-agentd events --event transport</code>, and <code>verifyx-agentd doctor</code> for the outbound checks.</p>
+{{end}}{{end}}

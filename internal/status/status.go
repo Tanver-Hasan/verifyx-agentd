@@ -34,7 +34,9 @@
 //	                                  "stored" | "rejected" | "absent" | "unknown" (older control plane, or none yet)
 //	control_plane.clock_skew_seconds  local clock minus the control plane's, from the last successful
 //	                                  heartbeat's Date header (round-trip midpoint); null until measured
-//	routes.count                      routes currently allowed
+//	control_plane.last_round_trip_ms  round-trip time of the last heartbeat that got an HTTP response; null before
+//	control_plane.round_trips         [{"at", "ms"}] the last RoundTripHistory (20) of those, oldest first
+//	routes.count                     routes currently allowed
 //	routes.count_by_kind              {"agent": n, "first_party": n}
 //	routes.last_sync_attempt_at, routes.last_sync_success_at
 //	routes.last_sync_error_kind       short code, "" after a success
@@ -49,16 +51,31 @@
 //	tunnel.connections                edge connections reported by /ready
 //	tunnel.last_metrics_read_at       last successful /ready read
 //	tunnel.last_metrics_error_kind    "unreachable" | "malformed" | "unexpected_status" | ... | ""
+//	tunnel.backoff_seconds            wait before the next transport start while backing_off; 0 otherwise
+//	tunnel.next_start_at              when that wait ends; null unless backing_off
 //	bridge.enabled, bridge.listen, bridge.ldap_tls_mode, bridge.ldap_server_name
 //	bridge.ldap_reachable             true | false | null (no health check yet)
 //	bridge.ldap_checked_at
+//	bridge.ldap_error_kind            why the last health check failed: "bind_failed" (the directory answered
+//	                                  but refused the service account) | "unavailable" | "other" | "" (ok or none)
+//	bridge.directory_kind             "active_directory" | "ldap" | "" (rootDSE not read yet)
+//	bridge.naming_contexts            naming contexts the directory publishes (count only)
+//	bridge.directory_info_read_at     when the rootDSE was last read
 //	bridge.open_cursors               open paged searches
 //	bridge.jwks.last_fetch_at, bridge.jwks.last_fetch_ok (null before the first fetch),
 //	bridge.jwks.last_success_at, bridge.jwks.key_count
+//	bridge.jwks.key_ids               ids of the issuer's usable request-signing keys (public; at most
+//	                                  MaxKeyIDs (16), each at most 128 printable bytes, sorted)
 //	bridge.requests.authorized, bridge.requests.denied,
 //	bridge.requests.denied_by_reason  {"<reqauth reason code>": n}
 //	bridge.authentications.total      completed credential checks since the agent started
 //	bridge.authentications.by_result  {"<result code>": n} (bounded; extra codes count as "other")
+//	bridge.authentications.last_check_at, bridge.authentications.last_success_at (result "ok")
+//	bridge.authentications.latency_ms {"samples", "p50", "p95", "max"}: nearest-rank percentiles over the
+//	                                  last LatencyWindow (128) check durations; all 0 before the first
+//	bridge.authentications.recent_ms  the last RecentLatencies (40) durations in ms, oldest first
+//	bridge.authentications.in_flight  credential checks running now
+//	bridge.authentications.throttled_users  users the failure throttle is pausing now (a count; never who)
 //	bridge.hpke_key.kid, bridge.hpke_key.created_at   the current password-encryption key ("" / null when none)
 //	bridge.hpke_key.previous_kid, bridge.hpke_key.previous_not_after   the rotated-out key during its grace period
 //	bridge.lockout.policy             directory lockout policy the bridge read: "domain" | "unreadable" |
@@ -71,6 +88,12 @@
 //	bridge.lockout.effective_cooldown_seconds     the cool-down in force for those users
 //	bridge.lockout.reduced            true when effective_max_failures < configured_max_failures
 //	bridge.lockout.read_at            when the policy was last read (null before)
+//
+// The instrumentation is fixed-size (metrics.go): rings allocated once
+// (credential-check latencies, heartbeat round trips), counters and gauges.
+// It holds durations, times, counts and result codes, never a login, DN,
+// address or other identity. None of it is sent to the control plane:
+// package healthreport maps only its contract's fields.
 //
 // # Overall rules (Evaluate)
 //
@@ -192,13 +215,15 @@ type Agent struct {
 
 // ControlPlane is the heartbeat's view of the control plane.
 type ControlPlane struct {
-	LastAttemptAt       *time.Time `json:"last_heartbeat_attempt_at"`
-	LastSuccessAt       *time.Time `json:"last_heartbeat_success_at"`
-	LastHTTPStatus      int        `json:"last_http_status"`
-	ConsecutiveFailures int        `json:"consecutive_failures"`
-	LastErrorKind       string     `json:"last_error_kind"`
-	HealthReport        string     `json:"health_report"`
-	ClockSkewSeconds    *int64     `json:"clock_skew_seconds"`
+	LastAttemptAt       *time.Time  `json:"last_heartbeat_attempt_at"`
+	LastSuccessAt       *time.Time  `json:"last_heartbeat_success_at"`
+	LastHTTPStatus      int         `json:"last_http_status"`
+	ConsecutiveFailures int         `json:"consecutive_failures"`
+	LastErrorKind       string      `json:"last_error_kind"`
+	HealthReport        string      `json:"health_report"`
+	ClockSkewSeconds    *int64      `json:"clock_skew_seconds"`
+	LastRoundTripMS     *int64      `json:"last_round_trip_ms"`
+	RoundTrips          []RoundTrip `json:"round_trips"`
 }
 
 // Routes is the route allow-list's state.
@@ -223,6 +248,8 @@ type Tunnel struct {
 	Connections          int        `json:"connections"`
 	LastMetricsReadAt    *time.Time `json:"last_metrics_read_at"`
 	LastMetricsErrorKind string     `json:"last_metrics_error_kind"`
+	BackoffSeconds       int        `json:"backoff_seconds"`
+	NextStartAt          *time.Time `json:"next_start_at"`
 }
 
 // Bridge is the directory bridge's state.
@@ -233,6 +260,10 @@ type Bridge struct {
 	LDAPServerName  string          `json:"ldap_server_name"`
 	LDAPReachable   *bool           `json:"ldap_reachable"`
 	LDAPCheckedAt   *time.Time      `json:"ldap_checked_at"`
+	LDAPErrorKind   string          `json:"ldap_error_kind"`
+	DirectoryKind   string          `json:"directory_kind"`
+	NamingContexts  int             `json:"naming_contexts"`
+	DirectoryInfoAt *time.Time      `json:"directory_info_read_at"`
 	OpenCursors     int             `json:"open_cursors"`
 	JWKS            JWKS            `json:"jwks"`
 	Requests        Requests        `json:"requests"`
@@ -256,8 +287,14 @@ type Lockout struct {
 
 // Authentications counts completed credential checks by result code.
 type Authentications struct {
-	Total    uint64            `json:"total"`
-	ByResult map[string]uint64 `json:"by_result"`
+	Total          uint64            `json:"total"`
+	ByResult       map[string]uint64 `json:"by_result"`
+	LastCheckAt    *time.Time        `json:"last_check_at"`
+	LastSuccessAt  *time.Time        `json:"last_success_at"`
+	Latency        Latency           `json:"latency_ms"`
+	RecentMS       []int64           `json:"recent_ms"`
+	InFlight       int               `json:"in_flight"`
+	ThrottledUsers int               `json:"throttled_users"`
 }
 
 // HPKEKey describes the bridge's password-encryption key (public facts only).
@@ -274,6 +311,7 @@ type JWKS struct {
 	LastFetchOK   *bool      `json:"last_fetch_ok"`
 	LastSuccessAt *time.Time `json:"last_success_at"`
 	KeyCount      int        `json:"key_count"`
+	KeyIDs        []string   `json:"key_ids"`
 }
 
 // Requests counts bridge authorisation decisions since the agent started.
@@ -327,6 +365,13 @@ type Registry struct {
 	bridge      Bridge
 	cursorGauge func() int
 	loops       map[string]*loopState
+
+	inFlightGauge  func() int
+	throttledGauge func() int
+	latencies      msRing
+	roundTrips     []RoundTrip
+	rtNext         int
+	rtCount        int
 }
 
 // New returns a Registry for this process. The tunnel starts in "starting".
@@ -357,7 +402,9 @@ func New(cfg Config) *Registry {
 		tunnel: Tunnel{State: TunnelStarting},
 		bridge: Bridge{Requests: Requests{DeniedByReason: map[string]uint64{}}, Authentications: Authentications{ByResult: map[string]uint64{}},
 			Lockout: Lockout{Policy: "unknown"}},
-		loops: map[string]*loopState{},
+		loops:      map[string]*loopState{},
+		latencies:  newMSRing(LatencyWindow),
+		roundTrips: make([]RoundTrip, RoundTripHistory),
 	}
 }
 
@@ -467,6 +514,8 @@ func (r *Registry) TunnelState(state, exitReason, metricsAddr string) {
 		}
 		r.tunnel.Ready = nil
 		r.tunnel.Connections = 0
+		r.tunnel.BackoffSeconds = 0
+		r.tunnel.NextStartAt = nil
 		if metricsAddr != "" {
 			r.tunnel.MetricsAddress = metricsAddr
 		}
@@ -536,11 +585,18 @@ func (r *Registry) BridgeAuth(allowed bool, reason string) {
 // maxAuthResults bounds bridge.authentications.by_result.
 const maxAuthResults = 16
 
-// BridgeAuthentication counts one completed credential check. It implements
+// BridgeAuthentication counts one completed credential check and records how
+// long it took (in the fixed LatencyWindow ring). It implements
 // bridge.Reporter.
-func (r *Registry) BridgeAuthentication(result string) {
+func (r *Registry) BridgeAuthentication(result string, d time.Duration) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.latencies.add(durationMS(d))
+	at := r.stamp()
+	r.bridge.Authentications.LastCheckAt = at
+	if result == "ok" {
+		r.bridge.Authentications.LastSuccessAt = at
+	}
 	r.bridge.Authentications.Total++
 	by := r.bridge.Authentications.ByResult
 	if result == "" {
@@ -561,18 +617,29 @@ func (r *Registry) BridgeHPKEKey(kid string, createdAt time.Time, previousKID st
 	r.bridge.HPKEKey = HPKEKey{KID: kid, CreatedAt: &c, PreviousKID: previousKID, PreviousNotAfter: copyTime(previousNotAfter)}
 }
 
-// BridgeLDAPHealth records the result of a directory health check. It
-// implements bridge.Reporter.
-func (r *Registry) BridgeLDAPHealth(reachable bool) {
+// BridgeLDAPHealth records the result of a directory health check: errKind
+// is "" when reachable, otherwise a short code ("bind_failed" when the
+// directory answered but refused the service account, "unavailable", ...).
+// It implements bridge.Reporter.
+func (r *Registry) BridgeLDAPHealth(reachable bool, errKind string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.bridge.LDAPReachable = boolPtr(reachable)
 	r.bridge.LDAPCheckedAt = r.stamp()
+	r.bridge.LDAPErrorKind = ""
+	if !reachable {
+		r.bridge.LDAPErrorKind = code(errKind)
+		if r.bridge.LDAPErrorKind == "" {
+			r.bridge.LDAPErrorKind = "other"
+		}
+	}
 }
 
-// BridgeJWKSFetch records one fetch of the issuer's JWKS. It implements
-// bridge.Reporter.
-func (r *Registry) BridgeJWKSFetch(ok bool, keys int) {
+// BridgeJWKSFetch records one fetch of the issuer's JWKS and, on success,
+// the key ids of the usable keys (public identifiers; at most MaxKeyIDs are
+// kept). It implements bridge.Reporter.
+func (r *Registry) BridgeJWKSFetch(ok bool, kids []string) {
+	ids := keyIDs(kids)
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	at := r.stamp()
@@ -580,7 +647,8 @@ func (r *Registry) BridgeJWKSFetch(ok bool, keys int) {
 	r.bridge.JWKS.LastFetchOK = boolPtr(ok)
 	if ok {
 		r.bridge.JWKS.LastSuccessAt = at
-		r.bridge.JWKS.KeyCount = keys
+		r.bridge.JWKS.KeyCount = len(kids)
+		r.bridge.JWKS.KeyIDs = ids
 	}
 }
 
@@ -603,12 +671,22 @@ func (r *Registry) Snapshot() Snapshot {
 		Bridge:       copyBridge(r.bridge),
 	}
 	s.Agent.StuckLoops = r.stuckLocked(now)
+	s.ControlPlane.RoundTrips = r.roundTripsLocked()
+	lat := r.latencies.values()
 	everOK := r.cpEverOK
-	gauge := r.cursorGauge
+	gauge, inFlight, throttled := r.cursorGauge, r.inFlightGauge, r.throttledGauge
 	r.mu.Unlock()
 
+	s.Bridge.Authentications.Latency = Percentiles(lat)
+	s.Bridge.Authentications.RecentMS = lat[max(0, len(lat)-RecentLatencies):]
 	if gauge != nil {
 		s.Bridge.OpenCursors = gauge()
+	}
+	if inFlight != nil {
+		s.Bridge.Authentications.InFlight = inFlight()
+	}
+	if throttled != nil {
+		s.Bridge.Authentications.ThrottledUsers = throttled()
 	}
 	s.Agent.UptimeSeconds = int64(now.Sub(s.Agent.StartedAt) / time.Second)
 	s.Overall = evaluate(&s, everOK)
@@ -688,6 +766,10 @@ func copyControlPlane(c ControlPlane) ControlPlane {
 		v := *c.ClockSkewSeconds
 		c.ClockSkewSeconds = &v
 	}
+	if c.LastRoundTripMS != nil {
+		v := *c.LastRoundTripMS
+		c.LastRoundTripMS = &v
+	}
 	c.LastAttemptAt = copyTime(c.LastAttemptAt)
 	c.LastSuccessAt = copyTime(c.LastSuccessAt)
 	return c
@@ -707,6 +789,7 @@ func copyRoutes(r Routes) Routes {
 func copyTunnel(t Tunnel) Tunnel {
 	t.Ready = copyBool(t.Ready)
 	t.LastMetricsReadAt = copyTime(t.LastMetricsReadAt)
+	t.NextStartAt = copyTime(t.NextStartAt)
 	return t
 }
 
@@ -716,6 +799,10 @@ func copyBridge(b Bridge) Bridge {
 	b.JWKS.LastFetchAt = copyTime(b.JWKS.LastFetchAt)
 	b.JWKS.LastFetchOK = copyBool(b.JWKS.LastFetchOK)
 	b.JWKS.LastSuccessAt = copyTime(b.JWKS.LastSuccessAt)
+	b.JWKS.KeyIDs = append([]string{}, b.JWKS.KeyIDs...)
+	b.DirectoryInfoAt = copyTime(b.DirectoryInfoAt)
+	b.Authentications.LastCheckAt = copyTime(b.Authentications.LastCheckAt)
+	b.Authentications.LastSuccessAt = copyTime(b.Authentications.LastSuccessAt)
 	reasons := make(map[string]uint64, len(b.Requests.DeniedByReason))
 	for k, v := range b.Requests.DeniedByReason {
 		reasons[k] = v

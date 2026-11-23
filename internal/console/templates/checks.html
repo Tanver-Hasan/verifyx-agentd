@@ -1,24 +1,30 @@
 {{define "content"}}{{with .Body}}
-<p>Runs the same checks as <code>verifyx-agentd doctor</code>{{if .Bridge}}, including the directory bridge checks{{end}}: outbound access to the connector network, the connector transport version, HTTPS to the control plane, the clock, and proxy use. It takes up to a minute and a half. Results are kept for this session only.</p>
-{{if .Running}}<p class="notice bad" role="status">A check run is in progress.</p>
+<section class="card" aria-labelledby="run-h">
+<div class="card-head"><h2 id="run-h">Run the checks</h2>{{if .Running}}<span class="badge info">Running</span>{{end}}</div>
+<p>Outbound access to the connector network, the connector transport version, HTTPS to the VerifyX control plane, the clock, proxy use, who can read the secret files{{if .Bridge}}, and the directory bridge (config, signing keys, LDAP TCP, TLS, bind, base DN, lockout policy){{end}}. It takes up to a minute and a half; one run at a time. Results are kept for this session only.</p>
+{{if .Running}}<p class="notice info" role="status">A check run is in progress.</p>
 {{end}}<form method="post" action="/checks/run">
 <input type="hidden" name="csrf" value="{{$.CSRF}}">
-<button type="submit">Run checks</button>
+<button class="btn primary" type="submit">Run checks</button>
 </form>
-{{with .Result}}<h2>Results from {{at .At}}</h2>
-<p>{{len .Reports}} checks in {{duration .Duration}}: {{$.Body.Failed}} failed, {{$.Body.Warned}} with warnings.</p>
-<div class="scroll"><table>
-<thead><tr><th scope="col">Check</th><th scope="col">Result</th><th scope="col">Time</th><th scope="col">Detail</th><th scope="col">What to do</th></tr></thead>
+</section>
+{{if .Has}}{{template "tiles" .Tiles}}
+<section class="card" aria-labelledby="results-h">
+<div class="card-head"><h2 id="results-h">Results from {{at .At}}</h2><p class="muted">{{len .Rows}} checks in {{duration .Duration}}: {{.Failed}} failed, {{.Warned}} with warnings.</p></div>
+<div class="table-wrap"><table>
+<caption class="visually-hidden">Check results</caption>
+<thead><tr><th scope="col">Check</th><th scope="col">Result</th><th scope="col" class="num">Time</th><th scope="col">Summary</th><th scope="col">What to do</th></tr></thead>
 <tbody>
-{{range .Reports}}<tr>
-<th scope="row">{{.Name}}</th>
+{{range .Rows}}<tr>
+<th scope="row"><code>{{.Name}}</code></th>
 <td><span class="badge {{stateClass .Status}}"><span aria-hidden="true">{{stateSymbol .Status}}</span> {{.Status}}</span></td>
-<td>{{ms .DurationMS}}</td>
-<td>{{.Text false}}</td>
+<td class="num">{{.Duration}}</td>
+<td>{{.Summary}}</td>
 <td>{{.Hint}}</td>
 </tr>
 {{end}}</tbody>
 </table></div>
-{{else}}<p>No checks have run in this session yet.</p>
-{{end}}<p class="cli">Command line: <code>verifyx-agentd doctor --bridge-config &lt;file&gt;</code> (add <code>--json</code> for machine-readable output).</p>
+</section>
+{{else}}<p class="empty">No checks have run in this session yet.</p>
+{{end}}<p class="cli">Command line: <code>verifyx-agentd doctor --bridge-config &lt;file&gt;</code> (add <code>--json</code> for machine-readable output, <code>--verbose</code> for host names).</p>
 {{end}}{{end}}

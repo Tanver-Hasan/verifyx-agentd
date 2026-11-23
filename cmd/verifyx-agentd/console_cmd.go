@@ -91,8 +91,15 @@ func cmdRoutes(args []string, out io.Writer) error {
 			if kind == "" {
 				kind = allowlist.KindAgent
 			}
-			fmt.Fprintf(out, "%-24s %-12s %s methods=%s paths=%s\n", r.RouteName, kind, r.Upstream,
+			line := fmt.Sprintf("%-24s %-12s %s methods=%s paths=%s", r.RouteName, kind, r.Upstream,
 				orAllCLI(r.Allow.Methods), orAllCLI(r.Allow.Paths))
+			if len(r.RequiredGrantScopes) > 0 {
+				line += " scopes=" + strings.Join(r.RequiredGrantScopes, ",")
+			}
+			if r.VpcType != "" {
+				line += " vpc_type=" + r.VpcType
+			}
+			fmt.Fprintln(out, line)
 		}
 		fmt.Fprintln(out, "last sync time and fail-closed state: verifyx-agentd status")
 	}

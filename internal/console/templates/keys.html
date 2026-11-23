@@ -1,0 +1,32 @@
+{{define "content"}}{{with .Body}}
+<div class="grid">
+<section class="card" aria-labelledby="{{.Password.ID}}">
+<div class="card-head"><h2 id="{{.Password.ID}}">{{.Password.Name}}</h2><span class="badge {{stateClass .Password.State}}"><span aria-hidden="true">{{stateSymbol .Password.State}}</span> {{.Password.Word}}</span></div>
+<p class="muted">{{.Password.Note}}</p>
+<table class="kv">
+<caption class="visually-hidden">{{.Password.Name}}</caption>
+<tbody>
+{{range .Password.Rows}}<tr><th scope="row">{{.Key}}</th><td>{{.Value}}</td></tr>
+{{end}}</tbody>
+</table>
+<h3>How to rotate it</h3>
+<p>On this host, as the account that runs the agent:</p>
+<pre>verifyx-agentd bridge key rotate</pre>
+<p class="muted">The running agent publishes the new public key with its next heartbeat (within 30 seconds) and keeps accepting the previous key for the grace period, so sign-ins in flight still work. The key file is <code>{{.KeyFile}}</code>; it never leaves this host.</p>
+</section>
+<section class="card" aria-labelledby="{{.Signing.ID}}">
+<div class="card-head"><h2 id="{{.Signing.ID}}">{{.Signing.Name}}</h2><span class="badge {{stateClass .Signing.State}}"><span aria-hidden="true">{{stateSymbol .Signing.State}}</span> {{.Signing.Word}}</span></div>
+<p class="muted">{{.Signing.Note}}</p>
+<table class="kv">
+<caption class="visually-hidden">{{.Signing.Name}}</caption>
+<tbody>
+{{range .Signing.Rows}}<tr><th scope="row">{{.Key}}</th><td>{{.Value}}</td></tr>
+{{end}}</tbody>
+</table>
+<h3>Key ids</h3>
+{{if .KeyIDs}}<ul>{{range .KeyIDs}}<li><code>{{.}}</code></li>{{end}}</ul>
+{{else}}<p class="empty">None yet. The bridge fetches the keys on the first request from VerifyX.</p>
+{{end}}</section>
+</div>
+<p class="cli">Command line: <code>verifyx-agentd bridge key show</code> for the password-encryption key, and <code>verifyx-agentd status --json</code> (<code>bridge.hpke_key</code>, <code>bridge.jwks</code>) for both.</p>
+{{end}}{{end}}
