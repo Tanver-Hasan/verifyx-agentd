@@ -260,9 +260,10 @@ func cmdConfig(args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(out, "state file:          %s\n", path)
+	row := func(label, value string) { fmt.Fprintf(out, "%-24s %s\n", label+":", value) }
+	row("state file", path)
 	if *bridgeConfig == "" {
-		fmt.Fprintln(out, "bridge config file:  none (bridge off)")
+		row("bridge config file", "none (bridge off)")
 		return nil
 	}
 	cfg, err := bridge.LoadConfigWithoutSecrets(*bridgeConfig)
@@ -286,19 +287,28 @@ func cmdConfig(args []string, out io.Writer) error {
 		{"bind password", e.LDAP.BindPasswordSource},
 		{"ldap.base_dn", e.LDAP.BaseDN},
 		{"ldap.allowed_attributes", strings.Join(e.LDAP.AllowedAttributes, ", ")},
+		{"AD account state codes", trustNote(v.TrustAccountStateCodes)},
 		{"login_attributes", orNotSet(strings.Join(v.LoginAttributes, ", "))},
 		{"user_filter", v.UserFilter},
 		{"default_attributes", strings.Join(v.DefaultAttributes, ", ")},
 		{"group_name_attribute", v.GroupNameAttribute},
 		{"nested_group_limit", fmt.Sprint(v.NestedGroupLimit)},
-		{"auth", fmt.Sprintf("max_failures %d, failure_window %s, cooldown %s, max_concurrent %d, rate_per_minute %d",
-			v.MaxFailures, v.FailureWindow, v.Cooldown, v.MaxConcurrent, v.RatePerMinute)},
+		{"auth", fmt.Sprintf("max_failures %d, failure_window %s, cooldown %s%s, max_concurrent %d, rate_per_minute %d",
+			v.MaxFailures, v.FailureWindow, v.Cooldown, cooldownNote(v.CooldownSet), v.MaxConcurrent, v.RatePerMinute)},
+		{"lockout", "on Active Directory max_failures is capped at the lockout threshold minus 2 (see status and doctor)"},
 		{"hpke", fmt.Sprintf("previous_key_grace %s; key file %s", v.PreviousKeyGrace, filepath.Join(filepath.Dir(path), credkey.FileName))},
 	}
 	for _, r := range rows {
-		fmt.Fprintf(out, "%-24s %s\n", r[0]+":", r[1])
+		row(r[0], r[1])
 	}
 	return nil
+}
+
+func cooldownNote(set bool) string {
+	if set {
+		return ""
+	}
+	return " (default; shortened to the directory's lockout duration)"
 }
 
 func orNotSet(v string) string {
@@ -306,4 +316,11 @@ func orNotSet(v string) string {
 		return "not set"
 	}
 	return v
+}
+
+func trustNote(trust bool) string {
+	if trust {
+		return "prove the password (ldap.trust_account_state_codes true)"
+	}
+	return "never prove the password (ldap.trust_account_state_codes false)"
 }

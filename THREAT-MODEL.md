@@ -54,7 +54,7 @@ The bridge holds a directory service account and will later carry user passwords
 
 ### Gaps
 
-- Not yet exercised against a real Active Directory with LDAP signing and channel binding enforced; the bind password file's permissions are not checked; on Windows the state and config files rely on profile ACLs.
+- Not yet exercised against a real Active Directory with LDAP signing and channel binding enforced. The bind password file and the bridge config are the administrator's files: the agent only reads them, and `doctor` reports who else can read the bind password file (with the `chmod`/`icacls` command that fixes it), but the bridge does not refuse to start on it.
 
 ### Tests
 
@@ -70,7 +70,8 @@ Even an authentic caller should not be able to read secrets held in the director
 
 ### Controls
 
-- The search base must equal or sit under the configured base DN, compared as parsed DNs rather than strings. (`internal/bridge/search.go`)
+- The search base must equal or sit under the configured base DN, compared as parsed DNs rather than strings, and must lie in the same naming context as the configured base DN: the nearest naming context that holds it (from the rootDSE's namingContexts and the default, configuration, schema and root domain naming contexts, cached for an hour) must be the one that holds the base DN. On Active Directory a base such as `CN=Configuration,<domain>` or `DC=DomainDnsZones,<domain>` is lexically under a domain-root base DN but belongs to another partition; it is refused. When the naming contexts cannot be read, any base other than the configured one fails closed. Credential verification and its group lookups (including the in-chain search) search only at the configured base DN. (`internal/bridge/search.go`, `internal/bridge/dirinfo.go`)
+- For its own use, never returned to a caller, the agent reads lockout policy attributes outside the base DN: `lockoutThreshold` and `lockoutDuration` on the head of the base DN's naming context, and `msDS-LockoutThreshold` and `msDS-LockoutDuration` on the fine-grained password policy named by a user's `msDS-ResultantPSO`. (`internal/bridge/dirinfo.go`)
 - The filter is compiled and walked: every attribute in it, and every requested attribute, must be on the configured allow-list; :dn: matches and matching rules outside a short allow-list are refused. (`internal/bridge/search.go`)
 - Requested attributes may carry only the range option (`;range=<low>-<high|*>`, digits checked, low not above high); the allow-list check uses the base attribute name, and every other option is refused. (`internal/bridge/search.go`)
 - Page size is capped, the request body is capped at 1 MiB, and client errors are generic with a request id; DNs, filters, bind DN and tokens are not logged. (`internal/bridge/search.go`, `internal/bridge/reqauth/reqauth.go`)
@@ -80,6 +81,7 @@ Even an authentic caller should not be able to read secrets held in the director
 
 - `internal/bridge/server_test.go`
 - `internal/bridge/ldapconn/ldapconn_test.go`
+- `internal/bridge/hardening_test.go`: bases in the configuration, schema and DNS naming contexts refused without a search there, the fake directory modelled on AD's partition boundaries, fail-closed when the naming contexts cannot be read.
 
 ## T5. A local process reads or abuses the agent's status listener
 
@@ -90,14 +92,14 @@ The status listener answers on a loopback port, and any local account (or a web 
 ### Controls
 
 - The listener refuses any non-loopback address, before and after binding, and is a separate listener and handler from the bridge: it serves only `/healthz`, `/readyz`, `/status` and `/events`, never `/v1/*`, and the bridge never serves these paths. (`internal/statusapi/server.go`, `internal/loopback/loopback.go`)
-- `/healthz` and `/readyz` carry no detail beyond the overall state and reason codes. `/status` and `/events` need a 256-bit bearer token generated at every start and written with mode 0600 to `status.token` beside the state file (on Windows the file inherits the state directory's ACL). The server compares SHA-256 digests in constant time, never logs the token, and the file is removed on a clean stop. (`internal/statusapi/server.go`)
+- `/healthz` and `/readyz` carry no detail beyond the overall state and reason codes. `/status` and `/events` need a 256-bit bearer token generated at every start and written owner-only to `status.token` beside the state file (mode 0600; on Windows a protected access list for SYSTEM, Administrators and the agent's account, applied when the file is created, see T14). The server compares SHA-256 digests in constant time, never logs the token, and the file is removed on a clean stop. (`internal/statusapi/server.go`)
 - DNS-rebinding defence: a request whose `Host` is not exactly `127.0.0.1:<port>`, `[::1]:<port>` or `localhost:<port>` is refused. Only GET is allowed, responses are `no-store`, there are no CORS headers, and the server has short read, write and idle timeouts. (`internal/statusapi/server.go`)
 - The snapshot is built from typed fields with short codes, never error text or URLs with credentials. The control plane is reduced to its host. (`internal/status/status.go`)
 - The event ring stores only allow-listed log fields with scalar values, capped in length. A future log line that carries a token, password, Authorization header, filter or DN under any other key cannot put it in the ring. (`internal/status/events.go`)
 
 ### Gaps
 
-- An account that can read the state directory can read the snapshot. That is by design, since that account can already read the tunnel token. On Windows the protection is only the directory ACL.
+- An account that can read `status.token` can read the snapshot. That is by design, since such an account (SYSTEM, an administrator, or the agent's own account) can already read the tunnel token.
 - After a crash or hard kill, `status.token` stays until the next start replaces it. It is useless without a listener on its port, and a different process that took the port would not know the token.
 
 ### Tests
@@ -155,7 +157,7 @@ The console runs in the same process as the directory service account and the tu
 ### Controls
 
 - Off by default; its own loopback listener and handler, separate from the bridge and the status listener. It never serves `/v1/*`, `/status` or `/events`, and neither of the others serves a console path. (`internal/console/console.go`, `internal/console/http.go`, `cmd/verifyx-agentd/main.go`)
-- Authentication is proof of local privilege with no password database. At every start a random 256-bit one-time code is written, with the console address, to `console.token` beside the state file (owner-only; on Windows the state directory's ACL). It is exchanged once through a POST form for a session, and a fresh code immediately replaces it, so the file never holds a used code. Reading the state directory already gives the tunnel token, so the console grants that account nothing new, and there is no password to store, guess or leak. The code is never accepted in a URL. (`internal/console/console.go`)
+- Authentication is proof of local privilege with no password database. At every start a random 256-bit one-time code is written, with the console address, to `console.token` beside the state file (owner-only, see T14). It is exchanged once through a POST form for a session, and a fresh code immediately replaces it, so the file never holds a used code. Reading the state directory already gives the tunnel token, so the console grants that account nothing new, and there is no password to store, guess or leak. The code is never accepted in a URL. (`internal/console/console.go`)
 - Sessions: a random 256-bit id in an `HttpOnly; SameSite=Strict; Path=/` cookie named per port, stored only as a SHA-256 digest, 15 minutes idle and 8 hours absolute, at most 4 (the least recently used is evicted), all gone on restart. There is no `Secure` flag because the console is plain HTTP on loopback, where a Secure cookie would never be sent back. Sign-in is rate limited: 5 wrong codes within a minute lock sign-in for a minute, even for the right code. Comparisons are constant time. (`internal/console/console.go`)
 - DNS rebinding and cross-site requests: the Host header must be exactly `127.0.0.1:<port>`, `[::1]:<port>` or `localhost:<port>`. Every non-GET needs a same-origin signal and the session's synchronizer token. `Sec-Fetch-Site` must be `same-origin` or `none`, or, when it is absent, `Origin` must be absent or equal `http://<Host>`. `same-site` is refused because another localhost port is same-site, and a cookie is not port-scoped. `Origin: null` is accepted only with `Sec-Fetch-Site: same-origin` or `none`, because Chromium sends it for same-origin form posts under `Referrer-Policy: no-referrer`. The sign-in form uses a double-submit token. GET handlers change nothing; the bundle download is a POST. (`internal/console/http.go`)
 - Every response carries a CSP with no script source (`default-src 'none'; style-src 'self'; img-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'`), plus `X-Frame-Options: DENY`, `nosniff`, `Referrer-Policy: no-referrer`, `Cache-Control: no-store`, CORP and COOP same-origin. There are no CORS headers. The pages use no script and load nothing from the network. All output goes through `html/template` escaping, and no value is marked safe. (`internal/console/http.go`, `internal/console/templates/`)
@@ -205,7 +207,7 @@ Delegated sign-in (`POST /v1/verify-credentials`) carries the user's real direct
 ### Controls
 
 - The Worker encrypts the password with HPKE (RFC 9180, base mode) from Go's `crypto/hpke`, one fixed suite with no negotiation: DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, ChaCha20-Poly1305 (ids 32, 1, 3); other ids are refused. Only the agent holds the private key, so the tunnel path carries ciphertext only. (`internal/bridge/credkey/credkey.go`, `internal/bridge/verify_http.go`)
-- The private key is generated on first use and kept in `bridge-hpke.key` beside the state file, written owner-only and atomically; a key file readable by other users is refused (POSIX). It is never in the bridge config, never logged, and the support bundle never reads it (doctor only stats it there). (`internal/bridge/credkey/ring.go`, `internal/doctor/doctor.go`)
+- The private key is generated on first use and kept in `bridge-hpke.key` beside the state file, written owner-only and atomically (on Windows with a protected access list applied at creation, see T14); a key file that other users can read or change is refused on load, on Linux and on Windows. It is never in the bridge config, never logged, and the support bundle never reads it (doctor only stats it there). (`internal/bridge/credkey/ring.go`, `internal/doctor/doctor.go`)
 - The plaintext is decrypted into a byte slice, used for the bind, and overwritten when the check returns. The user bind uses its own TLS connection, closed immediately. (`internal/bridge/verify.go`, `internal/bridge/ldapconn/verify.go`)
 - An empty password is refused before any LDAP traffic (it would be an RFC 4513 unauthenticated bind, which many servers accept). The bind DN is always the one the service account found; the caller never supplies a DN. (`internal/bridge/verify.go`, `internal/bridge/ldapconn/verify.go`)
 - The login, DN, password, ciphertext and returned attributes are never logged. One event per check carries the result code, duration, whether a user was found, and the directory kind; the event ring stores only those fields. (`internal/bridge/verify.go`, `internal/status/events.go`)
@@ -270,18 +272,44 @@ Every wrong password the bridge sends counts toward the directory's lockout poli
 
 ### Controls
 
-- A per-user throttle in the agent: after `auth.max_failures` wrong passwords (default 5; set it below the directory's lockout threshold) within `auth.failure_window`, further attempts for that user are answered `throttled` for `auth.cooldown` without contacting the directory. Attempts in flight count toward the limit, so concurrent guesses cannot overshoot it. A success resets the count. The table is keyed by a salted hash of the DN and bounded at 10,000 users; when it is full of users in cool-down, new users are refused rather than a cool-down being forgotten. (`internal/bridge/throttle.go`)
+- A per-user throttle in the agent: after the failure budget is used up within `auth.failure_window`, further attempts for that user, including one with the right password, are answered `throttled` for the cool-down without contacting the directory. The budget is `auth.max_failures` (default 5), and on Active Directory at most the lockout threshold minus 2 (at least 1): the threshold of the user's fine-grained password policy when the service account can read it, otherwise the domain's `lockoutThreshold`, read at start and again by the first credential check after 5 minutes, so a policy change is followed without a restart (the real-AD re-test found that an hourly refresh let a threshold lowered while the agent ran lock an account). The cool-down is `auth.cooldown` when set, otherwise 15 minutes shortened to the directory's lockout duration, so a user is not held off longer than the directory would. `status` and `doctor` show the budget in force and where it came from, and warn when it was reduced or the policy could not be read. In the first real-AD test (threshold 5, budget 5) the fifth forwarded wrong password locked the account; with the cap the bridge stops after 3. Attempts in flight count toward the limit, so concurrent guesses cannot overshoot it. A success resets the count. The table is keyed by a salted hash of the DN and bounded at 10,000 users; when it is full of users in cool-down, new users are refused rather than a cool-down being forgotten. (`internal/bridge/throttle.go`)
 - A global concurrency limit and rate limit on credential checks, separate from search. (`internal/bridge/throttle.go`, `internal/bridge/verify.go`)
 - A login that matches no user performs a bind with a non-existent DN and a random password on its own connection before answering, so it costs the same connect, TLS handshake and bind round trip as a wrong password. A login that matches more than one entry binds nobody. (`internal/bridge/verify.go`)
-- The precise result (`not_found`, `account_locked`, `password_expired`, ...) goes to the Worker so it can choose the next screen, together with `password_verified`: true only when the directory's answer establishes that the password was correct (`ok`; on non-AD directories `password_expired` and `must_change_password` reported by a draft-behera password policy control, which is sent only after the password validated). Every Active Directory sub-code is `false`, because Microsoft does not document that any is returned only after the password check ([MS-APDS] 3.1.5 lists the account-status checks before validation). The Worker must show account state only when `password_verified` is true; the agent cannot enforce that. (`internal/bridge/verify.go` `mapBindResult`)
+- The precise result (`not_found`, `account_locked`, `password_expired`, ...) goes to the Worker so it can choose the next screen, together with `password_verified`: true only when the directory's answer establishes that the password was correct (`ok`; on non-AD directories `password_expired` and `must_change_password` reported by a draft-behera password policy control, which is sent only after the password validated; on a directory identified as Active Directory the sub-codes 530, 531, 532, 533, 701 and 773). The Active Directory rule rests on measurement, not on a Microsoft guarantee: on 2026-11-22 direct LDAPS binds against Windows Server 2025 returned those codes only with the correct password, a wrong password always gave 52e (also for an unknown UPN), and 775 (locked) came with any password, so 775, 52e and 525 stay `false`. [MS-APDS] 3.1.5 lists the account checks without saying whether they run for a wrong password. `ldap.trust_account_state_codes: false` makes every AD sub-code `false`. The Worker must show account state only when `password_verified` is true; the agent cannot enforce that. (`internal/bridge/verify.go` `mapBindResult`)
 
 ### Gaps
 
 - Timing is equalised only for the network round trip. The directory may answer a non-existent DN faster than a password check, the user search itself takes a little time, and `ambiguous` does no bind. An attacker who can time the Worker's responses closely may still tell some cases apart; the Worker should add its own uniform delay and rate limits.
-- The throttle is per agent process: it restarts empty, and two agents on one connector count separately. The directory's own lockout remains the backstop.
+- The throttle is per agent process: it restarts empty, and two agents on one connector count separately. The directory's own lockout remains the backstop. A fine-grained password policy the service account cannot read (the default for the Password Settings Container) falls back to the domain threshold, which may be higher than the user's; failures the user makes elsewhere (workstation logons) also count toward the directory's threshold, which the margin of 2 only partly covers.
+- If Microsoft changed Active Directory to return 530, 531, 532, 533, 701 or 773 for a wrong password, `password_verified` would be wrong for those results; the rule is limited to directories that identify as Active Directory and can be turned off.
 - `not_found` does not count toward the per-user throttle (there is no user to key it to); the global rate limit applies.
 
 ### Tests
 
 - `internal/bridge/verify_test.go`: throttle counts and cool-down without directory contact, reset on success, the equalising bind on `not_found`, no bind on `ambiguous`, rate and concurrency limits, every result code.
 - `internal/bridge/verify_test.go` (`TestThrottle*`): table bound and fail-safe eviction, concurrent attempts (CI runs `-race`).
+- `internal/bridge/hardening_test.go`: the domain threshold caps the budget (threshold 5: 3 binds, then `throttled` with the 10-minute lockout duration, the right password refused too), the floor of 1, explicit settings kept, a fine-grained policy (and its fallback when unreadable), the policy read once and reported; `password_verified` for each AD sub-code with the right and a wrong password, the switch off, and a non-AD directory.
+- `internal/doctor/lockout_test.go`: the doctor check for no threshold, a reduced budget, an unreadable policy and a non-AD directory.
+
+## T14. Another local account reads the agent's secret files
+
+**Severity:** high · **Status:** mitigated
+
+The state file holds the tunnel token and the agent credential, `bridge-hpke.key` decrypts sign-in passwords, and `status.token` and `console.token` open the status listener and the console. On Windows the mode bits do nothing: a file created with the standard library inherits its folder's access list, so under a shared or loosely set folder `BUILTIN\Users` could read all of them (found in the first real Active Directory test).
+
+### Controls
+
+- Every secret file is written through one helper, atomically (a new temporary file, then a rename). On Unix the temporary file is created with mode 0600. On Windows it is created with `CreateFileW` and a security descriptor from SDDL `O:<sid>D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;<sid>)`, where `<sid>` is the account running the agent: a protected DACL (nothing inherited) with full control for SYSTEM, Administrators and that account only, applied at creation so the secret never exists with a wider access list; the rename within the folder keeps it. (`internal/localfile`)
+- Before loading the state file or the HPKE key, the agent refuses one that anyone else can read or change: on Unix any group or other permission; on Windows an allow entry granting read, write, append, or access-list or owner change to anyone other than SYSTEM, Administrators, OWNER RIGHTS, the file's owner and the agent's account (deny entries and inherit-only entries are ignored; an entry type it cannot parse counts). The error names the command that fixes it. The file is refused, not repaired, because the secret may already have been read: the operator restricts it and rotates the key or re-enrolls. (`internal/localfile`, `internal/config/config.go`, `internal/bridge/credkey/ring.go`)
+- `doctor` reports each secret file and the bind password file the administrator supplies from their metadata only, with the exact `chmod` or `icacls` command (SIDs, so it works in any system language). (`internal/doctor/doctor.go`)
+
+### Gaps
+
+- The folder itself is not changed: an account that can write to the state folder can delete or replace a file (for example plant a key; see T11). Keep the folder writable by administrators and the agent's account only.
+- The route list cache and the support bundle are not secret and keep the default permissions.
+- The owner of a file is trusted (it could change the access list anyway), so a file another account created and owns is accepted.
+
+### Tests
+
+- `internal/localfile/localfile_windows_test.go`: a file written under a folder that grants Users read has a protected DACL with exactly SYSTEM, Administrators and the current account, also after it is replaced; an inherited Users entry is refused with the icacls fix.
+- `internal/bridge/credkey/ring_windows_test.go`, `internal/config/config_windows_test.go`, `internal/doctor/fileaccess_windows_test.go`, and the Unix mode tests beside them.

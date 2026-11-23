@@ -1,9 +1,12 @@
 package localfile
 
 import (
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -27,5 +30,28 @@ func TestWriteOwnerOnly(t *testing.T) {
 		if info.Mode().Perm() != 0o600 {
 			t.Fatalf("mode %v", info.Mode().Perm())
 		}
+	}
+}
+
+func TestCheckOwnerOnlyUnixMode(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows uses the DACL (localfile_windows_test.go)")
+	}
+	path := filepath.Join(t.TempDir(), "state.json")
+	if err := WriteOwnerOnly(path, []byte("{}")); err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckOwnerOnly(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	err := CheckOwnerOnly(path)
+	if !errors.Is(err, ErrNotOwnerOnly) || !strings.Contains(err.Error(), "chmod 600") {
+		t.Fatalf("0640: %v", err)
+	}
+	if err := CheckOwnerOnly(path + ".missing"); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("missing: %v", err)
 	}
 }

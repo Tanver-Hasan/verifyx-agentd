@@ -60,6 +60,12 @@ type Reporter interface {
 	// BridgeAuthentication counts one completed credential check by result
 	// code (one of VerifyResults).
 	BridgeAuthentication(result string)
+	// BridgeLockoutPolicy records the directory lockout policy the bridge
+	// read and the failure budget it applies to users without a
+	// fine-grained policy: policy is one of PolicyDomain, PolicyUnreadable,
+	// PolicyNotAD or PolicyUnknown; threshold and durationSeconds are -1
+	// when unknown (durationSeconds 0: until an administrator unlocks).
+	BridgeLockoutPolicy(policy string, threshold, durationSeconds, configuredMax, effectiveMax, cooldownSeconds int)
 }
 
 // PasswordKeys opens an HPKE-encrypted password (*credkey.Ring).
@@ -69,10 +75,11 @@ type PasswordKeys interface {
 
 type nopReporter struct{}
 
-func (nopReporter) BridgeAuth(bool, string)     {}
-func (nopReporter) BridgeLDAPHealth(bool)       {}
-func (nopReporter) BridgeJWKSFetch(bool, int)   {}
-func (nopReporter) BridgeAuthentication(string) {}
+func (nopReporter) BridgeAuth(bool, string)                             {}
+func (nopReporter) BridgeLDAPHealth(bool)                               {}
+func (nopReporter) BridgeJWKSFetch(bool, int)                           {}
+func (nopReporter) BridgeAuthentication(string)                         {}
+func (nopReporter) BridgeLockoutPolicy(string, int, int, int, int, int) {}
 
 // Server is the directory bridge HTTP server.
 type Server struct {
@@ -89,8 +96,12 @@ type Server struct {
 	cred     ldapconn.CredentialDirectory
 	gate     *rateGate
 	throttle *failureThrottle
-	kindMu   sync.Mutex
-	kind     string
+
+	// infoMu guards the directory facts read from the rootDSE and the
+	// lockout policy (dirinfo.go).
+	infoMu sync.Mutex
+	root   *rootInfo
+	policy policyCache
 }
 
 // New builds a Server from a loaded configuration. It does not listen or
@@ -143,7 +154,8 @@ func New(cfg *Config, deps Deps) (*Server, error) {
 		s.cred = cd
 	}
 	s.gate = newRateGate(cfg.Auth.MaxConcurrent, cfg.Auth.RatePerMinute, now)
-	s.throttle = newFailureThrottle(cfg.Auth.MaxFailures, time.Duration(cfg.Auth.FailureWindow), time.Duration(cfg.Auth.Cooldown), now)
+	s.throttle = newFailureThrottle(time.Duration(cfg.Auth.FailureWindow), now)
+	s.policy.state = PolicyUnknown
 	return s, nil
 }
 

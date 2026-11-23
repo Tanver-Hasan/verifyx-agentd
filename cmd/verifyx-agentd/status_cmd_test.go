@@ -183,6 +183,7 @@ func TestStatusTextShowsEveryDependency(t *testing.T) {
 		"bridge        attention   127.0.0.1:7391, ldaps dc1, ldap unreachable",
 		"bridge key    attention   none yet",
 		"sign-ins      ok          0 check(s)",
+		"lockout       unknown     not read yet",
 	} {
 		if !strings.Contains(text, want) {
 			t.Errorf("missing %q in:\n%s", want, text)
@@ -192,7 +193,7 @@ func TestStatusTextShowsEveryDependency(t *testing.T) {
 	if !found {
 		t.Fatalf("no next steps:\n%s", text)
 	}
-	if n := strings.Count(deps, "\n"); n != 8 {
+	if n := strings.Count(deps, "\n"); n != 9 {
 		t.Fatalf("%d dependency lines:\n%s", n, text)
 	}
 	for _, code := range []string{status.ReasonHeartbeatFailing, status.ReasonLDAPUnreachable} {
@@ -284,5 +285,19 @@ func TestStatusLiveExitCodes(t *testing.T) {
 	err = cmdStatus([]string{"--state", statePath, "--live"}, &out)
 	if !errors.As(err, &exit) || exit.code != statusExitUnhealthy || !strings.Contains(out.String(), "supervisor") {
 		t.Fatalf("stuck: %v %q", err, out.String())
+	}
+}
+
+func TestStatusLockoutLine(t *testing.T) {
+	five, six := 5, 600
+	l := status.Lockout{Policy: "domain", DirectoryThreshold: &five, DirectoryDurationSeconds: &six,
+		ConfiguredMaxFailures: 5, EffectiveMaxFailures: 3, EffectiveCooldownSeconds: 600, Reduced: true}
+	if w, d := lockoutWord(l), lockoutDetail(l); w != "ok" ||
+		d != "domain policy locks after 5; max_failures 3, cool-down 10m0s (reduced from the configured 5 to stay below the threshold); fine-grained policies apply per user" {
+		t.Fatalf("%s %s", w, d)
+	}
+	l = status.Lockout{Policy: "unreadable", ConfiguredMaxFailures: 5, EffectiveMaxFailures: 5, EffectiveCooldownSeconds: 900}
+	if w, d := lockoutWord(l), lockoutDetail(l); w != "attention" || !strings.Contains(d, "could not be read") {
+		t.Fatalf("%s %s", w, d)
 	}
 }

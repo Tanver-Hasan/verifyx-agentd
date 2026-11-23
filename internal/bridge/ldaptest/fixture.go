@@ -23,7 +23,29 @@ const (
 	FarPass     = "Far-Pass-1"
 	// StatePass is the password of every account-state user.
 	StatePass = "State-Pass-1"
+	// Naming contexts other than the domain (BaseDN), as Active Directory
+	// publishes them, each with one entry in it.
+	ConfigNC     = "CN=Configuration,DC=corp,DC=example"
+	SchemaNC     = "CN=Schema,CN=Configuration,DC=corp,DC=example"
+	DomainDNSNC  = "DC=DomainDnsZones,DC=corp,DC=example"
+	ForestDNSNC  = "DC=ForestDnsZones,DC=corp,DC=example"
+	ConfigEntry  = "CN=Sites,CN=Configuration,DC=corp,DC=example"
+	DNSZoneEntry = "DC=corp.example,CN=MicrosoftDNS,DC=DomainDnsZones,DC=corp,DC=example"
+	// PSODN is a fine-grained password policy (lockout threshold 4,
+	// duration 5 minutes) that applies to the user "psouser".
+	PSODN     = "CN=fgpp,CN=Password Settings Container,CN=System,DC=corp,DC=example"
+	PSOUserDN = "CN=psouser,OU=People,DC=corp,DC=example"
 )
+
+// SetAttr replaces an attribute of the entry dn (for example the domain
+// head's lockoutThreshold).
+func (s *Server) SetAttr(dn, name string, values ...string) {
+	if e := s.find(dn); e != nil {
+		s.mu.Lock()
+		e.Attrs[name] = b(values...)
+		s.mu.Unlock()
+	}
+}
 
 // DomainSID is the fixture domain's SID prefix (S-1-5-21-1001-2002-3003).
 var DomainSID = []uint32{21, 1001, 2002, 3003}
@@ -100,13 +122,31 @@ func group(dn, name string, guid byte, rid uint32, members ...string) *Entry {
 	}}
 }
 
-// ADFixture adds an Active Directory-like tree: the service account, Ada
-// (direct member of Staff, Staff nested in All Staff, primary group Domain
-// Users, memberOf also listing a group outside the base DN), one user per
-// account state, two users sharing a mail address, and a user in manyGroups
-// groups.
+// ADFixture adds an Active Directory-like tree: the domain head (no lockout
+// policy: lockoutThreshold 0, lockoutDuration 10 minutes), the
+// configuration, schema and DNS naming contexts with one entry each, the
+// service account, Ada (direct member of Staff, Staff nested in All Staff,
+// primary group Domain Users, memberOf also listing a group outside the base
+// DN), one user per account state (the locked one is refused whatever the
+// password, like data 775), two users sharing a mail address, a user under
+// a fine-grained password policy, and a user in manyGroups groups.
 func (s *Server) ADFixture(manyGroups int) {
 	s.AD = true
+	s.NamingContexts = []string{BaseDN, ConfigNC, SchemaNC, DomainDNSNC, ForestDNSNC}
+	head := &Entry{DN: BaseDN, Attrs: map[string][][]byte{
+		"objectClass": b("top", "domain", "domainDNS"), "dc": b("corp"),
+		"lockoutThreshold": b("0"), "lockoutDuration": b("-6000000000"), "lockOutObservationWindow": b("-6000000000"),
+	}}
+	others := []*Entry{
+		{DN: ConfigNC, Attrs: map[string][][]byte{"objectClass": b("top", "configuration"), "cn": b("Configuration")}},
+		{DN: ConfigEntry, Attrs: map[string][][]byte{"objectClass": b("top", "sitesContainer"), "cn": b("Sites"), "mail": b("config@corp.example")}},
+		{DN: SchemaNC, Attrs: map[string][][]byte{"objectClass": b("top", "dMD"), "cn": b("Schema")}},
+		{DN: DomainDNSNC, Attrs: map[string][][]byte{"objectClass": b("top", "domainDNS"), "dc": b("DomainDnsZones")}},
+		{DN: DNSZoneEntry, Attrs: map[string][][]byte{"objectClass": b("top", "dnsZone"), "cn": b("corp.example"), "mail": b("zone@corp.example")}},
+		{DN: ForestDNSNC, Attrs: map[string][][]byte{"objectClass": b("top", "domainDNS"), "dc": b("ForestDnsZones")}},
+		{DN: PSODN, Attrs: map[string][][]byte{"objectClass": b("top", "msDS-PasswordSettings"), "cn": b("fgpp"),
+			"msDS-LockoutThreshold": b("4"), "msDS-LockoutDuration": b("-3000000000")}},
+	}
 	svc := &Entry{DN: ServiceDN, Password: ServicePass, Attrs: map[string][][]byte{"objectClass": b("user"), "cn": b("svc-verifyx")}}
 	ada := user(AdaDN, "ada", 0xa1, 1105)
 	ada.Password = AdaPass
@@ -115,19 +155,25 @@ func (s *Server) ADFixture(manyGroups int) {
 	ada.Attrs["displayName"] = b("Ada Lovelace")
 	ada.Attrs["memberOf"] = b(StaffDN, OutsideDN)
 	ada.Attrs["unicodePwd"] = b("never-returned")
-	entries := []*Entry{
+	entries := append([]*Entry{head}, others...)
+	entries = append(entries,
 		svc, ada,
 		group(StaffDN, "Staff", 0xb1, 1201, AdaDN),
 		group(AllStaffDN, "All Staff", 0xb2, 1202, StaffDN),
 		group(DomUsersDN, "Domain Users", 0xb3, 513),
-	}
+	)
 	for i, st := range StateUsers {
 		u := user(fmt.Sprintf("CN=%s,OU=People,%s", st.Login, BaseDN), st.Login, byte(0xc0+i), uint32(1300+i))
 		u.Password = StatePass
 		u.BindCode = 49 // invalidCredentials, refined by the AD sub-code
 		u.BindDiag = ADBindDiag(st.Sub)
+		u.BindAnyPassword = st.Sub == "775"
 		entries = append(entries, u)
 	}
+	pso := user(PSOUserDN, "psouser", 0x99, 1700)
+	pso.Password = StatePass
+	pso.Attrs["msDS-ResultantPSO"] = b(PSODN)
+	entries = append(entries, pso)
 	for i, n := range []string{"twin1", "twin2"} {
 		u := user(fmt.Sprintf("CN=%s,OU=People,%s", n, BaseDN), n, byte(0xd0+i), uint32(1400+i))
 		u.Attrs["mail"] = b("dup@corp.example")

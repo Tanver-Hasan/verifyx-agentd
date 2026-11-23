@@ -10,7 +10,6 @@ import (
 	"io"
 	"io/fs"
 	"os"
-	"runtime"
 	"sync"
 	"time"
 
@@ -142,25 +141,24 @@ func Rotate(path string, o Options) (*Ring, error) {
 	return create(path, o, prev)
 }
 
-// Stat reports whether the key file exists and has owner-only permissions,
-// without reading it (for diagnostics that must not hold the key).
+// Stat reports whether the key file exists and is owner-only, without
+// reading it (for diagnostics that must not hold the key).
 func Stat(path string) (exists bool, err error) {
-	fi, err := os.Stat(path)
-	if errors.Is(err, fs.ErrNotExist) {
+	if _, err := os.Stat(path); errors.Is(err, fs.ErrNotExist) {
 		return false, nil
 	}
-	if err != nil {
-		return false, err
-	}
-	return true, checkMode(fi)
+	return true, checkOwnerOnly(path)
 }
 
-func checkMode(fi fs.FileInfo) error {
-	if !fi.Mode().IsRegular() {
-		return errors.New("credkey: key file is not a regular file")
-	}
-	if runtime.GOOS != "windows" && fi.Mode().Perm()&0o077 != 0 {
-		return fmt.Errorf("credkey: key file permissions %o allow other users; it must be 0600", fi.Mode().Perm())
+// checkOwnerOnly refuses a key file that anyone but its owner can read or
+// change: mode 0600 on Unix; on Windows a DACL granting access only to
+// SYSTEM, Administrators, the owner and the agent's account (package
+// localfile). A file that is too open is refused, not repaired: the key
+// may already have been read, so the operator restricts the file (the
+// error names the command) and should rotate the key.
+func checkOwnerOnly(path string) error {
+	if err := localfile.CheckOwnerOnly(path); err != nil {
+		return fmt.Errorf("credkey: %w", err)
 	}
 	return nil
 }
@@ -237,14 +235,14 @@ func stamp(data []byte) string { return KID(data) }
 
 // reload reads the key file. The caller holds r.mu (or owns r exclusively).
 func (r *Ring) reload() error {
-	fi, err := os.Stat(r.path)
+	_, err := os.Stat(r.path)
 	if errors.Is(err, fs.ErrNotExist) {
 		return ErrNoKey
 	}
 	if err != nil {
 		return fmt.Errorf("credkey: %w", err)
 	}
-	if err := checkMode(fi); err != nil {
+	if err := checkOwnerOnly(r.path); err != nil {
 		return err
 	}
 	fh, err := os.Open(r.path)

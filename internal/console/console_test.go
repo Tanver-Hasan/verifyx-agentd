@@ -20,6 +20,7 @@ import (
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/bundle"
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/config"
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/doctor"
+	"github.com/Tanver-Hasan/verifyx-agentd/internal/loopback"
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/status"
 )
 
@@ -755,6 +756,12 @@ func TestServeWritesAndRemovesTokenFile(t *testing.T) {
 
 func TestListenRefusesNonLoopback(t *testing.T) {
 	for _, addr := range []string{"0.0.0.0:0", ":0", "[::]:0", "10.1.2.3:7394"} {
+		// Refused before any socket is opened; if that check ever passed,
+		// Listen is not called, so the test never binds a non-loopback address.
+		if err := loopback.ValidateListen(addr); err == nil {
+			t.Errorf("%q passed ValidateListen", addr)
+			continue
+		}
 		if ln, err := Listen(context.Background(), addr); err == nil {
 			_ = ln.Close()
 			t.Errorf("%q accepted", addr)

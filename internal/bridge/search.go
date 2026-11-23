@@ -74,13 +74,18 @@ func reject(reason string) error { return &badRequest{reason: reason} }
 
 func (s *Server) handleSearch(ctx context.Context, w http.ResponseWriter, log *slog.Logger, reqID string, verified *reqauth.Verified) {
 	req, attrs, err := s.parseSearch(verified.Body)
+	if err == nil {
+		err = s.checkNamingContext(ctx, req.BaseDN)
+	}
 	if err != nil {
-		reason := "invalid"
 		var br *badRequest
-		if errors.As(err, &br) {
-			reason = br.reason
+		if !errors.As(err, &br) {
+			// The naming contexts could not be read: fail closed.
+			log.Warn("bridge_search_failed", "error_kind", errorKind(err))
+			writeError(w, http.StatusBadGateway, "directory_unavailable", reqID)
+			return
 		}
-		log.Warn("bridge_search_rejected", "reason", reason)
+		log.Warn("bridge_search_rejected", "reason", br.reason)
 		writeError(w, http.StatusBadRequest, "invalid_request", reqID)
 		return
 	}

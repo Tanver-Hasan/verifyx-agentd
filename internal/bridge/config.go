@@ -106,6 +106,11 @@ type LDAPConfig struct {
 	BindPasswordEnv   string   `json:"bind_password_env"`
 	BaseDN            string   `json:"base_dn"`
 	AllowedAttributes []string `json:"allowed_attributes"`
+	// TrustAccountStateCodes (default true) lets credential verification
+	// report password_verified true for the Active Directory bind sub-codes
+	// that AD returns only after the password was checked (530, 531, 532,
+	// 533, 701, 773; see doc.go). It has no effect on other directories.
+	TrustAccountStateCodes *bool `json:"trust_account_state_codes"`
 
 	// Resolved at load time; never serialized.
 	bindPassword string
@@ -118,6 +123,12 @@ type LDAPConfig struct {
 
 // TLSMode reports "ldaps" or "starttls".
 func (l *LDAPConfig) TLSMode() string { return l.tlsMode }
+
+// TrustsAccountStateCodes reports ldap.trust_account_state_codes (default
+// true).
+func (l *LDAPConfig) TrustsAccountStateCodes() bool {
+	return l.TrustAccountStateCodes == nil || *l.TrustAccountStateCodes
+}
 
 // EffectiveServerName is the hostname used for certificate verification.
 func (l *LDAPConfig) EffectiveServerName() string { return l.serverName }

@@ -94,7 +94,31 @@ type VerifyGroup struct {
 	DN         string `json:"dn"`
 	ObjectGUID string `json:"object_guid,omitempty"`
 	Name       string `json:"name,omitempty"`
+	// Primary marks the user's primary group (Active Directory
+	// primaryGroupID resolved through objectSid).
+	Primary bool `json:"primary,omitempty"`
+	// GUIDUnavailable is set when the group's id could not be read (a
+	// memberOf value outside the base DN, which the bridge does not read,
+	// or a group the service account cannot read): ObjectGUID is then
+	// empty. No id is ever made up.
+	GUIDUnavailable bool `json:"guid_unavailable,omitempty"`
 }
+
+// Group mechanisms (the response's groups_mechanism): how the groups were
+// found.
+const (
+	// MechanismMemberOf: the user's memberOf values (read in full through
+	// range retrieval), the groups under the base DN whose member includes
+	// the user, and on Active Directory the primary group.
+	MechanismMemberOf = "member_of"
+	// MechanismInChain: Active Directory LDAP_MATCHING_RULE_IN_CHAIN
+	// (member:1.2.840.113556.1.4.1941:=<user DN>) under the base DN, plus
+	// memberOf and the primary group.
+	MechanismInChain = "in_chain"
+	// MechanismDirectFallback: "nested" was asked of a directory that is
+	// not Active Directory, so MechanismMemberOf was used instead.
+	MechanismDirectFallback = "direct_fallback"
+)
 
 // VerifyResult is a completed check.
 type VerifyResult struct {
@@ -111,6 +135,7 @@ type VerifyResult struct {
 	GroupsRequested   bool
 	GroupsTruncated   bool
 	GroupsFallback    string // "direct" when nested was asked of a non-AD directory
+	GroupsMechanism   string // one of the Mechanism constants when groups were returned
 	RetryAfterSeconds int
 }
 
@@ -130,9 +155,13 @@ type VerifySettings struct {
 	MaxFailures        int
 	FailureWindow      time.Duration
 	Cooldown           time.Duration
-	MaxConcurrent      int
-	RatePerMinute      int
-	PreviousKeyGrace   time.Duration
+	// CooldownSet is true when auth.cooldown was set in the file; otherwise
+	// the directory's lockout duration may shorten it.
+	CooldownSet            bool
+	MaxConcurrent          int
+	RatePerMinute          int
+	PreviousKeyGrace       time.Duration
+	TrustAccountStateCodes bool
 }
 
 // VerifySettings returns the configuration in force.
@@ -143,8 +172,10 @@ func (c *Config) VerifySettings() VerifySettings {
 		DefaultAttributes: append([]string(nil), c.DefaultAttributes...), GroupNameAttribute: c.GroupNameAttribute,
 		NestedGroupLimit: c.NestedGroupLimit, MaxFailures: c.Auth.MaxFailures,
 		FailureWindow: time.Duration(c.Auth.FailureWindow), Cooldown: time.Duration(c.Auth.Cooldown),
+		CooldownSet:   c.Auth.cooldownSet,
 		MaxConcurrent: c.Auth.MaxConcurrent, RatePerMinute: c.Auth.RatePerMinute,
-		PreviousKeyGrace: time.Duration(c.HPKE.PreviousKeyGrace),
+		PreviousKeyGrace:       time.Duration(c.HPKE.PreviousKeyGrace),
+		TrustAccountStateCodes: c.LDAP.TrustsAccountStateCodes(),
 	}
 }
 
@@ -276,9 +307,14 @@ func (s *Server) verify(ctx context.Context, n normalizedVerify, password []byte
 		return res
 	}
 	defer sess.Close()
-	res.DirectoryKind = s.directoryKind(ctx, sess)
+	ri, err := s.rootInfo(ctx, sess.RootDSE)
+	if err == nil {
+		res.DirectoryKind = ri.kind
+	} else {
+		ri = nil
+	}
 
-	dn, err := s.findUser(ctx, sess, n)
+	dn, psoDN, err := s.findUser(ctx, sess, n, res.DirectoryKind)
 	switch {
 	case errors.Is(err, errUserNotFound):
 		s.equalise(ctx)
@@ -292,17 +328,21 @@ func (s *Server) verify(ctx context.Context, n normalizedVerify, password []byte
 	}
 	res.UserFound = true
 
+	// The failure budget follows the directory's lockout policy (the
+	// user's fine-grained policy when readable), so the bridge stops before
+	// the directory locks the account.
+	budget := s.userBudget(ctx, sess, ri, psoDN)
 	key := s.throttle.key(dn)
-	if wait, ok := s.throttle.begin(key); !ok {
+	if wait, ok := s.throttle.begin(key, budget); !ok {
 		res.Result = ResultThrottled
 		res.RetryAfterSeconds = max(1, int((wait+time.Second-1)/time.Second))
 		return res
 	}
 	bindErr := s.cred.BindUser(ctx, dn, password)
 	var verified bool
-	res.Result, verified = mapBindResult(bindErr, res.DirectoryKind)
+	res.Result, verified = mapBindResult(bindErr, res.DirectoryKind, s.cfg.LDAP.TrustsAccountStateCodes())
 	// A proven password clears the user's failure count like a success.
-	s.throttle.end(key, res.Result == ResultInvalidCredentials, verified)
+	s.throttle.end(key, res.Result == ResultInvalidCredentials, verified, budget)
 	if res.Result != ResultOK {
 		res.PasswordVerified = verified
 		return res
@@ -316,13 +356,13 @@ func (s *Server) verify(ctx context.Context, n normalizedVerify, password []byte
 	res.User = user
 	if n.groups != GroupsNone {
 		res.GroupsRequested = true
-		groups, truncated, fallback, err := s.readGroups(ctx, sess, dn, raw, n.groups, res.DirectoryKind)
+		g, err := s.readGroups(ctx, sess, dn, raw, n.groups, res.DirectoryKind)
 		if err != nil {
 			res.Result = ResultDirectoryDown
 			res.User = nil
 			return res
 		}
-		res.Groups, res.GroupsTruncated, res.GroupsFallback = groups, truncated, fallback
+		res.Groups, res.GroupsTruncated, res.GroupsFallback, res.GroupsMechanism = g.groups, g.truncated, g.fallback, g.mechanism
 	}
 	res.PasswordVerified = true
 	return res
@@ -332,34 +372,6 @@ var (
 	errUserNotFound  = errors.New("not found")
 	errUserAmbiguous = errors.New("ambiguous")
 )
-
-// directoryKind reads the rootDSE once and caches the answer.
-func (s *Server) directoryKind(ctx context.Context, sess ldapconn.Session) string {
-	s.kindMu.Lock()
-	k := s.kind
-	s.kindMu.Unlock()
-	if k != "" {
-		return k
-	}
-	e, err := sess.RootDSE(ctx, []string{"supportedCapabilities"})
-	if err != nil {
-		return KindUnknown
-	}
-	k = KindLDAP
-	for _, a := range e.Attributes {
-		if strings.EqualFold(a.Name, "supportedCapabilities") {
-			for _, v := range a.Values {
-				if string(v) == adCapabilityOID {
-					k = KindActiveDirectory
-				}
-			}
-		}
-	}
-	s.kindMu.Lock()
-	s.kind = k
-	s.kindMu.Unlock()
-	return k
-}
 
 // userSearchFilter builds (&<user_filter>(|(attr1=v)(attr2=v)...)) with the
 // value escaped by LookupFilter (RFC 4515).
@@ -379,27 +391,35 @@ func (s *Server) userSearchFilter(n normalizedVerify) (string, error) {
 	return b.String(), nil
 }
 
-// findUser returns the DN of the one user whose login attributes match.
-// Any of the login attributes may match; two or more distinct entries are
-// ambiguous and the bridge never binds to the first of several.
-func (s *Server) findUser(ctx context.Context, sess ldapconn.Session, n normalizedVerify) (string, error) {
+// findUser returns the DN of the one user whose login attributes match
+// and, on Active Directory, the DN of the fine-grained password policy that
+// applies to the user (msDS-ResultantPSO, "" when none applies or the
+// service account cannot read it). Any of the login attributes may match;
+// two or more distinct entries are ambiguous and the bridge never binds to
+// the first of several.
+func (s *Server) findUser(ctx context.Context, sess ldapconn.Session, n normalizedVerify, kind string) (string, string, error) {
 	filter, err := s.userSearchFilter(n)
 	if err != nil {
-		return "", errUserNotFound
+		return "", "", errUserNotFound
+	}
+	attrs := []string{"1.1"}
+	if kind == KindActiveDirectory {
+		attrs = []string{"msDS-ResultantPSO"}
 	}
 	entries, truncated, err := sess.SearchAll(ctx, ldapconn.SearchRequest{
 		BaseDN: s.cfg.LDAP.BaseDN, Scope: ldapconn.ScopeSub, Filter: filter,
-		Attributes: []string{"1.1"}, PageSize: 2, MaxBytes: verifyEntryMaxSize,
+		Attributes: attrs, PageSize: 2, MaxBytes: verifyEntryMaxSize,
 	}, 1)
 	switch {
 	case err != nil:
-		return "", err
+		return "", "", err
 	case truncated:
-		return "", errUserAmbiguous
+		return "", "", errUserAmbiguous
 	case len(entries) == 0 || entries[0].DN == "":
-		return "", errUserNotFound
+		return "", "", errUserNotFound
 	}
-	return entries[0].DN, nil
+	pso, _ := firstValue(&entries[0], "msDS-ResultantPSO")
+	return entries[0].DN, pso, nil
 }
 
 // equalise performs a bind with a non-existent DN and a random password on
@@ -421,22 +441,38 @@ var adSubCode = regexp.MustCompile(`(?i)\bdata ([0-9a-f]{3,8})\b`)
 // message refines result 49; on other directories a draft-behera password
 // policy response control refines it.
 //
-// password_verified is true only where a primary source says the answer is
-// given after the password was validated; otherwise it is false (fail
-// safe: the Worker then treats the outcome like a wrong password).
+// password_verified is true only where the directory's answer is given
+// after the password was validated; otherwise it is false (fail safe: the
+// Worker then treats the outcome like a wrong password).
 //
-// Active Directory: every sub-code is false. [MS-APDS] section 3.1.5
-// ("Message Processing Events and Sequencing Rules",
-// https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-apds/f47e40e1-b9ca-47e2-b139-15a1e96b0e72)
-// lists the account-status checks (disabled 533, account expired 701,
-// locked out 775, logon hours 530, password expired 532, must change 773)
-// before "The DC attempts to validate the request" and does not say they
-// are reached only with a valid password; logon workstation (531) is not in
-// that list. Microsoft documents no ordering for LDAP simple bind. The
-// common observation that 530, 531, 532, 533, 701 and 773 appear only with
-// the right password is not from a primary source, so it is not relied on.
-// 52e is a wrong password, 525 an unknown user and 775 is returned
-// regardless of the password: all false by meaning.
+// Active Directory (kind KindActiveDirectory, identified by
+// LDAP_CAP_ACTIVE_DIRECTORY_OID 1.2.840.113556.1.4.800 in the rootDSE's
+// supportedCapabilities; never for another directory), with trust true
+// (ldap.trust_account_state_codes, default on): 530 (logon hours), 531
+// (workstation), 532 (password expired), 533 (disabled), 701 (account
+// expired) and 773 (must change password) are true; 775 (locked), 52e
+// (wrong password), 525 (unknown user) and any other code are false.
+//
+// Evidence and assumption: measured on 2026-11-22 against Windows Server
+// 2025 (forest functional level of that release) with direct LDAPS simple
+// binds: 530, 531, 532, 533, 701 and 773 were returned only with the
+// correct password, a wrong password always gave 52e (also for an unknown
+// user bound by UPN), and 775 was returned with any password. Microsoft
+// documents what each code means (the Win32 errors behind them:
+// ERROR_INVALID_LOGON_HOURS 1328 = 0x530, ERROR_INVALID_WORKSTATION 1329 =
+// 0x531, ERROR_PASSWORD_EXPIRED 1330 = 0x532, ERROR_ACCOUNT_DISABLED 1331 =
+// 0x533, ERROR_ACCOUNT_EXPIRED 1793 = 0x701, ERROR_PASSWORD_MUST_CHANGE
+// 1907 = 0x773, ERROR_ACCOUNT_LOCKED_OUT 1909 = 0x775,
+// ERROR_LOGON_FAILURE 1326 = 0x52e, ERROR_NO_SUCH_USER 1317 = 0x525) but
+// not, for LDAP simple bind, whether the password is checked first:
+// [MS-APDS] section 3.1.5
+// (https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-apds/f47e40e1-b9ca-47e2-b139-15a1e96b0e72)
+// lists the account checks before "The DC attempts to validate the
+// request" without saying whether they run for a wrong password. The rule
+// therefore rests on the measured behaviour, is limited to a directory that
+// identifies itself as Active Directory, can be turned off with
+// ldap.trust_account_state_codes=false (then every AD sub-code is false),
+// and should be re-measured on new Windows Server releases.
 //
 // Other directories (draft-behera-ldap-password-policy-10,
 // https://datatracker.ietf.org/doc/html/draft-behera-ldap-password-policy-10):
@@ -445,7 +481,7 @@ var adSubCode = regexp.MustCompile(`(?i)\bdata ([0-9a-f]{3,8})\b`)
 // changeAfterReset (8.1.2.2) is sent with a successful bind after the
 // password validated: true, result must_change_password. accountLocked
 // (8.1.1, 8.1.3.2) is sent before or instead of validation: false.
-func mapBindResult(err error, kind string) (string, bool) {
+func mapBindResult(err error, kind string, trust bool) (string, bool) {
 	if err == nil {
 		return ResultOK, true
 	}
@@ -461,15 +497,15 @@ func mapBindResult(err error, kind string) (string, bool) {
 			case "52e":
 				return ResultInvalidCredentials, false
 			case "530", "531":
-				return ResultLogonNotPermitted, false
+				return ResultLogonNotPermitted, trust
 			case "532":
-				return ResultPasswordExpired, false
+				return ResultPasswordExpired, trust
 			case "533":
-				return ResultAccountDisabled, false
+				return ResultAccountDisabled, trust
 			case "701":
-				return ResultAccountExpired, false
+				return ResultAccountExpired, trust
 			case "773":
-				return ResultMustChangePassword, false
+				return ResultMustChangePassword, trust
 			case "775":
 				return ResultAccountLocked, false
 			}
@@ -600,14 +636,23 @@ func (s *Server) toGroup(e ldapconn.Entry) VerifyGroup {
 // (ranges.go) past the 1500-value MaxValRange, up to nested_group_limit.
 //
 // nested (Active Directory only): every group under the base DN containing
-// the user through LDAP_MATCHING_RULE_IN_CHAIN, plus the primary group. The
-// primary group's own nesting is not expanded (AD's chain rule does not
-// follow primaryGroupID). Other directories fall back to direct.
-func (s *Server) readGroups(ctx context.Context, sess ldapconn.Session, dn string, user *ldapconn.Entry, mode, kind string) ([]VerifyGroup, bool, string, error) {
+// the user through LDAP_MATCHING_RULE_IN_CHAIN, plus memberOf and the
+// primary group. The primary group's own nesting is not expanded (AD's
+// chain rule does not follow primaryGroupID). Other directories fall back
+// to direct.
+//
+// Every search is based at the configured base DN, so it stays in that
+// base's naming context. memberOf values outside the base DN are never
+// read: they are returned with guid_unavailable (and so is any group whose
+// id could not be read); the primary group is flagged primary.
+func (s *Server) readGroups(ctx context.Context, sess ldapconn.Session, dn string, user *ldapconn.Entry, mode, kind string) (groupsResult, error) {
 	limit := s.cfg.NestedGroupLimit
-	fallback := ""
-	if mode == GroupsNested && kind != KindActiveDirectory {
-		mode, fallback = GroupsDirect, GroupsDirect
+	res := groupsResult{mechanism: MechanismMemberOf}
+	switch {
+	case mode == GroupsNested && kind != KindActiveDirectory:
+		mode, res.fallback, res.mechanism = GroupsDirect, GroupsDirect, MechanismDirectFallback
+	case mode == GroupsNested:
+		res.mechanism = MechanismInChain
 	}
 	escDN := ldap.EscapeFilter(dn)
 	filter := "(member=" + escDN + ")"
@@ -616,20 +661,21 @@ func (s *Server) readGroups(ctx context.Context, sess ldapconn.Session, dn strin
 	}
 	found, truncated, err := sess.SearchAll(ctx, s.groupRequest(filter), limit)
 	if err != nil {
-		return nil, false, "", err
+		return groupsResult{}, err
 	}
 	out := make([]VerifyGroup, 0, len(found))
-	seen := map[string]bool{}
+	index := map[string]int{}
 	add := func(g VerifyGroup) {
 		k := strings.ToLower(g.DN)
-		if seen[k] {
+		if i, ok := index[k]; ok {
+			out[i].Primary = out[i].Primary || g.Primary
 			return
 		}
 		if len(out) >= limit {
 			truncated = true
 			return
 		}
-		seen[k] = true
+		index[k] = len(out)
 		out = append(out, g)
 	}
 	for _, e := range found {
@@ -637,7 +683,7 @@ func (s *Server) readGroups(ctx context.Context, sess ldapconn.Session, dn strin
 	}
 	memberOf, moreMemberOf, err := s.allValues(ctx, sess, dn, user, "memberOf", limit)
 	if err != nil {
-		return nil, false, "", err
+		return groupsResult{}, err
 	}
 	if moreMemberOf {
 		truncated = true
@@ -658,13 +704,27 @@ func (s *Server) readGroups(ctx context.Context, sess ldapconn.Session, dn strin
 					req := s.groupRequest("(objectSid=" + escapeBytes(gsid) + ")")
 					req.PageSize = 2
 					if g, _, err := sess.SearchAll(ctx, req, 1); err == nil && len(g) == 1 {
-						add(s.toGroup(g[0]))
+						pgroup := s.toGroup(g[0])
+						pgroup.Primary = true
+						add(pgroup)
 					} else if err != nil {
-						return nil, false, "", err
+						return groupsResult{}, err
 					}
 				}
 			}
 		}
 	}
-	return out, truncated, fallback, nil
+	for i := range out {
+		out[i].GUIDUnavailable = out[i].ObjectGUID == ""
+	}
+	res.groups, res.truncated = out, truncated
+	return res, nil
+}
+
+// groupsResult is readGroups' answer.
+type groupsResult struct {
+	groups    []VerifyGroup
+	truncated bool
+	fallback  string
+	mechanism string
 }

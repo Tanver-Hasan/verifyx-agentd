@@ -57,6 +57,14 @@ docker exec verifyx-agentd verifyx-agentd status
 
 **Enrollment is one-time.** The VerifyX control plane accepts a connector's tunnel token for enrollment once. To enroll again (a new host, or a lost state volume), the tenant owner opens a re-enrollment window for the connector in the VerifyX console first. This is how the VerifyX service behaves; the agent does not enforce it.
 
+### Windows
+
+There is no Windows service yet; run the agent from a Scheduled Task (for example as `SYSTEM`, at startup). Keep its files in a folder of their own, such as `C:\ProgramData\verifyx-agentd`, and pass `--state C:\ProgramData\verifyx-agentd\state.json` (or set `VERIFYX_AGENTD_STATE`) to every command.
+
+- Enroll from an elevated prompt or as the task's account. The agent writes the state file, `bridge-hpke.key`, `status.token` and `console.token` with an access list for SYSTEM, Administrators and the account that wrote them only, whatever the folder allows, so an administrator can enroll and a `SYSTEM` task can run it.
+- Restrict the bind password file yourself, for example `icacls C:\ProgramData\verifyx-agentd\bind.pw /inheritance:r /grant:r *S-1-5-18:F *S-1-5-32-544:F`.
+- Run `verifyx-agentd doctor --state ... --bridge-config ...`: the `file_access:*` lines show who else can read each secret file and the `icacls` command that fixes it, and `ldap_lockout_policy` shows the domain's lockout threshold and the failure budget the bridge will use.
+
 For a liveness probe, use `verifyx-agentd status --live` (exit 0 alive, 1 a loop is stuck, 2 not running) or `GET /healthz`. Use `GET /readyz` or `verifyx-agentd status` for readiness: they also fail on a control-plane, tunnel or directory problem, which a restart does not fix.
 
 ## Commands
@@ -64,9 +72,9 @@ For a liveness probe, use `verifyx-agentd status --live` (exit 0 alive, 1 a loop
 | Command | What it does |
 | --- | --- |
 | `verifyx-agentd enroll --token-file - --control-plane <url>` | Registers this host for the connector and writes the state file. Reads the tunnel token from a file, or from standard input with `-` (`--token <tunnel-token>` also works but puts the token on the command line). Credentials are stored, never printed. |
-| `verifyx-agentd doctor [--json]` | Checks outbound connectivity (UDP and TCP 7844, QUIC), the cloudflared version, HTTPS to the control plane, clock skew (and, when the agent is running, the skew it measured itself), which proxy each destination uses, and, with `--bridge-config`, the bridge config, the issuer's keys, and the LDAP connection, certificate, bind and base DN. Exits 1 if any check fails. |
+| `verifyx-agentd doctor [--json]` | Checks outbound connectivity (UDP and TCP 7844, QUIC), the cloudflared version, HTTPS to the control plane, clock skew (and, when the agent is running, the skew it measured itself), which proxy each destination uses, who can read the agent's secret files (`file_access:*`: the state file, `bridge-hpke.key`, `status.token`, `console.token` and the bind password file; a warning gives the exact `chmod` or `icacls` command that fixes it), and, with `--bridge-config`, the bridge config, the issuer's keys, the LDAP connection, certificate, bind and base DN, and the directory's lockout policy with the failure budget the bridge will apply. Exits 1 if any check fails. |
 | `verifyx-agentd run` | Starts cloudflared, the heartbeat, route sync and the local status listener. Add `--bridge-config <file>` to enable the directory bridge, and `--console-listen 127.0.0.1:7394` for the local admin console. |
-| `verifyx-agentd status [--json]` | Shows the running agent's health: one line each for the tunnel, the heartbeat, the routes and the bridge, plus the overall state (`ok`, `degraded` or `down`) and the reasons. Exits 0 when `ok`, 1 when `degraded` or `down`, 2 when no running agent can be reached. |
+| `verifyx-agentd status [--json]` | Shows the running agent's health: one line each for the tunnel, the heartbeat, the routes and the bridge (including the directory lockout policy and the failure budget in force), plus the overall state (`ok`, `degraded` or `down`) and the reasons. Exits 0 when `ok`, 1 when `degraded` or `down`, 2 when no running agent can be reached. |
 | `verifyx-agentd status --live` | Liveness only: exits 0 when the running agent answers and its supervisor, heartbeat and route-sync loops are ticking, 1 when one is stuck (restart the agent), 2 when no agent answers. A control-plane or directory outage does not fail it. |
 | `verifyx-agentd bundle [--output <file.zip>]` | Writes a support bundle (version, status, doctor results, recent events, the redacted bridge config, and environment facts). It contains no tokens or passwords. Review it before you share it. |
 | `verifyx-agentd console url` | Prints the local admin console's address and its current one-time sign-in code (see [Local admin console](#local-admin-console)). |
@@ -96,7 +104,7 @@ The agent also gives cloudflared a loopback metrics address (a free port by defa
 
 | Environment variable | Meaning |
 | --- | --- |
-| `VERIFYX_AGENTD_STATE` | Path of the state file. It holds the tunnel token and the agent credential; keep it readable only by the account that runs the agent. |
+| `VERIFYX_AGENTD_STATE` | Path of the state file. It holds the tunnel token and the agent credential. The agent writes it owner-only and refuses to load it when anyone else can read or change it (see [Protecting the agent's files](#protecting-the-agents-files)). |
 | `VERIFYX_CLOUDFLARED` | Path of the cloudflared binary. |
 | `VERIFYX_BRIDGE_CONFIG` | Path of the directory bridge config (same as `--bridge-config`). |
 
@@ -126,12 +134,25 @@ Off unless you pass a bridge config. When on, it:
 - listens on a loopback address only;
 - accepts only requests carrying a short-lived token signed by your VerifyX tenant, verified against the tenant's published keys, bound to this connector and to the exact request;
 - connects to your directory with LDAPS, or with LDAP followed immediately by StartTLS. There is no cleartext mode and no option to skip certificate checks;
-- searches only under the base DN you configure and returns only attributes on your allow-list;
-- checks sign-in passwords (`POST /v1/verify-credentials`): VerifyX encrypts each password to a key that only this agent holds (HPKE, RFC 9180), so the tunnel and cloudflared never see it. The agent finds the user with the service account, binds as that user over TLS, and returns a result code, the user's allowed attributes and groups. After `auth.max_failures` wrong passwords in a row it pauses that user without contacting the directory, so set it below your directory's lockout threshold.
+- searches only under the base DN you configure, and only in the naming context that holds it (on Active Directory a base such as `CN=Configuration,<your base>` or `DC=DomainDnsZones,<your base>` is refused even though it is spelled under it), and returns only attributes on your allow-list;
+- checks sign-in passwords (`POST /v1/verify-credentials`): VerifyX encrypts each password to a key that only this agent holds (HPKE, RFC 9180), so the tunnel and cloudflared never see it. The agent finds the user with the service account, binds as that user over TLS, and returns a result code, the user's allowed attributes and groups.
+- stops forwarding wrong passwords before your directory locks the account: after the failure budget is used up within `auth.failure_window` it pauses that user without contacting the directory, and refuses even the right password until the cool-down ends. The budget is `auth.max_failures`; on Active Directory the agent also reads the lockout threshold (the domain policy, or the user's fine-grained password policy when the service account can read it) and caps the budget at the threshold minus 2 (at least 1). When `auth.cooldown` is not set, the cool-down is the directory's lockout duration if that is shorter than 15 minutes. `status` and `doctor` show the budget in force and warn when the policy cannot be read; on other directories set `auth.max_failures` below the lockout threshold yourself.
 
 Use a dedicated, read-only directory account that is not an administrator.
 
-The password-encryption key is created on first start as `bridge-hpke.key` beside the state file (owner-only). Its public half goes to VerifyX with the heartbeat, over the agent's own HTTPS connection, never through the tunnel. Rotate it with `verifyx-agentd bridge key rotate`.
+The password-encryption key is created on first start as `bridge-hpke.key` beside the state file (owner-only, see below). Its public half goes to VerifyX with the heartbeat, over the agent's own HTTPS connection, never through the tunnel. Rotate it with `verifyx-agentd bridge key rotate`.
+
+On Active Directory, a sign-in result that reveals account state (disabled, expired, password expired, must change password, outside logon hours or workstations) is reported with `password_verified: true`, because Active Directory returns those codes only for the right password (measured on Windows Server 2025; a locked account, code 775, is reported whatever the password and stays `false`). Set `ldap.trust_account_state_codes` to `false` to report all of them as not verified.
+
+### Protecting the agent's files
+
+The agent's secret files (the state file with the tunnel token and agent credential, `bridge-hpke.key`, `status.token` and `console.token`) are written owner-only and atomically. On Linux that is mode 0600. On Windows the agent creates each file with a protected access list (nothing inherited from the folder) that gives full control only to SYSTEM, the Administrators group and the account the agent runs as, which also becomes the owner, so the files stay private even in a folder that `Users` can read. The agent refuses to load the state file or the key when anyone else can read or change it; `doctor` reports each file and the bind password file you provide, with the exact command to fix it, for example:
+
+```powershell
+icacls "C:\ProgramData\verifyx-agentd\state.json" /inheritance:r /grant:r *S-1-5-18:F *S-1-5-32-544:F *<agent account SID>:F /remove *S-1-5-32-545
+```
+
+If a key or state file was readable by others, restrict it and also rotate the key (`bridge key rotate`) or re-enroll, since it may already have been read.
 
 Example bridge config (JSON; unknown fields are an error):
 
@@ -144,7 +165,8 @@ Example bridge config (JSON; unknown fields are an error):
     "ca_file": "/etc/verifyx/ad-ca.pem",
     "bind_dn": "CN=svc-verifyx,OU=Service,DC=corp,DC=example",
     "bind_password_file": "/etc/verifyx/bind.pw",
-    "base_dn": "DC=corp,DC=example"
+    "base_dn": "DC=corp,DC=example",
+    "trust_account_state_codes": true
   },
   "login_attributes": ["userPrincipalName", "sAMAccountName", "mail"],
   "user_filter": "(&(objectCategory=person)(objectClass=user))",
@@ -154,7 +176,6 @@ Example bridge config (JSON; unknown fields are an error):
   "auth": {
     "max_failures": 5,
     "failure_window": "15m",
-    "cooldown": "15m",
     "max_concurrent": 8,
     "rate_per_minute": 120
   },
@@ -162,7 +183,7 @@ Example bridge config (JSON; unknown fields are an error):
 }
 ```
 
-Everything after `ldap` is optional and shown with its default. For OpenLDAP and other directories without `objectCategory`, use a `user_filter` such as `(|(objectClass=inetOrgPerson)(objectClass=posixAccount))`; `nested` groups are then answered with direct groups. Login attributes must be on `ldap.allowed_attributes` and be one of `userPrincipalName`, `sAMAccountName`, `mail`, `uid` or `cn`.
+`trust_account_state_codes` and everything after `ldap` are optional and shown with their defaults. `auth.cooldown` (default 15 minutes) is left out on purpose: when you set it, it is used as is; when you leave it out, it is shortened to the directory's lockout duration. For OpenLDAP and other directories without `objectCategory`, use a `user_filter` such as `(|(objectClass=inetOrgPerson)(objectClass=posixAccount))`; `nested` groups are then answered with direct groups. Login attributes must be on `ldap.allowed_attributes` and be one of `userPrincipalName`, `sAMAccountName`, `mail`, `uid` or `cn`.
 
 ## Build from source
 

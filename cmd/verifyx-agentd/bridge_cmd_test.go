@@ -79,7 +79,8 @@ func TestDirectoryVerifyPromptsOnTerminal(t *testing.T) {
 	if prompted == "" {
 		t.Fatal("no prompt")
 	}
-	for _, want := range []string{"result:    ok", "password verified: yes", "directory: active_directory", "dn:        " + ldaptest.AdaDN, "All Staff", "mail: ada@corp.example"} {
+	for _, want := range []string{"result:    ok", "password verified: yes", "directory: active_directory", "dn:        " + ldaptest.AdaDN, "All Staff", "mail: ada@corp.example",
+		"via in_chain", "Domain Users (" + ldaptest.DomUsersDN + ") [primary]", "(" + ldaptest.OutsideDN + ") [no guid]"} {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("missing %q in:\n%s", want, out.String())
 		}

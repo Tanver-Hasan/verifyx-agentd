@@ -89,7 +89,7 @@ func TestSnapshotJSONNamesAreStable(t *testing.T) {
 		"control_plane": {"last_heartbeat_attempt_at", "last_heartbeat_success_at", "last_http_status", "consecutive_failures", "last_error_kind", "health_report", "clock_skew_seconds"},
 		"routes":        {"count", "count_by_kind", "last_sync_attempt_at", "last_sync_success_at", "last_sync_error_kind", "fail_closed", "fail_closed_reason"},
 		"tunnel":        {"state", "restart_count", "last_exit_reason", "cloudflared_version", "metrics_address", "ready", "connections", "last_metrics_read_at", "last_metrics_error_kind"},
-		"bridge":        {"enabled", "listen", "ldap_tls_mode", "ldap_server_name", "ldap_reachable", "ldap_checked_at", "open_cursors", "jwks", "requests", "authentications", "hpke_key"},
+		"bridge":        {"enabled", "listen", "ldap_tls_mode", "ldap_server_name", "ldap_reachable", "ldap_checked_at", "open_cursors", "jwks", "requests", "authentications", "hpke_key", "lockout"},
 	}
 	for section, keys := range want {
 		got, ok := doc[section]
@@ -407,5 +407,29 @@ func TestLoopLiveness(t *testing.T) {
 	r.LoopTick(LoopSupervisor)
 	if strings.Join(r.StuckLoops(), ",") != LoopHeartbeat {
 		t.Fatalf("stuck = %v", r.StuckLoops())
+	}
+}
+
+func TestBridgeLockoutPolicy(t *testing.T) {
+	r := New(Config{Version: "1"})
+	if l := r.Snapshot().Bridge.Lockout; l.Policy != "unknown" || l.DirectoryThreshold != nil || l.ReadAt != nil {
+		t.Fatalf("initial: %+v", l)
+	}
+	r.BridgeLockoutPolicy("domain", 5, 600, 5, 3, 600)
+	l := r.Snapshot().Bridge.Lockout
+	if l.Policy != "domain" || *l.DirectoryThreshold != 5 || *l.DirectoryDurationSeconds != 600 || l.ConfiguredMaxFailures != 5 ||
+		l.EffectiveMaxFailures != 3 || l.EffectiveCooldownSeconds != 600 || !l.Reduced || l.ReadAt == nil {
+		t.Fatalf("domain: %+v", l)
+	}
+	raw, _ := json.Marshal(l)
+	for _, k := range []string{`"policy"`, `"directory_threshold"`, `"directory_lockout_duration_seconds"`, `"configured_max_failures"`,
+		`"effective_max_failures"`, `"effective_cooldown_seconds"`, `"reduced"`, `"read_at"`} {
+		if !strings.Contains(string(raw), k) {
+			t.Fatalf("missing %s in %s", k, raw)
+		}
+	}
+	r.BridgeLockoutPolicy("unreadable", -1, -1, 5, 5, 900)
+	if l := r.Snapshot().Bridge.Lockout; l.DirectoryThreshold != nil || l.DirectoryDurationSeconds != nil || l.Reduced {
+		t.Fatalf("unreadable: %+v", l)
 	}
 }

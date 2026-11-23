@@ -35,15 +35,20 @@ var defaultLoginAttributes = []string{"userPrincipalName", "sAMAccountName", "ma
 // a successful verification; those not on the allow-list are left out.
 var defaultVerifyAttributes = []string{"userPrincipalName", "sAMAccountName", "mail", "givenName", "sn", "displayName"}
 
-// AuthConfig bounds credential verification. Set max_failures below the
-// directory's account lockout threshold, so the bridge stops a guessing run
-// before the directory locks the account.
+// AuthConfig bounds credential verification. On Active Directory the
+// bridge reads the lockout threshold (domain policy, or the user's
+// fine-grained policy when readable) and caps max_failures at the threshold
+// minus 2, and, when cooldown is not set, shortens the cool-down to the
+// directory's lockout duration (Config.EffectiveBudget). Elsewhere set
+// max_failures below the directory's lockout threshold yourself.
 type AuthConfig struct {
 	MaxFailures   int      `json:"max_failures"`
 	FailureWindow Duration `json:"failure_window"`
 	Cooldown      Duration `json:"cooldown"`
 	MaxConcurrent int      `json:"max_concurrent"`
 	RatePerMinute int      `json:"rate_per_minute"`
+
+	cooldownSet bool // cooldown was in the file (not the default)
 }
 
 // HPKEConfig configures the password encryption key.
@@ -158,6 +163,7 @@ func (a *AuthConfig) normalize() error {
 	if err := durIn(&a.FailureWindow, DefaultFailureWindow, time.Minute, 24*time.Hour, "failure_window"); err != nil {
 		return err
 	}
+	a.cooldownSet = a.Cooldown != 0
 	if err := durIn(&a.Cooldown, DefaultCooldown, time.Minute, 24*time.Hour, "cooldown"); err != nil {
 		return err
 	}

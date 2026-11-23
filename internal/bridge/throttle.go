@@ -12,18 +12,19 @@ import (
 const throttleCapacity = 10000
 
 // failureThrottle counts consecutive failed binds per resolved user DN and
-// refuses further attempts for a cool-down once a user reaches maxFailures
-// within the window, without contacting the directory. It protects the
-// directory's own lockout counter from being driven through the bridge.
+// refuses further attempts for a cool-down once a user reaches the budget's
+// MaxFailures within the window, without contacting the directory. It
+// protects the directory's own lockout counter from being driven through
+// the bridge. The budget (failures and cool-down) is passed with each
+// attempt, because it depends on the user's lockout policy
+// (Config.EffectiveBudget).
 //
 // Entries are keyed by SHA-256 over a per-process random salt and the
 // lower-cased DN, so the table never holds a DN. Attempts in flight count
 // toward the limit, so concurrent guesses cannot overshoot it.
 type failureThrottle struct {
 	mu       sync.Mutex
-	max      int
 	window   time.Duration
-	cooldown time.Duration
 	capacity int
 	salt     [32]byte
 	now      func() time.Time
@@ -38,8 +39,8 @@ type throttleEntry struct {
 	last        time.Time
 }
 
-func newFailureThrottle(max int, window, cooldown time.Duration, now func() time.Time) *failureThrottle {
-	t := &failureThrottle{max: max, window: window, cooldown: cooldown, capacity: throttleCapacity, now: now,
+func newFailureThrottle(window time.Duration, now func() time.Time) *failureThrottle {
+	t := &failureThrottle{window: window, capacity: throttleCapacity, now: now,
 		entries: make(map[[32]byte]*throttleEntry)}
 	_, _ = rand.Read(t.salt[:])
 	return t
@@ -56,7 +57,7 @@ func (t *failureThrottle) key(dn string) [32]byte {
 
 // begin admits one attempt for k, or returns how long to wait. An admitted
 // attempt must be finished with end.
-func (t *failureThrottle) begin(k [32]byte) (time.Duration, bool) {
+func (t *failureThrottle) begin(k [32]byte, b Budget) (time.Duration, bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	now := t.now()
@@ -65,7 +66,7 @@ func (t *failureThrottle) begin(k [32]byte) (time.Duration, bool) {
 		if len(t.entries) >= t.capacity && !t.evictLocked(now) {
 			// Full of users in cool-down or mid-attempt: refuse rather than
 			// forget a cool-down (fail safe for the directory).
-			return t.cooldown, false
+			return b.Cooldown, false
 		}
 		e = &throttleEntry{}
 		t.entries[k] = e
@@ -76,7 +77,7 @@ func (t *failureThrottle) begin(k [32]byte) (time.Duration, bool) {
 	if e.failures > 0 && now.Sub(e.first) > t.window {
 		e.failures = 0
 	}
-	if e.failures+e.inflight >= t.max {
+	if e.failures+e.inflight >= b.MaxFailures {
 		return time.Second, false
 	}
 	e.inflight++
@@ -86,7 +87,7 @@ func (t *failureThrottle) begin(k [32]byte) (time.Duration, bool) {
 
 // end records an admitted attempt's outcome: failed (wrong password)
 // counts toward the limit, succeeded clears the user's record.
-func (t *failureThrottle) end(k [32]byte, failed, succeeded bool) {
+func (t *failureThrottle) end(k [32]byte, failed, succeeded bool, b Budget) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	e := t.entries[k]
@@ -107,8 +108,8 @@ func (t *failureThrottle) end(k [32]byte, failed, succeeded bool) {
 			e.first = now
 		}
 		e.failures++
-		if e.failures >= t.max {
-			e.lockedUntil = now.Add(t.cooldown)
+		if e.failures >= b.MaxFailures {
+			e.lockedUntil = now.Add(b.Cooldown)
 			e.failures = 0
 		}
 	}

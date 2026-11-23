@@ -44,6 +44,9 @@ type Entry struct {
 	// with the right password instead of success (AD account states).
 	BindCode uint16
 	BindDiag string
+	// BindAnyPassword returns BindCode and BindDiag whatever the password,
+	// as Active Directory does for a locked account (data 775).
+	BindAnyPassword bool
 	// PPolicy makes a non-AD server answer binds with a draft-behera password
 	// policy response control the way OpenLDAP's ppolicy overlay does:
 	// "account_locked" (regardless of the password), "password_expired"
@@ -75,6 +78,13 @@ type Server struct {
 	// MaxValRange is the most values of one attribute returned per read
 	// (DefaultMaxValRange when 0).
 	MaxValRange int
+	// NamingContexts are published in the rootDSE (namingContexts), the
+	// first also as defaultNamingContext. Like Active Directory, a search
+	// does not descend from one naming context into another below it.
+	NamingContexts []string
+	// Hidden lists DNs the service account cannot read: searches never
+	// return them.
+	Hidden []string
 
 	ln     net.Listener
 	tlsCfg *tls.Config
@@ -313,6 +323,9 @@ func (s *Server) bindResult(op *ber.Packet) (uint16, string, string) {
 	if e == nil || e.Password == "" {
 		return ldap.LDAPResultInvalidCredentials, s.adDiag("52e"), dn
 	}
+	if e.BindAnyPassword && e.BindCode != 0 {
+		return e.BindCode, e.BindDiag, dn
+	}
 	if e.Password != pw {
 		return ldap.LDAPResultInvalidCredentials, s.adDiag("52e"), dn
 	}
@@ -355,7 +368,7 @@ func (s *Server) search(conn net.Conn, msgID int64, p, op *ber.Packet, connID in
 		all := append([]*Entry(nil), s.entries...)
 		s.mu.Unlock()
 		for _, e := range all {
-			if inScope(e.DN, base, int(scope)) && s.match(filter, e, all) {
+			if s.inScope(e.DN, base, int(scope)) && !s.hidden(e.DN) && s.match(filter, e, all) {
 				matches = append(matches, e)
 			}
 		}
@@ -398,10 +411,46 @@ func (s *Server) rootDSE() *Entry {
 	if s.AD {
 		caps = append(caps, []byte(ADCapabilityOID))
 	}
-	return &Entry{DN: "", Attrs: map[string][][]byte{
+	e := &Entry{DN: "", Attrs: map[string][][]byte{
 		"supportedLDAPVersion":  {[]byte("3")},
 		"supportedCapabilities": caps,
 	}}
+	if len(s.NamingContexts) > 0 {
+		e.Attrs["namingContexts"] = b(s.NamingContexts...)
+		e.Attrs["defaultNamingContext"] = b(s.NamingContexts[0])
+	}
+	return e
+}
+
+func (s *Server) hidden(dn string) bool {
+	for _, h := range s.Hidden {
+		if strings.EqualFold(h, dn) {
+			return true
+		}
+	}
+	return false
+}
+
+// nearestNC is the longest naming context that is dn or contains it ("" when
+// none).
+func (s *Server) nearestNC(dn *ldap.DN) string {
+	best, depth := "", -1
+	for _, nc := range s.NamingContexts {
+		n := parseDN(nc)
+		if (n.EqualFold(dn) || n.AncestorOfFold(dn)) && len(n.RDNs) > depth {
+			best, depth = strings.ToLower(nc), len(n.RDNs)
+		}
+	}
+	return best
+}
+
+// inScope reports whether dn is within base at scope and, like Active
+// Directory, in the same naming context as base.
+func (s *Server) inScope(dn, base string, scope int) bool {
+	if !inScope(dn, base, scope) {
+		return false
+	}
+	return len(s.NamingContexts) == 0 || s.nearestNC(parseDN(dn)) == s.nearestNC(parseDN(base))
 }
 
 func pagingOf(p *ber.Packet) (int, []byte) {

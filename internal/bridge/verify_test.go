@@ -530,15 +530,17 @@ func TestMapBindResult(t *testing.T) {
 	}{
 		{nil, KindActiveDirectory, ResultOK, true},
 		{nil, KindLDAP, ResultOK, true},
-		// Active Directory: no sub-code establishes the password (MS-APDS 3.1.5).
+		// Active Directory: 530, 531, 532, 533, 701 and 773 are returned only
+		// for the right password (measured, doc.go); 525, 52e and 775 never
+		// prove it.
 		{ad("525"), KindActiveDirectory, ResultNotFound, false},
 		{ad("52e"), KindActiveDirectory, ResultInvalidCredentials, false},
-		{ad("530"), KindActiveDirectory, ResultLogonNotPermitted, false},
-		{ad("531"), KindActiveDirectory, ResultLogonNotPermitted, false},
-		{ad("532"), KindActiveDirectory, ResultPasswordExpired, false},
-		{ad("533"), KindActiveDirectory, ResultAccountDisabled, false},
-		{ad("701"), KindActiveDirectory, ResultAccountExpired, false},
-		{ad("773"), KindActiveDirectory, ResultMustChangePassword, false},
+		{ad("530"), KindActiveDirectory, ResultLogonNotPermitted, true},
+		{ad("531"), KindActiveDirectory, ResultLogonNotPermitted, true},
+		{ad("532"), KindActiveDirectory, ResultPasswordExpired, true},
+		{ad("533"), KindActiveDirectory, ResultAccountDisabled, true},
+		{ad("701"), KindActiveDirectory, ResultAccountExpired, true},
+		{ad("773"), KindActiveDirectory, ResultMustChangePassword, true},
 		{ad("775"), KindActiveDirectory, ResultAccountLocked, false},
 		{ad("775"), KindLDAP, ResultInvalidCredentials, false},
 		{ad("zzz"), KindActiveDirectory, ResultInvalidCredentials, false},
@@ -556,9 +558,16 @@ func TestMapBindResult(t *testing.T) {
 		{errors.New("network"), KindLDAP, ResultDirectoryDown, false},
 	}
 	for _, c := range cases {
-		got, verified := mapBindResult(c.err, c.kind)
+		got, verified := mapBindResult(c.err, c.kind, true)
 		if got != c.want || verified != c.verified {
 			t.Fatalf("%v/%s = %s %v, want %s %v", c.err, c.kind, got, verified, c.want, c.verified)
+		}
+		// ldap.trust_account_state_codes=false: no AD sub-code proves the
+		// password; the result code is unchanged and nothing else moves.
+		got, verifiedOff := mapBindResult(c.err, c.kind, false)
+		wantOff := c.verified && (c.kind != KindActiveDirectory || c.err == nil)
+		if got != c.want || verifiedOff != wantOff {
+			t.Fatalf("trust off: %v/%s = %s %v, want %s %v", c.err, c.kind, got, verifiedOff, c.want, wantOff)
 		}
 	}
 }
@@ -579,61 +588,64 @@ func TestPrimaryGroupSID(t *testing.T) {
 func TestThrottleCountsCooldownResetAndBound(t *testing.T) {
 	now := time.Unix(1000, 0)
 	clock := func() time.Time { return now }
-	th := newFailureThrottle(3, time.Minute, 5*time.Minute, clock)
+	th := newFailureThrottle(time.Minute, clock)
+	b := Budget{MaxFailures: 3, Cooldown: 5 * time.Minute}
 	k := th.key("CN=u")
 	for range 3 {
-		if _, ok := th.begin(k); !ok {
+		if _, ok := th.begin(k, b); !ok {
 			t.Fatal("refused early")
 		}
-		th.end(k, true, false)
+		th.end(k, true, false, b)
 	}
-	if wait, ok := th.begin(k); ok || wait != 5*time.Minute {
+	if wait, ok := th.begin(k, b); ok || wait != 5*time.Minute {
 		t.Fatalf("not in cool-down: %v %v", wait, ok)
 	}
 	now = now.Add(5*time.Minute + time.Second)
-	if _, ok := th.begin(k); !ok {
+	if _, ok := th.begin(k, b); !ok {
 		t.Fatal("cool-down did not end")
 	}
-	th.end(k, false, true)
+	th.end(k, false, true, b)
 	if th.size() != 0 {
 		t.Fatal("success did not clear the record")
 	}
 	// Failures outside the window do not accumulate.
 	for range 2 {
-		th.begin(k)
-		th.end(k, true, false)
+		th.begin(k, b)
+		th.end(k, true, false, b)
 	}
 	now = now.Add(2 * time.Minute)
-	th.begin(k)
-	th.end(k, true, false)
-	if _, ok := th.begin(k); !ok {
+	th.begin(k, b)
+	th.end(k, true, false, b)
+	if _, ok := th.begin(k, b); !ok {
 		t.Fatal("failures outside the window counted")
 	}
-	th.end(k, false, false)
+	th.end(k, false, false, b)
 	// Key is a hash, never the DN; case-insensitive.
 	if th.key("CN=U") != k {
 		t.Fatal("DN case changes the key")
 	}
 	// Bound: a full table of users in cool-down refuses newcomers rather
 	// than forgetting a cool-down; idle entries are evicted.
-	small := newFailureThrottle(1, time.Minute, time.Minute, clock)
+	small := newFailureThrottle(time.Minute, clock)
+	sb := Budget{MaxFailures: 1, Cooldown: time.Minute}
 	small.capacity = 2
 	for _, dn := range []string{"a", "b"} {
 		kk := small.key(dn)
-		small.begin(kk)
-		small.end(kk, true, false)
+		small.begin(kk, sb)
+		small.end(kk, true, false, sb)
 	}
-	if _, ok := small.begin(small.key("c")); ok {
+	if _, ok := small.begin(small.key("c"), sb); ok {
 		t.Fatal("full table of cool-downs admitted a newcomer")
 	}
 	now = now.Add(2 * time.Minute)
-	if _, ok := small.begin(small.key("c")); !ok || small.size() > 2 {
+	if _, ok := small.begin(small.key("c"), sb); !ok || small.size() > 2 {
 		t.Fatalf("expired entries not evicted (size %d)", small.size())
 	}
 }
 
 func TestThrottleConcurrentAttemptsCannotOvershoot(t *testing.T) {
-	th := newFailureThrottle(3, time.Minute, time.Minute, time.Now)
+	th := newFailureThrottle(time.Minute, time.Now)
+	b := Budget{MaxFailures: 3, Cooldown: time.Minute}
 	k := th.key("CN=u")
 	var mu sync.Mutex
 	admitted := 0
@@ -642,12 +654,12 @@ func TestThrottleConcurrentAttemptsCannotOvershoot(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if _, ok := th.begin(k); ok {
+			if _, ok := th.begin(k, b); ok {
 				mu.Lock()
 				admitted++
 				mu.Unlock()
 				time.Sleep(5 * time.Millisecond)
-				th.end(k, true, false)
+				th.end(k, true, false, b)
 			}
 		}()
 	}
@@ -671,10 +683,11 @@ func wantVerified(t *testing.T, label string, r verifyResp, result string, verif
 func TestPasswordVerifiedOnEveryResultAD(t *testing.T) {
 	h := newVerifyHarness(t, vhOptions{mutate: func(m map[string]any) { m["auth"] = map[string]any{"max_failures": 2} }})
 	wantVerified(t, "ok", h.ok(testclient.Input{Login: "ada", Password: ldaptest.AdaPass, Groups: "none"}), ResultOK, true)
+	provedBy := map[string]bool{"530": true, "531": true, "532": true, "533": true, "701": true, "773": true}
 	for _, st := range ldaptest.StateUsers {
 		r := h.ok(testclient.Input{Login: st.Login, Password: ldaptest.StatePass})
-		if r.PasswordVerified == nil || *r.PasswordVerified {
-			t.Fatalf("AD data %s: password_verified must be false (no primary source), got %+v", st.Sub, r)
+		if r.PasswordVerified == nil || *r.PasswordVerified != provedBy[st.Sub] {
+			t.Fatalf("AD data %s: password_verified must be %v, got %+v", st.Sub, provedBy[st.Sub], r)
 		}
 	}
 	wantVerified(t, "not_found", h.ok(testclient.Input{Login: "nobody", Password: "x"}), ResultNotFound, false)

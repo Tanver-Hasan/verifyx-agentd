@@ -300,6 +300,10 @@ func cmdRun(args []string) error {
 		// Serve closes open paged searches and their LDAP connections when
 		// it shuts down.
 		serveBridge = srv.Serve
+		// Read the directory's lockout policy once at start, so status shows
+		// the failure budget before the first sign-in (it is re-read every 5 minutes
+		// on the sign-in path). One shot, not a loop.
+		go srv.Prime(ctx)
 		slog.Info("directory bridge enabled", "event", "agentd_bridge_enabled", "connector_id", state.ConnectorID)
 	}
 
@@ -341,8 +345,8 @@ func cmdRun(args []string) error {
 			RunChecks: func(ctx context.Context) []doctor.Report {
 				return doctor.Run(ctx, doctor.Options{
 					Cloudflared: sup.Binary(), ControlPlane: state.ControlPlane, ConnectorID: state.ConnectorID,
-					StateDir: filepath.Dir(path),
-					Bridge:   bcfg, WithSecrets: bcfg != nil,
+					StateDir: filepath.Dir(path), StatePath: path,
+					Bridge: bcfg, WithSecrets: bcfg != nil,
 				})
 			},
 			WriteBundle: func(ctx context.Context, w io.Writer) error {
@@ -533,7 +537,7 @@ func cmdDoctor(args []string) error {
 	}
 	opts := doctor.Options{Cloudflared: *cloudflared, BridgeConfig: *bridgeConfig, WithSecrets: true}
 	if path, err := statePathOrDefault(*statePath); err == nil {
-		opts.StateDir = filepath.Dir(path)
+		opts.StateDir, opts.StatePath = filepath.Dir(path), path
 		if pub, err := config.LoadPublic(path); err == nil {
 			opts.ControlPlane = pub.ControlPlane
 			opts.ConnectorID = pub.ConnectorID

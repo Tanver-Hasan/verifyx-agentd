@@ -9,6 +9,21 @@
 // in package reqauth (it binds the method, the path and the SHA-256 of the
 // exact body).
 //
+// # POST /v1/search: scope
+//
+// base_dn must equal or be under ldap.base_dn (compared as parsed DNs) and
+// must lie in the same naming context as ldap.base_dn: the nearest naming
+// context that holds it (from the rootDSE's namingContexts,
+// defaultNamingContext, configurationNamingContext, schemaNamingContext and
+// rootDomainNamingContext, read with the service account and cached for an
+// hour) must be the one that holds ldap.base_dn. So with base DN
+// DC=corp,DC=example a base of CN=Configuration,DC=corp,DC=example or
+// DC=DomainDnsZones,DC=corp,DC=example is refused (400 invalid_request,
+// reason base_dn_other_naming_context) although it is lexically under the
+// base. When the naming contexts cannot be read, any base other than
+// ldap.base_dn itself fails with 502 directory_unavailable (fail closed).
+// Credential verification searches only at ldap.base_dn.
+//
 // # POST /v1/verify-credentials (contract shared with the VerifyX service)
 //
 // Delegated authentication: the Worker sends the identifier the user typed
@@ -29,8 +44,11 @@
 //		}
 //
 //	  - login: required. Leading and trailing white space is ignored for the
-//	    lookup; 1 to 256 characters remain; control characters are refused.
-//	    The HPKE associated data uses the member exactly as sent (untrimmed).
+//	    lookup; 1 to 256 characters remain. A NUL or any other control
+//	    character (Unicode category Cc) left after trimming is refused with
+//	    400 invalid_request (logged reason bad_login) before the directory is
+//	    contacted: it is not escaped and searched for. The HPKE associated
+//	    data uses the member exactly as sent (untrimmed).
 //	  - login_attributes: optional subset of the configured login_attributes
 //	    (default: all of them). The user is looked up under the base DN with
 //	    (&<user_filter>(|(<attr1>=<login>)(<attr2>=<login>)...)), the login
@@ -55,21 +73,44 @@
 //	            "logon_not_permitted" | "directory_unavailable" | "throttled",
 //	  "password_verified": true | false,
 //	  "user": {"dn": "...", "object_guid": "<uuid>", "attributes": {...}},  // only for "ok"
-//	  "groups": [{"dn": "...", "object_guid": "<uuid>", "name": "..."}],   // only for "ok" when groups != "none"
+//	  "groups": [{"dn": "...", "object_guid": "<uuid>", "name": "...",     // only for "ok" when groups != "none"
+//	              "primary": true,             // optional: the primary group only
+//	              "guid_unavailable": true}],  // optional: object_guid absent because it could not be read
+//	  "groups_mechanism": "member_of" | "in_chain" | "direct_fallback",  // optional: with "groups"
 //	  "groups_truncated": true,          // only when nested_group_limit was reached
 //	  "groups_fallback": "direct",       // only when "nested" was asked of a non-AD directory
 //	  "retry_after_seconds": 900,        // only for "throttled"
 //	  "directory": {"kind": "active_directory" | "ldap" | "unknown"}
 //	}
 //
+// primary, guid_unavailable and groups_mechanism are additive and optional:
+// an older bridge omits them, and a reader must treat them as absent
+// (false, unknown) then.
+//
 // attributes use the /v1/search form ({"values": [...], "encoding":
 // "base64"?, "uuid": "..."?}). object_guid is objectGUID as a UUID on
 // Active Directory, entryUUID elsewhere, "" when neither is readable.
 // Group names come from group_name_attribute; a memberOf value outside the
-// base DN is returned with its DN and its first RDN's value as name. On
-// Active Directory the user's memberOf is read in full through range
-// retrieval (past MaxValRange, 1500 values), up to nested_group_limit;
-// groups_truncated is set when the limit stops it.
+// base DN is returned with its DN and its first RDN's value as name, and,
+// because the bridge never reads outside the base DN, with
+// guid_unavailable: true and no object_guid (no id is ever made up); the
+// same flag marks any group whose id could not be read. On Active Directory
+// the user's memberOf is read in full through range retrieval (past
+// MaxValRange, 1500 values), up to nested_group_limit; groups_truncated is
+// set when the limit stops it.
+//
+// groups_mechanism says how the list was built. "member_of": the user's
+// memberOf values, the groups under the base DN whose member attribute
+// holds the user's DN, and on Active Directory the primary group.
+// "in_chain" (Active Directory, groups "nested"): the groups under the base
+// DN that contain the user through LDAP_MATCHING_RULE_IN_CHAIN
+// (member:1.2.840.113556.1.4.1941:=<user DN>), plus memberOf and the
+// primary group. "direct_fallback": "nested" was asked of a directory that
+// is not Active Directory and "member_of" was used (groups_fallback is
+// "direct" too, as before). The primary group (Active Directory
+// primaryGroupID, resolved to the group whose objectSid is the domain SID
+// plus that RID) is marked "primary": true; its own nesting is not
+// expanded.
 //
 // Result codes. On Active Directory a refused bind's diagnostic sub-code
 // decides: 525 not_found, 52e invalid_credentials, 530 and 531
@@ -78,9 +119,20 @@
 // LDAP result 49 or 48 is invalid_credentials, 50, 53 and 19 are
 // logon_not_permitted, 32 is not_found, and anything else, including a
 // connection failure, is directory_unavailable. "throttled" means the bridge
-// refused without contacting the directory because the user reached
-// auth.max_failures wrong passwords within auth.failure_window; it lasts
-// auth.cooldown. The precise code is returned to the Worker so it can pick
+// refused without contacting the directory because the user reached the
+// failure budget within auth.failure_window; it lasts the cool-down, and a
+// correct password during the cool-down is refused too (never forwarded).
+// The budget is auth.max_failures, capped on Active Directory at the
+// lockout threshold minus 2 (at least 1): the threshold of the user's
+// fine-grained password policy (msDS-ResultantPSO, then
+// msDS-LockoutThreshold) when the service account can read it, otherwise
+// the domain's lockoutThreshold on the head of the naming context that holds
+// the base DN; read at start and again by the first check after 5 minutes (so a
+// policy change is followed without a restart). The cool-down is
+// auth.cooldown; when auth.cooldown is not set it is shortened to the
+// directory's lockout duration (lockoutDuration or msDS-LockoutDuration, at
+// least 1 minute), so a user is never held off longer than the directory
+// itself would. The precise code is returned to the Worker so it can pick
 // the right screen; the Worker must not reveal account state (locked,
 // disabled, expired, not found) to a user who has not proved the password.
 //
@@ -89,11 +141,25 @@
 // "ok"; for "password_expired" and "must_change_password" when a non-AD
 // directory says so with a draft-behera password policy control
 // (passwordExpired, changeAfterReset), which that draft sends only after
-// the password validated. It is false for every Active Directory sub-code:
-// Microsoft does not document that any of them is returned only after the
-// password was checked (see mapBindResult for the sources), and for
-// not_found, ambiguous, throttled and directory_unavailable. The Worker may
-// show account state only when password_verified is true.
+// the password validated; and on a directory identified as Active
+// Directory (supportedCapabilities holds 1.2.840.113556.1.4.800) for the
+// sub-codes 530, 531, 532, 533, 701 and 773, unless
+// ldap.trust_account_state_codes is false. It is false for 775 (returned
+// whatever the password), 52e, 525 and any other code, and for not_found,
+// ambiguous, throttled and directory_unavailable. The Worker may show
+// account state only when password_verified is true.
+//
+// Evidence for the Active Directory rule (assumption, measured): on
+// 2026-11-22 direct LDAPS simple binds against Windows Server 2025 returned
+// 530 (logon hours), 531 (workstation), 532 (password expired), 533
+// (disabled), 701 (account expired) and 773 (must change) only with the
+// correct password; a wrong password always gave 52e, and an unknown user
+// bound by UPN also gave 52e; 775 (locked) came with any password.
+// Microsoft documents the meaning of these codes but not, for LDAP simple
+// bind, that the password is checked first ([MS-APDS] 3.1.5 lists the
+// account checks without that ordering; see mapBindResult). An operator who
+// does not accept the measurement sets ldap.trust_account_state_codes to
+// false; the behaviour should be re-measured on new Windows Server releases.
 //
 // Errors (non-200, body {"error": "<code>", "request_id": "..."}): 400
 // invalid_request (bad input, unknown kid, decryption failure; the specific

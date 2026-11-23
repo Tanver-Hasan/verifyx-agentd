@@ -38,6 +38,7 @@ type verifyResponseBody struct {
 	Groups            *[]VerifyGroup      `json:"groups,omitempty"`
 	GroupsTruncated   bool                `json:"groups_truncated,omitempty"`
 	GroupsFallback    string              `json:"groups_fallback,omitempty"`
+	GroupsMechanism   string              `json:"groups_mechanism,omitempty"`
 	RetryAfterSeconds int                 `json:"retry_after_seconds,omitempty"`
 	Directory         verifyDirectoryBody `json:"directory"`
 }
@@ -66,6 +67,7 @@ func VerifyResponseJSON(r *VerifyResult) ([]byte, error) {
 			out.Groups = &g
 			out.GroupsTruncated = r.GroupsTruncated
 			out.GroupsFallback = r.GroupsFallback
+			out.GroupsMechanism = r.GroupsMechanism
 		}
 	}
 	return json.Marshal(out)

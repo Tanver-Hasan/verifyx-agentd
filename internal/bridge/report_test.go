@@ -16,6 +16,7 @@ type fakeReporter struct {
 	health  []bool
 	fetches [][2]any
 	results []string
+	lockout []lockoutReport
 }
 
 func (r *fakeReporter) BridgeAuthentication(result string) {
@@ -155,4 +156,21 @@ func TestLoadConfigWithoutSecretsNeverReadsThePassword(t *testing.T) {
 	if _, err := LoadConfig(p); err == nil {
 		t.Fatalf("LoadConfig with a missing password file: %v", err)
 	}
+}
+
+type lockoutReport struct {
+	policy                                                  string
+	threshold, duration, configured, effective, cooldownSec int
+}
+
+func (r *fakeReporter) BridgeLockoutPolicy(policy string, threshold, duration, configured, effective, cooldown int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.lockout = append(r.lockout, lockoutReport{policy, threshold, duration, configured, effective, cooldown})
+}
+
+func (r *fakeReporter) lockouts() []lockoutReport {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]lockoutReport(nil), r.lockout...)
 }

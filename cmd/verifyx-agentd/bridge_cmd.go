@@ -262,9 +262,16 @@ func writeVerifyResult(out io.Writer, res *bridge.VerifyResult) {
 		if res.GroupsFallback != "" {
 			extra += " (nested not supported by this directory; direct groups shown)"
 		}
-		fmt.Fprintf(out, "groups: %d%s\n", len(res.Groups), extra)
+		fmt.Fprintf(out, "groups: %d via %s%s\n", len(res.Groups), res.GroupsMechanism, extra)
 		for _, g := range res.Groups {
-			fmt.Fprintf(out, "  %s (%s)\n", g.Name, g.DN)
+			flags := ""
+			if g.Primary {
+				flags += " [primary]"
+			}
+			if g.GUIDUnavailable {
+				flags += " [no guid]"
+			}
+			fmt.Fprintf(out, "  %s (%s)%s\n", g.Name, g.DN, flags)
 		}
 	}
 }

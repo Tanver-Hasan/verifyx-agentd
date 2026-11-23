@@ -181,9 +181,17 @@ type Result struct {
 		DN         string `json:"dn"`
 		ObjectGUID string `json:"object_guid"`
 		Name       string `json:"name"`
+		// Primary marks the primary group; GUIDUnavailable a group whose
+		// id the bridge could not read (ObjectGUID is then empty). Both
+		// are absent from an older bridge.
+		Primary         bool `json:"primary"`
+		GUIDUnavailable bool `json:"guid_unavailable"`
 	} `json:"groups"`
-	GroupsTruncated   bool   `json:"groups_truncated"`
-	GroupsFallback    string `json:"groups_fallback"`
+	GroupsTruncated bool   `json:"groups_truncated"`
+	GroupsFallback  string `json:"groups_fallback"`
+	// GroupsMechanism is "member_of", "in_chain" or "direct_fallback";
+	// absent from an older bridge.
+	GroupsMechanism   string `json:"groups_mechanism"`
 	RetryAfterSeconds int    `json:"retry_after_seconds"`
 	Directory         struct {
 		Kind string `json:"kind"`

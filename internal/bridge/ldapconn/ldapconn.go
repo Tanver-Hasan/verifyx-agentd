@@ -431,6 +431,20 @@ func (c *Client) Ping(ctx context.Context) error {
 	return nil
 }
 
+// RootDSE binds with the service account on a connection of its own, reads
+// the named rootDSE attributes (no paging control), and closes the
+// connection.
+func (c *Client) RootDSE(ctx context.Context, attrs []string) (Entry, error) {
+	ctx, cancel := context.WithTimeout(ctx, c.connectBudget()+c.cfg.OperationTimeout)
+	defer cancel()
+	conn, err := c.open(ctx)
+	if err != nil {
+		return Entry{}, err
+	}
+	defer conn.Close()
+	return (&session{c: c, conn: conn}).RootDSE(ctx, attrs)
+}
+
 // Search implements Directory. Without a cursor it opens a connection and
 // reads the first page; if the server reports more pages the connection is
 // kept behind a new cursor. With a cursor it reads the next page on that

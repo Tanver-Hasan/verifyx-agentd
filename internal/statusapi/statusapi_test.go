@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Tanver-Hasan/verifyx-agentd/internal/loopback"
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/status"
 )
 
@@ -238,20 +239,39 @@ func TestCredentialsFileLifecycle(t *testing.T) {
 	}
 }
 
+// relabeled is a loopback listener that reports another address, so the
+// non-loopback refusal is tested without ever binding a wildcard or LAN
+// address (which would also make Windows Firewall prompt).
+type relabeled struct {
+	net.Listener
+	addr net.Addr
+}
+
+func (r *relabeled) Addr() net.Addr { return r.addr }
+
 func TestListenRefusesNonLoopback(t *testing.T) {
-	for _, addr := range []string{"0.0.0.0:0", ":0", "[::]:0"} {
+	for _, addr := range []string{"0.0.0.0:0", ":0", "[::]:0", "0.0.0.0:7393", "[::]:7393", "10.1.2.3:7393"} {
+		// Refused before any socket is opened; if that check ever passed,
+		// Listen is not called, so the test never binds.
+		if err := loopback.ValidateListen(addr); err == nil {
+			t.Errorf("%q passed ValidateListen", addr)
+			continue
+		}
 		if ln, err := Listen(context.Background(), addr); err == nil {
 			_ = ln.Close()
 			t.Errorf("%q accepted", addr)
 		}
 	}
-	ln, err := net.Listen("tcp", "0.0.0.0:0")
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		t.Skip("cannot listen on all interfaces here")
+		t.Fatal(err)
 	}
 	defer ln.Close()
-	if _, err := NewServer(ln, t.TempDir(), status.New(status.Config{}), nil); err == nil {
-		t.Fatal("NewServer accepted a non-loopback listener")
+	for _, ip := range []net.IP{net.IPv4zero, net.IPv6unspecified, net.ParseIP("10.1.2.3")} {
+		fake := &relabeled{Listener: ln, addr: &net.TCPAddr{IP: ip, Port: 7393}}
+		if _, err := NewServer(fake, t.TempDir(), status.New(status.Config{}), nil); err == nil {
+			t.Fatalf("NewServer accepted a listener on %s", ip)
+		}
 	}
 }
 

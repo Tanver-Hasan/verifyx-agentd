@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Tanver-Hasan/verifyx-agentd/internal/bridge"
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/bundle"
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/doctor"
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/status"
@@ -219,6 +220,43 @@ func writeDependencyLines(w io.Writer, s *status.Snapshot, now time.Time) {
 		auth += ": " + strings.Join(parts, ", ")
 	}
 	line("sign-ins", "ok", auth)
+	line("lockout", lockoutWord(b.Lockout), lockoutDetail(b.Lockout))
+}
+
+// lockoutWord is "ok" when the directory's lockout policy was read (or the
+// directory has none), "attention" when it could not be read, and
+// "unknown" before the first read.
+func lockoutWord(l status.Lockout) string {
+	switch l.Policy {
+	case bridge.PolicyDomain, bridge.PolicyNotAD:
+		return "ok"
+	case bridge.PolicyUnreadable:
+		return "attention"
+	default:
+		return "unknown"
+	}
+}
+
+func lockoutDetail(l status.Lockout) string {
+	budget := fmt.Sprintf("max_failures %d, cool-down %s", l.EffectiveMaxFailures, time.Duration(l.EffectiveCooldownSeconds)*time.Second)
+	switch l.Policy {
+	case bridge.PolicyDomain:
+		threshold := "no lockout"
+		if l.DirectoryThreshold != nil && *l.DirectoryThreshold > 0 {
+			threshold = fmt.Sprintf("locks after %d", *l.DirectoryThreshold)
+		}
+		d := "domain policy " + threshold + "; " + budget
+		if l.Reduced {
+			d += fmt.Sprintf(" (reduced from the configured %d to stay below the threshold)", l.ConfiguredMaxFailures)
+		}
+		return d + "; fine-grained policies apply per user"
+	case bridge.PolicyNotAD:
+		return "not Active Directory: " + budget + " as configured; keep it below the directory's lockout threshold"
+	case bridge.PolicyUnreadable:
+		return "the domain lockout policy could not be read: " + budget + " as configured; keep it below the lockout threshold"
+	default:
+		return "not read yet: " + budget
+	}
 }
 
 func word(ok bool) string {

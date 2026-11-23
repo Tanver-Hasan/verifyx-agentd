@@ -177,3 +177,22 @@ func TestDirectoryCommandRefusesBeforeTheDirectory(t *testing.T) {
 		t.Fatalf("unreachable: %v", err)
 	}
 }
+
+// Every "config show" line, the state file's included, has its value in
+// the same column.
+func TestConfigShowAlignsEveryLine(t *testing.T) {
+	path, _ := writeBridgeConfig(t)
+	state := filepath.Join(t.TempDir(), "s.json")
+	for _, args := range [][]string{{"show", "--state", state}, {"show", "--bridge-config", path, "--state", state}} {
+		var out bytes.Buffer
+		if err := cmdConfig(args, &out); err != nil {
+			t.Fatal(err)
+		}
+		for _, line := range strings.Split(strings.TrimRight(out.String(), "\n"), "\n") {
+			label, _, ok := strings.Cut(line, ":")
+			if !ok || len(label) > 23 || len(line) < 26 || strings.TrimSpace(line[len(label)+1:25]) != "" || line[25] == ' ' {
+				t.Fatalf("misaligned line %q in\n%s", line, out.String())
+			}
+		}
+	}
+}

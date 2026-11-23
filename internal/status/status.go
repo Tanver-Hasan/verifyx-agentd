@@ -61,6 +61,16 @@
 //	bridge.authentications.by_result  {"<result code>": n} (bounded; extra codes count as "other")
 //	bridge.hpke_key.kid, bridge.hpke_key.created_at   the current password-encryption key ("" / null when none)
 //	bridge.hpke_key.previous_kid, bridge.hpke_key.previous_not_after   the rotated-out key during its grace period
+//	bridge.lockout.policy             directory lockout policy the bridge read: "domain" | "unreadable" |
+//	                                  "not_active_directory" | "unknown" (not read yet)
+//	bridge.lockout.directory_threshold            the domain's lockoutThreshold (0: never locks); null when unknown
+//	bridge.lockout.directory_lockout_duration_seconds   the domain's lockoutDuration (0: until unlocked); null when unknown
+//	bridge.lockout.configured_max_failures        auth.max_failures
+//	bridge.lockout.effective_max_failures         the budget in force for users without a fine-grained policy
+//	                                              (min(max_failures, threshold - 2), at least 1)
+//	bridge.lockout.effective_cooldown_seconds     the cool-down in force for those users
+//	bridge.lockout.reduced            true when effective_max_failures < configured_max_failures
+//	bridge.lockout.read_at            when the policy was last read (null before)
 //
 // # Overall rules (Evaluate)
 //
@@ -228,6 +238,20 @@ type Bridge struct {
 	Requests        Requests        `json:"requests"`
 	Authentications Authentications `json:"authentications"`
 	HPKEKey         HPKEKey         `json:"hpke_key"`
+	Lockout         Lockout         `json:"lockout"`
+}
+
+// Lockout is the directory lockout policy the bridge read and the failure
+// budget it applies (see the package comment).
+type Lockout struct {
+	Policy                   string     `json:"policy"`
+	DirectoryThreshold       *int       `json:"directory_threshold"`
+	DirectoryDurationSeconds *int       `json:"directory_lockout_duration_seconds"`
+	ConfiguredMaxFailures    int        `json:"configured_max_failures"`
+	EffectiveMaxFailures     int        `json:"effective_max_failures"`
+	EffectiveCooldownSeconds int        `json:"effective_cooldown_seconds"`
+	Reduced                  bool       `json:"reduced"`
+	ReadAt                   *time.Time `json:"read_at"`
 }
 
 // Authentications counts completed credential checks by result code.
@@ -330,8 +354,9 @@ func New(cfg Config) *Registry {
 		cp:     ControlPlane{HealthReport: HealthReportUnknown},
 		routes: Routes{CountByKind: emptyKinds()},
 		tunnel: Tunnel{State: TunnelStarting},
-		bridge: Bridge{Requests: Requests{DeniedByReason: map[string]uint64{}}, Authentications: Authentications{ByResult: map[string]uint64{}}},
-		loops:  map[string]*loopState{},
+		bridge: Bridge{Requests: Requests{DeniedByReason: map[string]uint64{}}, Authentications: Authentications{ByResult: map[string]uint64{}},
+			Lockout: Lockout{Policy: "unknown"}},
+		loops: map[string]*loopState{},
 	}
 }
 
@@ -702,5 +727,33 @@ func copyBridge(b Bridge) Bridge {
 	b.Authentications.ByResult = by
 	b.HPKEKey.CreatedAt = copyTime(b.HPKEKey.CreatedAt)
 	b.HPKEKey.PreviousNotAfter = copyTime(b.HPKEKey.PreviousNotAfter)
+	b.Lockout.DirectoryThreshold = copyInt(b.Lockout.DirectoryThreshold)
+	b.Lockout.DirectoryDurationSeconds = copyInt(b.Lockout.DirectoryDurationSeconds)
+	b.Lockout.ReadAt = copyTime(b.Lockout.ReadAt)
 	return b
+}
+
+func copyInt(p *int) *int {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
+// BridgeLockoutPolicy records the directory lockout policy the bridge read
+// and the failure budget in force. threshold and durationSeconds are -1
+// when unknown. It implements bridge.Reporter.
+func (r *Registry) BridgeLockoutPolicy(policy string, threshold, durationSeconds, configuredMax, effectiveMax, cooldownSeconds int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	l := Lockout{Policy: policy, ConfiguredMaxFailures: configuredMax, EffectiveMaxFailures: effectiveMax,
+		EffectiveCooldownSeconds: cooldownSeconds, Reduced: effectiveMax < configuredMax, ReadAt: r.stamp()}
+	if threshold >= 0 {
+		l.DirectoryThreshold = &threshold
+	}
+	if durationSeconds >= 0 {
+		l.DirectoryDurationSeconds = &durationSeconds
+	}
+	r.bridge.Lockout = l
 }

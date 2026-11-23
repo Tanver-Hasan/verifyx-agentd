@@ -35,6 +35,24 @@ type fakeDir struct {
 	err     error
 	calls   []ldapconn.SearchRequest
 	closed  int
+	// rootErr fails the rootDSE read; ncs are its naming contexts.
+	rootErr   error
+	ncs       []string
+	rootReads int
+}
+
+func (d *fakeDir) RootDSE(context.Context, []string) (ldapconn.Entry, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.rootReads++
+	if d.rootErr != nil {
+		return ldapconn.Entry{}, d.rootErr
+	}
+	var vals [][]byte
+	for _, nc := range d.ncs {
+		vals = append(vals, []byte(nc))
+	}
+	return ldapconn.Entry{Attributes: []ldapconn.Attribute{{Name: "namingContexts", Values: vals}}}, nil
 }
 
 func (d *fakeDir) Close() error {

@@ -58,6 +58,9 @@ func (s *Server) Query(ctx context.Context, q Query) (*QueryResult, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := s.checkNamingContext(ctx, req.BaseDN); err != nil {
+		return nil, err
+	}
 	req.SinglePage = true
 	res, err := s.dir.Search(ctx, req)
 	if err != nil {

@@ -265,7 +265,7 @@ func doctorJSON(ctx context.Context, opts Options, pub *config.Public) []byte {
 	d.Bridge = nil        // never a loaded config: it would hold the bind password
 	d.WithSecrets = false // also: the HPKE key file is only stat-ed, never read
 	if opts.StatePath != "" {
-		d.StateDir = filepath.Dir(opts.StatePath)
+		d.StateDir, d.StatePath = filepath.Dir(opts.StatePath), opts.StatePath
 	}
 	if pub != nil {
 		d.ControlPlane = pub.ControlPlane

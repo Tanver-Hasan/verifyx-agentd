@@ -29,6 +29,7 @@ import (
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/bridge/ldapconn"
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/bridge/reqauth"
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/egress"
+	"github.com/Tanver-Hasan/verifyx-agentd/internal/localfile"
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/statusapi"
 )
 
@@ -102,6 +103,12 @@ type Options struct {
 	// lives; "" skips the key check. Without WithSecrets the key file is
 	// only stat-ed, never read.
 	StateDir string
+	// StatePath is the state file ("" means state.json in StateDir). With
+	// StateDir it selects the file-access checks, which read metadata only
+	// and never a file's content: the state file, bridge-hpke.key,
+	// status.token and console.token, and, with a bridge config, the bind
+	// password file.
+	StatePath string
 	// SkipEgress skips the cloudflared and port-7844 checks (tests).
 	SkipEgress bool
 	// HTTPClient overrides the control plane and JWKS client (tests). Nil
@@ -132,10 +139,52 @@ func Run(ctx context.Context, opts Options) []Report {
 		}
 	}
 	reports = append(reports, controlPlaneChecks(ctx, opts)...)
+	if opts.StateDir != "" {
+		statePath := opts.StatePath
+		if statePath == "" {
+			statePath = filepath.Join(opts.StateDir, "state.json")
+		}
+		for _, p := range []string{statePath, filepath.Join(opts.StateDir, credkey.FileName),
+			filepath.Join(opts.StateDir, statusapi.TokenFileName), filepath.Join(opts.StateDir, consoleTokenFileName)} {
+			if r, ok := fileAccessReport(filepath.Base(p), p); ok {
+				reports = append(reports, r)
+			}
+		}
+	}
 	if opts.BridgeConfig != "" || opts.Bridge != nil {
 		reports = append(reports, bridgeChecks(ctx, opts)...)
 	}
 	return reports
+}
+
+// consoleTokenFileName is console.TokenFileName (package console imports
+// doctor, so the name is repeated here).
+const consoleTokenFileName = "console.token"
+
+// fileAccessReport reports who can read or change a secret file, from its
+// metadata only (localfile.Inspect never opens it). A missing file is not
+// reported (ok false). A file someone other than its owner can use is a
+// warning with the exact command that restricts it: chmod on Unix, icacls
+// with SIDs on Windows.
+func fileAccessReport(label, path string) (Report, bool) {
+	name := "file_access:" + label
+	start := time.Now()
+	acc, err := localfile.Inspect(path)
+	r := Report{Name: name, Status: StatusOK}
+	switch {
+	case err != nil:
+		r = Report{Name: name, Status: StatusWarn, Detail: "cannot read its permissions: " + err.Error(),
+			Hint: "check the file exists and this account may read its permissions"}
+	case !acc.Exists:
+		return Report{}, false
+	case !acc.OwnerOnly:
+		r = Report{Name: name, Status: StatusWarn, Detail: acc.Detail,
+			Hint: "make it owner-only: " + acc.Fix}
+	default:
+		r.Detail = acc.Detail
+	}
+	r.DurationMS = time.Since(start).Milliseconds()
+	return finish(r), true
 }
 
 // finish fills Status/OK from either field.
@@ -384,13 +433,14 @@ func tlsVersion(v uint16) string {
 
 func bridgeChecks(ctx context.Context, opts Options) []Report {
 	const (
-		nameConfig = "bridge_config"
-		nameProxy  = "proxy:jwks"
-		nameJWKS   = "bridge_jwks"
-		nameTCP    = "ldap_tcp"
-		nameTLS    = "ldap_tls"
-		nameBind   = "ldap_bind"
-		nameBase   = "ldap_base_dn"
+		nameConfig  = "bridge_config"
+		nameProxy   = "proxy:jwks"
+		nameJWKS    = "bridge_jwks"
+		nameTCP     = "ldap_tcp"
+		nameTLS     = "ldap_tls"
+		nameBind    = "ldap_bind"
+		nameBase    = "ldap_base_dn"
+		nameLockout = "ldap_lockout_policy"
 	)
 	var cfg *bridge.Config
 	cfgReport := timed(func() Report {
@@ -420,9 +470,14 @@ func bridgeChecks(ctx context.Context, opts Options) []Report {
 	if cfgReport.Status == StatusFail {
 		why := "bridge config is invalid"
 		return []Report{cfgReport, skipped(nameProxy, why), skipped(nameJWKS, why), skipped(nameTCP, why),
-			skipped(nameTLS, why), skipped(nameBind, why), skipped(nameBase, why)}
+			skipped(nameTLS, why), skipped(nameBind, why), skipped(nameBase, why), skipped(nameLockout, why)}
 	}
 	reports := []Report{cfgReport}
+	if cfg.LDAP.BindPasswordFile != "" {
+		if r, ok := fileAccessReport("bind_password_file", cfg.LDAP.BindPasswordFile); ok {
+			reports = append(reports, r)
+		}
+	}
 	if opts.StateDir != "" {
 		reports = append(reports, timed(func() Report { return hpkeKeyCheck(opts, cfg) }))
 	}
@@ -457,7 +512,7 @@ func bridgeChecks(ctx context.Context, opts Options) []Report {
 	reports = append(reports, tcp)
 	if tcp.Status == StatusFail {
 		return append(reports, skipped(nameTLS, "no TCP connection"), skipped(nameBind, "no TCP connection"),
-			skipped(nameBase, "no TCP connection"))
+			skipped(nameBase, "no TCP connection"), skipped(nameLockout, "no TCP connection"))
 	}
 
 	tlsCheck := timed(func() Report {
@@ -478,10 +533,10 @@ func bridgeChecks(ctx context.Context, opts Options) []Report {
 	reports = append(reports, tlsCheck)
 	switch {
 	case tlsCheck.Status == StatusFail:
-		return append(reports, skipped(nameBind, "TLS handshake failed"), skipped(nameBase, "TLS handshake failed"))
+		return append(reports, skipped(nameBind, "TLS handshake failed"), skipped(nameBase, "TLS handshake failed"), skipped(nameLockout, "TLS handshake failed"))
 	case !opts.WithSecrets:
 		why := "not run without the bind password (support bundle)"
-		return append(reports, skipped(nameBind, why), skipped(nameBase, why))
+		return append(reports, skipped(nameBind, why), skipped(nameBase, why), skipped(nameLockout, why))
 	}
 
 	var bindErr, readErr error
@@ -510,15 +565,66 @@ func bridgeChecks(ctx context.Context, opts Options) []Report {
 	})
 	reports = append(reports, bind)
 	if bindErr != nil {
-		return append(reports, skipped(nameBase, "bind failed"))
+		return append(reports, skipped(nameBase, "bind failed"), skipped(nameLockout, "bind failed"))
 	}
-	return append(reports, finish(func() Report {
+	reports = append(reports, finish(func() Report {
 		if readErr != nil {
 			return Report{Name: nameBase, Status: StatusFail, Detail: "the base DN could not be read",
 				Hint: "check ldap.base_dn exists and the service account may read it"}
 		}
 		return Report{Name: nameBase, Status: StatusOK, Detail: "base DN readable"}
 	}()))
+	return append(reports, timed(func() Report { return lockoutPolicyCheck(ctx, cfg, dc) }))
+}
+
+// lockoutPolicyCheck reads the directory's lockout policy the way the
+// bridge does and reports the failure budget the bridge will apply: a
+// warning when it reduces auth.max_failures (the directory would otherwise
+// lock the account first) or when the policy cannot be read.
+func lockoutPolicyCheck(ctx context.Context, cfg *bridge.Config, dc ldapconn.Config) Report {
+	const name = "ldap_lockout_policy"
+	dc.ConnectAttempts = 1
+	client, err := ldapconn.New(dc)
+	if err != nil {
+		return Report{Name: name, Status: StatusWarn, Detail: err.Error()}
+	}
+	defer client.Close()
+	sess, err := client.OpenSession(ctx)
+	if err != nil {
+		return Report{Name: name, Status: StatusWarn, Detail: "could not connect to read the lockout policy",
+			Hint: "the bridge applies auth.max_failures as configured until it can read the policy"}
+	}
+	defer sess.Close()
+	p, state, err := bridge.ReadLockoutPolicy(ctx, cfg, sess)
+	v := cfg.VerifySettings()
+	b := cfg.EffectiveBudget(p)
+	budget := fmt.Sprintf("bridge max_failures %d, cool-down %s", b.MaxFailures, b.Cooldown)
+	switch {
+	case err != nil:
+		return Report{Name: name, Status: StatusWarn, Detail: "could not read the rootDSE: " + innerError(err),
+			Hint: "the bridge applies auth.max_failures as configured until it can read the policy"}
+	case state == bridge.PolicyNotAD:
+		return Report{Name: name, Status: StatusOK, Detail: "not Active Directory; " + budget + " as configured (keep it below the directory's lockout threshold)"}
+	case state == bridge.PolicyUnreadable:
+		return Report{Name: name, Status: StatusWarn,
+			Detail: "the domain lockout policy (lockoutThreshold on the domain head) could not be read; " + budget + " as configured",
+			Hint:   "let the service account read lockoutThreshold and lockoutDuration on the domain object, or set auth.max_failures at least 2 below the domain's lockout threshold"}
+	case p.Threshold == 0:
+		return Report{Name: name, Status: StatusOK, Detail: "the domain has no lockout threshold; " + budget}
+	}
+	detail := fmt.Sprintf("the domain locks an account after %d wrong passwords for %s; %s", p.Threshold, lockDuration(p.Duration), budget)
+	if b.MaxFailures < v.MaxFailures {
+		return Report{Name: name, Status: StatusWarn, Detail: detail + fmt.Sprintf(" (reduced from the configured %d)", v.MaxFailures),
+			Hint: fmt.Sprintf("set auth.max_failures to %d or less to match; fine-grained password policies the service account can read are applied per user", b.MaxFailures)}
+	}
+	return Report{Name: name, Status: StatusOK, Detail: detail}
+}
+
+func lockDuration(d time.Duration) string {
+	if d == 0 {
+		return "until an administrator unlocks it"
+	}
+	return d.String()
 }
 
 // hpkeKeyCheck reports the bridge's password-encryption key. With secrets
@@ -532,12 +638,12 @@ func hpkeKeyCheck(opts Options, cfg *bridge.Config) Report {
 		switch {
 		case err != nil:
 			return Report{Name: name, Status: StatusFail, Detail: err.Error(),
-				Hint: "make " + credkey.FileName + " readable by the agent user only (0600)"}
+				Hint: "the bridge refuses this key: make " + credkey.FileName + " owner-only (see file_access), then rotate it with \"verifyx-agentd bridge key rotate\""}
 		case !exists:
 			return Report{Name: name, Status: StatusWarn, Detail: "no key yet",
 				Hint: "it is created when the agent starts with the bridge, or by \"verifyx-agentd bridge key rotate\""}
 		}
-		return Report{Name: name, Status: StatusOK, Detail: "present with owner-only permissions (not read)"}
+		return Report{Name: name, Status: StatusOK, Detail: "present and owner-only (not read)"}
 	}
 	ring, err := credkey.Load(path, credkey.Options{Grace: time.Duration(cfg.HPKE.PreviousKeyGrace), Now: opts.Now})
 	switch {
