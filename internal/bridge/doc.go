@@ -162,11 +162,16 @@
 // does not accept the measurement sets ldap.trust_account_state_codes to
 // false; the behaviour should be re-measured on new Windows Server releases.
 //
-// Hardened Active Directory accounts (directories identified as AD only;
-// not measured against a domain controller). 52f is ERROR_ACCOUNT_RESTRICTION
-// (Win32 1327 = 0x52f); vendor reports say a domain controller returns it to
-// a simple bind by a member of Protected Users, whose accounts cannot use
-// the NTLM path a simple bind takes. 568 is ERROR_TOO_MANY_CONTEXT_IDS (1384
+// Hardened Active Directory accounts (directories identified as AD only).
+// 52f is ERROR_ACCOUNT_RESTRICTION (Win32 1327 = 0x52f): a domain controller
+// returns it to a simple bind by a member of Protected Users, whose accounts
+// cannot use the NTLM path a simple bind takes. Measured on 2026-11-23
+// against Windows Server 2025 (domain functional level 2016): a Protected
+// Users member got 52f with the right password and with a wrong one, and
+// badPwdCount stayed 0 in both cases (a control account got ok, and
+// invalid_credentials with badPwdCount 0 to 1); an account with
+// SMARTCARD_REQUIRED was answered without a bind and its badPwdCount stayed
+// 0. 568 and 569 below are not measured. 568 is ERROR_TOO_MANY_CONTEXT_IDS (1384
 // = 0x568: the logon token would hold too many security ids, that is too
 // many group memberships) and 569 is ERROR_LOGON_TYPE_NOT_GRANTED (1385 =
 // 0x569: the account lacks the logon right, for example "Deny access to
