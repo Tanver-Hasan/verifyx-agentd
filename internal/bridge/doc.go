@@ -113,8 +113,8 @@
 // expanded.
 //
 // Result codes. On Active Directory a refused bind's diagnostic sub-code
-// decides: 525 not_found, 52e invalid_credentials, 530 and 531
-// logon_not_permitted, 532 password_expired, 533 account_disabled, 701
+// decides: 525 not_found, 52e invalid_credentials, 52f, 530, 531, 568 and
+// 569 logon_not_permitted, 532 password_expired, 533 account_disabled, 701
 // account_expired, 773 must_change_password, 775 account_locked. Otherwise
 // LDAP result 49 or 48 is invalid_credentials, 50, 53 and 19 are
 // logon_not_permitted, 32 is not_found, and anything else, including a
@@ -145,7 +145,8 @@
 // Directory (supportedCapabilities holds 1.2.840.113556.1.4.800) for the
 // sub-codes 530, 531, 532, 533, 701 and 773, unless
 // ldap.trust_account_state_codes is false. It is false for 775 (returned
-// whatever the password), 52e, 525 and any other code, and for not_found,
+// whatever the password), 52e, 525, 52f, 568, 569 and any other code, for
+// the smart-card rule below, and for not_found,
 // ambiguous, throttled and directory_unavailable. The Worker may show
 // account state only when password_verified is true.
 //
@@ -160,6 +161,44 @@
 // account checks without that ordering; see mapBindResult). An operator who
 // does not accept the measurement sets ldap.trust_account_state_codes to
 // false; the behaviour should be re-measured on new Windows Server releases.
+//
+// Hardened Active Directory accounts (directories identified as AD only;
+// not measured against a domain controller). 52f is ERROR_ACCOUNT_RESTRICTION
+// (Win32 1327 = 0x52f); vendor reports say a domain controller returns it to
+// a simple bind by a member of Protected Users, whose accounts cannot use
+// the NTLM path a simple bind takes. 568 is ERROR_TOO_MANY_CONTEXT_IDS (1384
+// = 0x568: the logon token would hold too many security ids, that is too
+// many group memberships) and 569 is ERROR_LOGON_TYPE_NOT_GRANTED (1385 =
+// 0x569: the account lacks the logon right, for example "Deny access to
+// this computer from the network"). All three are logon_not_permitted with
+// password_verified false whatever ldap.trust_account_state_codes says,
+// because it is not known whether the password was checked first; and none
+// of them counts as a wrong password in the failure throttle, since the
+// directory did not judge the password wrong. Before this mapping, 52f fell
+// through to result 49 and was reported as invalid_credentials and counted.
+// The local log event and "directory verify" name the cause (the Cause field
+// of VerifyResult); the HTTP response does not.
+//
+// Smart card. On Active Directory the user search also reads
+// userAccountControl, for the bridge's own use (it is not required on the
+// allow-list and is returned only when requested and allowed, like any
+// attribute). When it is readable, a single valid integer, and has
+// SMARTCARD_REQUIRED (0x40000), the account's password is random and no
+// password can sign it in: the bridge answers logon_not_permitted,
+// password_verified false, without binding as the user and without
+// touching the failure budget. When it is absent (for example the service
+// account may not read it), multi-valued or malformed, the check runs as
+// before. Timing: skipping the user bind would make this answer faster than
+// a bind, so the bridge performs the same equalising bind as for not_found
+// (a non-existent DN under the base DN, a random password, on its own
+// connection: no account's lockout counter moves). The answer's cost then
+// matches a real bind's. That matters little, because the result code
+// itself (logon_not_permitted instead of invalid_credentials) already tells
+// a caller who does not know the password that the account is smart-card
+// only, as 52f tells that it is in Protected Users and 775 that it is
+// locked; that disclosure is to the authenticated VerifyX Worker, which
+// must not show account state to a user who has not proved the password
+// (password_verified is false here).
 //
 // Errors (non-200, body {"error": "<code>", "request_id": "..."}): 400
 // invalid_request (bad input, unknown kid, decryption failure; the specific
