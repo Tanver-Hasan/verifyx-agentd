@@ -160,6 +160,12 @@ func writeDependencyLines(w io.Writer, s *status.Snapshot, now time.Time) {
 		hb += ", last success " + ago(cp.LastSuccessAt, now)
 	}
 	hb += ", health report " + cp.HealthReport
+	switch cp.AgentVersion.State {
+	case status.AgentVersionUnsupported:
+		hb += ", agent version unsupported (minimum " + cp.AgentVersion.Minimum + "): upgrade verifyx-agentd"
+	case status.AgentVersionUpdateAvailable:
+		hb += ", update available (" + cp.AgentVersion.Latest + ")"
+	}
 	if cp.LastRoundTripMS != nil {
 		hb += fmt.Sprintf(", round trip %dms", *cp.LastRoundTripMS)
 	}

@@ -86,7 +86,7 @@ func TestSnapshotJSONNamesAreStable(t *testing.T) {
 	want := map[string][]string{
 		"overall":       {"state", "reasons"},
 		"agent":         {"version", "os", "arch", "pid", "started_at", "uptime_seconds", "connector_id", "control_plane_host", "state_path", "stuck_loops"},
-		"control_plane": {"last_heartbeat_attempt_at", "last_heartbeat_success_at", "last_http_status", "consecutive_failures", "last_error_kind", "health_report", "clock_skew_seconds", "last_round_trip_ms", "round_trips"},
+		"control_plane": {"last_heartbeat_attempt_at", "last_heartbeat_success_at", "last_http_status", "consecutive_failures", "last_error_kind", "health_report", "agent_version", "clock_skew_seconds", "last_round_trip_ms", "round_trips"},
 		"routes":        {"count", "count_by_kind", "last_sync_attempt_at", "last_sync_success_at", "last_sync_error_kind", "fail_closed", "fail_closed_reason"},
 		"tunnel":        {"state", "restart_count", "last_exit_reason", "transport_version", "metrics_address", "ready", "connections", "last_metrics_read_at", "last_metrics_error_kind", "backoff_seconds", "next_start_at"},
 		"bridge":        {"enabled", "listen", "ldap_tls_mode", "ldap_server_name", "ldap_reachable", "ldap_checked_at", "ldap_error_kind", "directory_kind", "naming_contexts", "directory_info_read_at", "open_cursors", "jwks", "requests", "authentications", "hpke_key", "lockout"},
@@ -348,6 +348,28 @@ func TestHealthReportAndClockSkew(t *testing.T) {
 	*s.ControlPlane.ClockSkewSeconds = 0
 	if *r.Snapshot().ControlPlane.ClockSkewSeconds == 0 {
 		t.Fatal("snapshot shares the skew pointer")
+	}
+}
+
+func TestAgentVersionIsAdvisory(t *testing.T) {
+	r, _ := newTestRegistry()
+	readyTunnel(r)
+	before := r.Snapshot()
+	if before.ControlPlane.AgentVersion != (AgentVersion{State: AgentVersionUnknown}) {
+		t.Fatalf("initial = %+v", before.ControlPlane.AgentVersion)
+	}
+	r.AgentVersionStatus(AgentVersionUnsupported, "1.5.0", "1.6.0")
+	s := r.Snapshot()
+	if s.ControlPlane.AgentVersion != (AgentVersion{AgentVersionUnsupported, "1.5.0", "1.6.0"}) {
+		t.Fatalf("agent version = %+v", s.ControlPlane.AgentVersion)
+	}
+	// The control plane refuses nothing on version, so the agent's own state does not change.
+	if s.Overall.State != before.Overall.State || !slices.Equal(s.Overall.Reasons, before.Overall.Reasons) {
+		t.Fatalf("overall changed: %+v -> %+v", before.Overall, s.Overall)
+	}
+	r.AgentVersionStatus("deprecated", "1.5.0", "1.6.0")
+	if got := r.Snapshot().ControlPlane.AgentVersion; got != (AgentVersion{State: AgentVersionUnknown}) {
+		t.Fatalf("unexpected state kept: %+v", got)
 	}
 }
 
