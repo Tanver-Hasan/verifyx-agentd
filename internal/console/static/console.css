@@ -6,19 +6,63 @@
    Light and dark follow prefers-color-scheme. The design system switches
    with a data-mode attribute that its own pages set from script; this
    console has no script, so the dark block below re-declares the
-   stylesheet's own dark-mode token values under the media query. */
+   stylesheet's own dark-mode token values under the media query.
+
+   Palette: one brand hue (the design system's blue), the four semantic
+   colours, soft tints of each, and one secondary accent (violet) used only
+   for small decorative rules and the product mark. Every --vx-*-ink colour
+   meets 4.5:1 on its --vx-*-soft tint and on the card background; every
+   rule colour (--vx-brand, --vx-ok, ...) meets 3:1 on the card and the page.
+   State is never shown by colour alone: badges, notices and tiles also
+   carry a symbol and a word. */
 
 :root {
   color-scheme: light;
   --vx-sidebar: 15rem;
   --vx-radius: 0.5rem;
   --vx-gap: 1rem;
-  /* Text on tinted status backgrounds, chosen for 4.5:1 contrast. */
-  --vx-ok-text: var(--text-color-kumo-success);
-  --vx-warn-text: oklch(47% .157 37.304);
-  --vx-bad-text: var(--text-color-kumo-danger);
-  --vx-info-text: var(--text-color-kumo-info);
-  --vx-off-text: var(--text-color-kumo-default);
+
+  /* A cooler, slightly darker subtle text than the design system's neutral
+     500, so muted text keeps 4.5:1 on the soft tints below too. */
+  --text-color-kumo-subtle: oklch(50% .015 262);
+
+  /* Brand (the design system's brand blue and its hover / link shades). */
+  --vx-brand: oklch(57.72% .2324 260);
+  --vx-brand-btn: oklch(51.948% .2324 260);
+  --vx-brand-btn-hover: oklch(48.8% .243 264.376);
+  --vx-brand-btn-active: oklch(42.4% .199 265.638);
+  --vx-on-brand: oklch(100% 0 0);
+  --vx-brand-ink: oklch(42.4% .199 265.638);
+  --vx-brand-soft: oklch(95.2% .026 262);
+  --vx-brand-faint: oklch(98.3% .008 262);
+  --vx-brand-line: oklch(86% .06 262);
+  --vx-brand-muted: oklch(50% .06 262);
+  /* Secondary accent: decorative rules and the product mark only. */
+  --vx-accent2: oklch(52% .2 295);
+  /* The product mark keeps these in both modes (white text on them). */
+  --vx-mark-from: oklch(51.948% .2324 260);
+  --vx-mark-to: oklch(52% .2 295);
+
+  --vx-focus: oklch(51.948% .2324 260);
+  --vx-row-alt: oklch(98.4% .004 262);
+  --vx-row-hover: oklch(96.6% .018 262);
+
+  /* Semantic: rule (3:1 graphics), ink (4.5:1 text) and soft tint. */
+  --vx-ok: oklch(59.6% .145 163.225);
+  --vx-ok-ink: oklch(41% .09 166);
+  --vx-ok-soft: oklch(96.6% .03 160);
+  --vx-warn: oklch(62% .16 52);
+  --vx-warn-ink: oklch(46% .14 42);
+  --vx-warn-soft: oklch(96.6% .04 80);
+  --vx-bad: oklch(57.7% .245 27.325);
+  --vx-bad-ink: oklch(48% .2 27.5);
+  --vx-bad-soft: oklch(96.4% .022 20);
+  --vx-info: oklch(58% .14 237);
+  --vx-info-ink: oklch(43% .12 245);
+  --vx-info-soft: oklch(96.4% .022 235);
+  --vx-off: oklch(55.6% 0 0);
+  --vx-off-ink: oklch(37% 0 0);
+  --vx-off-soft: oklch(95.5% 0 0);
 }
 
 @media (prefers-color-scheme: dark) {
@@ -54,8 +98,32 @@
     --color-kumo-danger: oklch(57.7% .245 27.325);
     --color-kumo-success-tint: oklch(39.3% .096 152.3/.2);
     --color-kumo-success: oklch(76.5% .177 163.223);
-    --vx-warn-text: oklch(75% .183 55.934);
-    --vx-off-text: oklch(92.2% 0 0);
+
+    --vx-brand: oklch(70.7% .165 254.624);
+    --vx-brand-ink: oklch(84% .09 255);
+    --vx-brand-soft: oklch(29% .075 262);
+    --vx-brand-faint: oklch(15% .012 262);
+    --vx-brand-line: oklch(40% .09 262);
+    --vx-brand-muted: oklch(72% .05 262);
+    --vx-accent2: oklch(68% .16 295);
+    --vx-focus: oklch(78% .13 255);
+    --vx-row-alt: oklch(19.5% .006 262);
+    --vx-row-hover: oklch(23% .03 262);
+    --vx-ok: oklch(76.5% .177 163.223);
+    --vx-ok-ink: oklch(90.5% .093 164.15);
+    --vx-ok-soft: oklch(27% .05 160);
+    --vx-warn: oklch(75% .183 55.934);
+    --vx-warn-ink: oklch(88% .1 70);
+    --vx-warn-soft: oklch(28% .055 60);
+    --vx-bad: oklch(70.4% .191 22.216);
+    --vx-bad-ink: oklch(87% .07 20);
+    --vx-bad-soft: oklch(28% .075 25);
+    --vx-info: oklch(72% .13 237);
+    --vx-info-ink: oklch(87% .06 237);
+    --vx-info-soft: oklch(28% .055 240);
+    --vx-off: oklch(62% 0 0);
+    --vx-off-ink: oklch(90% 0 0);
+    --vx-off-soft: oklch(26% 0 0);
   }
 }
 
@@ -88,6 +156,7 @@ pre {
   padding: 0.625rem 0.75rem;
   background: var(--color-kumo-recessed);
   border: 1px solid var(--color-kumo-line);
+  border-left: 3px solid var(--vx-brand-line);
   border-radius: var(--vx-radius);
   overflow-x: auto;
   white-space: pre-wrap;
@@ -97,7 +166,7 @@ ul { list-style: disc; }
 ol { list-style: decimal; }
 
 :focus-visible {
-  outline: 2px solid var(--color-kumo-focus);
+  outline: 2px solid var(--vx-focus);
   outline-offset: 2px;
   border-radius: 2px;
 }
@@ -110,7 +179,7 @@ ol { list-style: decimal; }
   padding: 0.5rem 0.75rem;
   background: var(--color-kumo-base);
   color: var(--text-color-kumo-link);
-  border: 1px solid var(--color-kumo-line);
+  border: 1px solid var(--vx-brand);
   border-radius: var(--vx-radius);
 }
 .skip:focus { left: 0.5rem; }
@@ -138,26 +207,43 @@ ol { list-style: decimal; }
   min-height: 100vh;
 }
 .sidebar {
-  background: var(--color-kumo-base);
+  background: var(--vx-brand-faint);
   border-right: 1px solid var(--color-kumo-line);
   padding: 1rem 0.75rem;
 }
 .brand {
-  display: block;
+  display: flex;
+  align-items: center;
+  gap: 0.625rem;
   padding: 0.25rem 0.5rem 1rem;
   color: var(--text-color-kumo-strong);
   font-weight: 600;
   font-size: 1rem;
   text-decoration: none;
 }
-.brand span { display: block; font-weight: 400; font-size: 0.75rem; color: var(--text-color-kumo-subtle); }
+.brand-mark {
+  flex: none;
+  display: inline-grid;
+  place-items: center;
+  width: 2rem;
+  height: 2rem;
+  border-radius: 0.5rem;
+  background: linear-gradient(135deg, var(--vx-mark-from), var(--vx-mark-to));
+  color: var(--vx-on-brand);
+  font-size: 0.75rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  line-height: 1;
+}
+.brand-name { display: block; line-height: 1.25; }
+.brand-sub { display: block; font-weight: 400; font-size: 0.75rem; color: var(--text-color-kumo-subtle); }
 .nav-label {
   margin: 1rem 0.5rem 0.25rem;
   font-size: 0.75rem;
   font-weight: 600;
   text-transform: uppercase;
-  letter-spacing: 0.04em;
-  color: var(--text-color-kumo-subtle);
+  letter-spacing: 0.06em;
+  color: var(--vx-brand-muted);
 }
 .nav-list { list-style: none; margin: 0; padding: 0; }
 .nav-list a {
@@ -167,12 +253,12 @@ ol { list-style: decimal; }
   color: var(--text-color-kumo-default);
   text-decoration: none;
 }
-.nav-list a:hover { background: var(--color-kumo-tint); }
+.nav-list a:hover { background: var(--vx-row-hover); color: var(--text-color-kumo-strong); }
 .nav-list a[aria-current="page"] {
-  background: var(--color-kumo-tint);
-  color: var(--text-color-kumo-strong);
+  background: var(--vx-brand-soft);
+  color: var(--vx-brand-ink);
   font-weight: 600;
-  box-shadow: inset 3px 0 0 var(--color-kumo-brand);
+  box-shadow: inset 3px 0 0 var(--vx-brand);
 }
 
 .content { display: flex; flex-direction: column; min-width: 0; }
@@ -182,7 +268,10 @@ ol { list-style: decimal; }
   align-items: center;
   gap: 0.75rem;
   padding: 0.625rem 1.5rem;
-  background: var(--color-kumo-base);
+  /* A thin brand rule along the top edge. */
+  background:
+    linear-gradient(90deg, var(--vx-brand), var(--vx-accent2)) top / 100% 3px no-repeat,
+    var(--color-kumo-base);
   border-bottom: 1px solid var(--color-kumo-line);
 }
 .topbar .who { margin: 0 auto 0 0; color: var(--text-color-kumo-subtle); }
@@ -191,6 +280,15 @@ ol { list-style: decimal; }
 
 main { padding: 1.5rem; max-width: 80rem; width: 100%; box-sizing: border-box; }
 .page-header { margin-bottom: 1.25rem; }
+.page-header h1::after {
+  content: "";
+  display: block;
+  width: 2.5rem;
+  height: 3px;
+  margin-top: 0.5rem;
+  border-radius: 2px;
+  background: linear-gradient(90deg, var(--vx-brand), var(--vx-accent2));
+}
 .page-header .lede { color: var(--text-color-kumo-subtle); margin-top: 0.25rem; max-width: 60rem; }
 
 footer.site {
@@ -205,6 +303,12 @@ footer.site {
 .solo { min-height: 100vh; display: flex; flex-direction: column; align-items: center; padding: 3rem 1rem 1rem; box-sizing: border-box; }
 .solo main { max-width: 34rem; padding: 0; }
 .solo .brand { padding: 0 0 1rem; }
+.solo .card {
+  padding-top: 1.25rem;
+  background:
+    linear-gradient(90deg, var(--vx-brand), var(--vx-accent2)) top / 100% 4px no-repeat,
+    var(--color-kumo-base);
+}
 .solo footer.site { border-top: 0; max-width: 34rem; padding: 1rem 0; }
 
 /* ---- layout helpers ------------------------------------------------------- */
@@ -246,25 +350,55 @@ footer.site {
 .card-head p { margin: 0; }
 .card > :last-child { margin-bottom: 0; }
 
+/* A card that carries a state: a coloured top rule and a softly tinted
+   header strip (the badge in the strip names the state). */
+.card-state { border-top: 3px solid var(--tone); }
+.card-state > .card-head {
+  margin: -1rem -1.125rem 0.75rem;
+  padding: 0.625rem 1.125rem;
+  background: color-mix(in oklch, var(--tone-soft) 60%, var(--color-kumo-base));
+  border-bottom: 1px solid var(--color-kumo-hairline);
+  border-radius: calc(var(--vx-radius) - 3px) calc(var(--vx-radius) - 3px) 0 0;
+}
+
 .tile {
+  --tone: var(--vx-brand);
   background: var(--color-kumo-base);
   border: 1px solid var(--color-kumo-line);
+  border-top: 3px solid var(--tone);
   border-radius: var(--vx-radius);
   padding: 0.75rem 1rem;
 }
-.tile-label { margin: 0; color: var(--text-color-kumo-subtle); font-size: 0.8125rem; }
+.tile-label { display: flex; align-items: center; gap: 0.375rem; margin: 0; color: var(--text-color-kumo-subtle); font-size: 0.8125rem; }
+.tile-sym {
+  flex: none;
+  display: inline-grid;
+  place-items: center;
+  width: 1.125rem;
+  height: 1.125rem;
+  border-radius: 999px;
+  border: 1px solid var(--tone);
+  background: var(--tone-soft);
+  color: var(--tone-ink);
+  font-size: 0.6875rem;
+  font-weight: 700;
+  line-height: 1;
+}
 .tile-value { margin: 0.125rem 0 0; font-size: 1.375rem; font-weight: 600; color: var(--text-color-kumo-strong); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
 .tile-note { margin: 0.125rem 0 0; color: var(--text-color-kumo-subtle); font-size: 0.75rem; }
 
 a.area { display: block; color: inherit; text-decoration: none; }
-a.area:hover { border-color: var(--color-kumo-brand); }
+a.area:hover { border-color: var(--vx-brand); border-top-color: var(--tone); background: var(--vx-brand-faint); }
 a.area h3 { margin: 0 0 0.25rem; color: var(--text-color-kumo-link); text-decoration: underline; text-underline-offset: 2px; }
 
 /* ---- verdict and hop chain ------------------------------------------------ */
 
-.verdict { border-left: 4px solid var(--color-kumo-success); }
-.verdict.warn { border-left-color: var(--color-kumo-warning); }
-.verdict.bad { border-left-color: var(--color-kumo-danger); }
+.verdict {
+  --tone: var(--vx-ok);
+  --tone-soft: var(--vx-ok-soft);
+  border-left: 4px solid var(--tone);
+  background: color-mix(in oklch, var(--tone-soft) 55%, var(--color-kumo-base));
+}
 .verdict .hop { font-size: 1.125rem; font-weight: 600; color: var(--text-color-kumo-strong); margin: 0.25rem 0; }
 .hops {
   display: flex;
@@ -275,40 +409,54 @@ a.area h3 { margin: 0 0 0.25rem; color: var(--text-color-kumo-link); text-decora
   padding: 0;
 }
 .hops li { display: flex; align-items: center; gap: 0.5rem; }
-.hops li + li::before { content: "\2192"; color: var(--text-color-kumo-subtle); }
+.hops li + li::before { content: "\2192"; color: var(--vx-brand-muted); font-weight: 600; }
 
 /* ---- badges and notices ----------------------------------------------------- */
 
 .badge {
+  --tone: var(--vx-off);
+  --tone-ink: var(--vx-off-ink);
+  --tone-soft: var(--vx-off-soft);
   display: inline-flex;
   align-items: center;
   gap: 0.25rem;
   padding: 0.0625rem 0.5rem;
-  border: 1px solid;
+  border: 1px solid var(--tone);
   border-radius: 999px;
   font-size: 0.75rem;
   font-weight: 600;
   line-height: 1.4;
   white-space: nowrap;
+  color: var(--tone-ink);
+  background: var(--tone-soft);
 }
-.badge.ok { color: var(--vx-ok-text); background: var(--color-kumo-success-tint); border-color: var(--color-kumo-success); }
-.badge.warn { color: var(--vx-warn-text); background: var(--color-kumo-warning-tint); border-color: var(--color-kumo-warning); }
-.badge.bad { color: var(--vx-bad-text); background: var(--color-kumo-danger-tint); border-color: var(--color-kumo-danger); }
-.badge.off { color: var(--vx-off-text); background: var(--color-kumo-tint); border-color: var(--color-kumo-line); }
-.badge.info { color: var(--vx-info-text); background: var(--color-kumo-info-tint); border-color: var(--color-kumo-info); }
 
 .notice {
+  --tone: var(--vx-info);
+  --tone-ink: var(--vx-info-ink);
+  --tone-soft: var(--vx-info-soft);
   margin: 0 0 var(--vx-gap);
   padding: 0.625rem 0.875rem;
-  border: 1px solid;
+  border: 1px solid var(--tone);
   border-left-width: 4px;
   border-radius: var(--vx-radius);
+  background: var(--tone-soft);
 }
-.notice.ok { background: var(--color-kumo-success-tint); border-color: var(--color-kumo-success); }
-.notice.bad { background: var(--color-kumo-danger-tint); border-color: var(--color-kumo-danger); }
-.notice.warn { background: var(--color-kumo-warning-tint); border-color: var(--color-kumo-warning); }
-.notice.info { background: var(--color-kumo-info-tint); border-color: var(--color-kumo-info); }
 .notice p { margin: 0.25rem 0; }
+/* The symbol repeats the state the text already states; hidden from
+   assistive technology where the alternative-text syntax is supported. */
+.notice::before {
+  display: inline-block;
+  min-width: 1em;
+  margin-right: 0.375rem;
+  color: var(--tone-ink);
+  font-weight: 700;
+  text-align: center;
+}
+.notice.ok::before { content: "\2713"; content: "\2713" / ""; }
+.notice.warn::before { content: "!"; content: "!" / ""; }
+.notice.bad::before { content: "\2715"; content: "\2715" / ""; }
+.notice.info::before { content: "i"; content: "i" / ""; }
 
 .empty {
   margin: 0.5rem 0;
@@ -319,6 +467,14 @@ a.area h3 { margin: 0 0 0.25rem; color: var(--text-color-kumo-link); text-decora
   border: 1px dashed var(--color-kumo-line);
   border-radius: var(--vx-radius);
 }
+
+/* Tones. After the components so a state class overrides their default;
+   ok / warn / bad / off / info are the classes the pages already use. */
+.ok, .tone-ok { --tone: var(--vx-ok); --tone-ink: var(--vx-ok-ink); --tone-soft: var(--vx-ok-soft); }
+.warn, .tone-warn { --tone: var(--vx-warn); --tone-ink: var(--vx-warn-ink); --tone-soft: var(--vx-warn-soft); }
+.bad, .tone-bad { --tone: var(--vx-bad); --tone-ink: var(--vx-bad-ink); --tone-soft: var(--vx-bad-soft); }
+.info, .tone-info { --tone: var(--vx-info); --tone-ink: var(--vx-info-ink); --tone-soft: var(--vx-info-soft); }
+.off, .tone-off { --tone: var(--vx-off); --tone-ink: var(--vx-off-ink); --tone-soft: var(--vx-off-soft); }
 
 /* ---- tables ------------------------------------------------------------------ */
 
@@ -340,13 +496,15 @@ th, td {
 thead th {
   font-size: 0.75rem;
   font-weight: 600;
-  color: var(--text-color-kumo-subtle);
-  background: var(--color-kumo-recessed);
-  border-bottom: 1px solid var(--color-kumo-line);
+  color: var(--vx-brand-ink);
+  background: var(--vx-brand-soft);
+  border-bottom: 1px solid var(--vx-brand-line);
   white-space: nowrap;
 }
 tbody th { font-weight: 500; }
 tbody tr:last-child > * { border-bottom: 0; }
+table:not(.kv) tbody tr:nth-child(even) > * { background: var(--vx-row-alt); }
+tbody tr:hover > * { background: var(--vx-row-hover); }
 table.kv th { width: 40%; font-weight: 400; color: var(--text-color-kumo-subtle); padding-left: 0; }
 table.kv td { padding-right: 0; overflow-wrap: anywhere; }
 
@@ -368,6 +526,11 @@ input[type=text], input[type=password], select {
   border: 1px solid var(--text-color-kumo-subtle);
   border-radius: 0.375rem;
 }
+input[type=text]:hover, input[type=password]:hover, select:hover { border-color: var(--vx-brand); }
+input[type=text]:focus-visible, input[type=password]:focus-visible, select:focus-visible {
+  border-color: var(--vx-focus);
+  outline-offset: 1px;
+}
 .filters { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 0.75rem; }
 .filters .field { margin: 0; min-width: 12rem; }
 .btn {
@@ -381,11 +544,21 @@ input[type=text], input[type=password], select {
   border: 1px solid var(--color-kumo-interact);
   background: var(--color-kumo-base);
   color: var(--text-color-kumo-default);
+  text-decoration: none;
   cursor: pointer;
 }
-.btn:hover { background: var(--color-kumo-tint); }
-.btn.primary { background: var(--color-kumo-brand); border-color: var(--color-kumo-brand); color: #fff; }
-.btn.primary:hover { background: var(--color-kumo-brand-hover); }
+.btn:hover { background: var(--vx-brand-faint); border-color: var(--vx-brand-line); color: var(--vx-brand-ink); }
+.btn:active { background: var(--vx-brand-soft); }
+.btn.primary { background: var(--vx-brand-btn); border-color: var(--vx-brand-btn); color: var(--vx-on-brand); }
+.btn.primary:hover { background: var(--vx-brand-btn-hover); border-color: var(--vx-brand-btn-hover); color: var(--vx-on-brand); }
+.btn.primary:active { background: var(--vx-brand-btn-active); border-color: var(--vx-brand-btn-active); }
+.btn:disabled, .btn[aria-disabled="true"],
+.btn.primary:disabled, .btn.primary[aria-disabled="true"] {
+  background: var(--color-kumo-recessed);
+  border-color: var(--color-kumo-line);
+  color: var(--text-color-kumo-subtle);
+  cursor: not-allowed;
+}
 .actions { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center; }
 
 /* ---- command-line equivalents ---------------------------------------------- */
@@ -396,6 +569,7 @@ input[type=text], input[type=password], select {
   color: var(--text-color-kumo-subtle);
   background: var(--color-kumo-recessed);
   border: 1px solid var(--color-kumo-line);
+  border-left: 3px solid var(--vx-brand-line);
   border-radius: var(--vx-radius);
   font-size: 0.8125rem;
 }
@@ -404,14 +578,14 @@ input[type=text], input[type=password], select {
 /* ---- charts (inline SVG, drawn on the server) -------------------------------- */
 
 .chart { display: block; width: 100%; max-width: 40rem; height: auto; margin: 0.5rem 0; }
-.chart .axis { stroke: var(--color-kumo-line); stroke-width: 1; }
-.chart .line { fill: none; stroke: var(--color-kumo-brand); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
-.chart .dot { fill: var(--color-kumo-brand); }
-.chart .bar { fill: var(--color-kumo-brand); }
-.chart .bar.ok { fill: var(--color-kumo-success); }
-.chart .bar.bad { fill: var(--color-kumo-danger); }
-.chart .bar.warn { fill: var(--color-kumo-warning); }
-.chart .track { fill: var(--color-kumo-recessed); }
+.chart .axis { stroke: var(--color-kumo-hairline); stroke-width: 1; }
+.chart .line { fill: none; stroke: var(--vx-brand); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+.chart .dot { fill: var(--vx-brand); stroke: var(--color-kumo-base); stroke-width: 1.5; }
+.chart .bar { fill: var(--vx-brand); }
+.chart .bar.ok { fill: var(--vx-ok); }
+.chart .bar.bad { fill: var(--vx-bad); }
+.chart .bar.warn { fill: var(--vx-warn); }
+.chart .track { fill: var(--vx-row-hover); }
 .chart text { fill: var(--text-color-kumo-default); font-size: 12px; font-family: var(--font-sans, sans-serif); }
 .chart text.value { fill: var(--text-color-kumo-subtle); }
 
@@ -432,8 +606,17 @@ ol.steps li::before {
   font-size: 0.75rem;
   font-weight: 600;
   line-height: 1.375rem;
-  background: var(--color-kumo-tint);
-  color: var(--text-color-kumo-strong);
+  background: var(--vx-brand-soft);
+  color: var(--vx-brand-ink);
+}
+
+/* ---- motion -------------------------------------------------------------------- */
+
+.btn, .nav-list a, a.area, input[type=text], input[type=password], select {
+  transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+@media (prefers-reduced-motion: reduce) {
+  .btn, .nav-list a, a.area, input[type=text], input[type=password], select { transition: none; }
 }
 
 /* ---- narrow windows ------------------------------------------------------------ */
@@ -445,12 +628,14 @@ ol.steps li::before {
   .nav-groups { display: flex; flex-wrap: wrap; gap: 0 1.25rem; }
   .nav-label { margin-top: 0.5rem; }
   .nav-list { display: flex; flex-wrap: wrap; gap: 0.125rem; }
+  .nav-list a[aria-current="page"] { box-shadow: inset 0 -2px 0 var(--vx-brand); }
   main { padding: 1rem; }
   .topbar { padding: 0.5rem 1rem; }
   table.kv th { width: 45%; }
 }
 
 @media (forced-colors: active) {
-  .badge, .notice, .card, .tile { border-color: CanvasText; }
+  .badge, .notice, .card, .tile, .brand-mark, .tile-sym { border-color: CanvasText; }
+  .brand-mark { border: 1px solid CanvasText; }
   .nav-list a[aria-current="page"] { outline: 2px solid CanvasText; }
 }

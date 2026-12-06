@@ -105,7 +105,11 @@ type Directory interface {
 // Settings are the agent's flags and file locations, shown on the
 // configuration screen.
 type Settings struct {
-	Version          string
+	Version string
+	// Executable is the agent's own path (resolved os.Executable; "" when
+	// unknown). The sign-in instructions build the "console url" command
+	// from it.
+	Executable       string
 	StatePath        string
 	BridgeConfigPath string
 	Transport        string

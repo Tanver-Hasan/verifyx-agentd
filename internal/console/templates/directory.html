@@ -3,7 +3,7 @@
 {{template "kvcard" .Server}}
 {{template "kvcard" .Reach}}
 {{template "kvcard" .Account}}
-<section class="card" aria-labelledby="cert-h">
+<section class="card{{with .Cert}} card-state {{if or .Err .Expired}}tone-bad{{else if .Soon}}tone-warn{{else}}tone-ok{{end}}{{end}}" aria-labelledby="cert-h">
 <div class="card-head"><h2 id="cert-h">Directory certificate</h2>{{with .Cert}}{{if .Err}}<span class="badge bad"><span aria-hidden="true">✕</span> Failed</span>{{else if .Expired}}<span class="badge bad"><span aria-hidden="true">✕</span> Expired</span>{{else if .Soon}}<span class="badge warn"><span aria-hidden="true">!</span> Expires soon</span>{{else}}<span class="badge ok"><span aria-hidden="true">✓</span> Valid</span>{{end}}{{end}}</div>
 {{with .Cert}}{{if .Err}}<p class="notice bad" role="status">{{.Err}} (tried {{.At}})</p>
 {{else}}{{if .Expired}}<p class="notice bad" role="status">The directory's certificate has expired. The bridge refuses it, so every directory call fails. Renew it on the directory server.</p>

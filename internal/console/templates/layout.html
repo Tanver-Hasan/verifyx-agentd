@@ -13,7 +13,7 @@
 <a class="skip" href="#main">Skip to content</a>
 {{if .Authed}}<div class="shell">
 <nav class="sidebar" aria-label="Main">
-<a class="brand" href="/">verifyx-agentd <span>Local admin console</span></a>
+<a class="brand" href="/"><span class="brand-mark" aria-hidden="true">VX</span><span class="brand-name">verifyx-agentd <span class="brand-sub">Local admin console</span></span></a>
 <div class="nav-groups">
 {{range .NavGroups}}<div>
 <p class="nav-label" id="{{.ID}}">{{.Label}}</p>
@@ -43,7 +43,7 @@
 </div>
 </div>
 {{else}}<div class="solo">
-<header><p class="brand">verifyx-agentd <span>Local admin console</span></p></header>
+<header><p class="brand"><span class="brand-mark" aria-hidden="true">VX</span><span class="brand-name">verifyx-agentd <span class="brand-sub">Local admin console</span></span></p></header>
 <main id="main">
 <div class="card">
 <div class="page-header">
@@ -60,7 +60,7 @@
 </html>
 {{end}}
 
-{{define "kvcard"}}<section class="card" aria-labelledby="{{.ID}}">
+{{define "kvcard"}}<section class="card{{if .State}} card-state tone-{{stateClass .State}}{{end}}" aria-labelledby="{{.ID}}">
 <div class="card-head"><h2 id="{{.ID}}">{{.Name}}</h2>{{if .State}}<span class="badge {{stateClass .State}}"><span aria-hidden="true">{{stateSymbol .State}}</span> {{.Word}}</span>{{end}}</div>
 {{if .Note}}<p class="muted">{{.Note}}</p>
 {{end}}{{if .Rows}}<table class="kv">
@@ -73,7 +73,7 @@
 {{end}}
 
 {{define "tiles"}}<ul class="tiles">
-{{range .}}<li class="tile"><p class="tile-label">{{.Label}}</p><p class="tile-value">{{.Value}}</p>{{if .Note}}<p class="tile-note">{{.Note}}</p>{{end}}</li>
+{{range .}}<li class="tile{{if .Tone}} tone-{{.Tone}}{{end}}"><p class="tile-label">{{if .Tone}}<span class="tile-sym" aria-hidden="true">{{stateSymbol .Tone}}</span>{{end}}{{.Label}}</p><p class="tile-value">{{.Value}}</p>{{if .Note}}<p class="tile-note">{{.Note}}</p>{{end}}</li>
 {{end}}</ul>
 {{end}}
 

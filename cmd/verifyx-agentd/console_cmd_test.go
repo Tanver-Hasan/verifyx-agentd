@@ -198,3 +198,34 @@ func TestConfigShowAlignsEveryLine(t *testing.T) {
 		}
 	}
 }
+
+// TestAgentExecutable: the console's sign-in command gets this program's
+// absolute path, or "" (the bare name) when the platform cannot say.
+func TestAgentExecutable(t *testing.T) {
+	orig := osExecutable
+	t.Cleanup(func() { osExecutable = orig })
+
+	exe := filepath.Join(t.TempDir(), "my agent", "verifyx-agentd")
+	if err := os.MkdirAll(filepath.Dir(exe), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(exe, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	osExecutable = func() (string, error) { return exe, nil }
+	got := agentExecutable()
+	want, _ := filepath.EvalSymlinks(exe)
+	if got != want || !filepath.IsAbs(got) {
+		t.Errorf("agentExecutable() = %q, want %q", got, want)
+	}
+
+	osExecutable = func() (string, error) { return "", errors.New("unsupported") }
+	if got := agentExecutable(); got != "" {
+		t.Errorf("agentExecutable() on error = %q, want empty", got)
+	}
+
+	osExecutable = orig
+	if got := agentExecutable(); got == "" || !filepath.IsAbs(got) {
+		t.Errorf("agentExecutable() for the test binary = %q", got)
+	}
+}

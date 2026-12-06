@@ -164,7 +164,7 @@ var ledes = map[string]string{
 	"keys":       "The key VerifyX uses to encrypt passwords for this agent, and the keys VerifyX signs its requests with.",
 	"checks":     "Run the same checks as \"verifyx-agentd doctor\" and read what to do about each result.",
 	"logs":       "Recent agent events, newest first. Only a fixed set of fields is kept.",
-	"bundle":     "Download a redacted support bundle to attach to a support request.",
+	"bundle":     "Download a redacted support bundle to attach to a support request, and get this agent's exact sign-in command.",
 	"config":     "The configuration in force on this host. Read-only: change it in the files on the host, then restart the agent.",
 }
 

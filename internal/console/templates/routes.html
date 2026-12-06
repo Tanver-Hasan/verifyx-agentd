@@ -1,6 +1,6 @@
 {{define "content"}}{{with .Body}}
 <div class="grid">
-<section class="card" aria-labelledby="sync-h">
+<section class="card card-state tone-{{stateClass .Sync.State}}" aria-labelledby="sync-h">
 <div class="card-head"><h2 id="sync-h">Route list</h2><span class="badge {{stateClass .Sync.State}}"><span aria-hidden="true">{{stateSymbol .Sync.State}}</span> {{.Sync.Word}}</span></div>
 <table class="kv">
 <caption class="visually-hidden">Route list sync state</caption>

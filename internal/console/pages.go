@@ -91,15 +91,16 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request, sess *se
 			last, lastNote = humanAge(s.now().Sub(*a.LastSuccessAt))+" ago", at(*a.LastSuccessAt)
 		}
 	}
-	ready := "readiness unknown"
+	ready, readyTone := "readiness unknown", ""
 	if snap.Tunnel.Ready != nil {
 		ready = map[bool]string{true: "connected to the connector network", false: "not connected"}[*snap.Tunnel.Ready]
+		readyTone = map[bool]string{true: "ok", false: "bad"}[*snap.Tunnel.Ready]
 	}
 	v.Tiles = []tile{
-		{"Uptime", (time.Duration(snap.Agent.UptimeSeconds) * time.Second).String(), "since " + at(snap.Agent.StartedAt)},
-		{"Connections", strconv.Itoa(snap.Tunnel.Connections), ready},
-		{"Sign-ins since start", signins, signNote},
-		{"Last successful sign-in", last, lastNote},
+		{"Uptime", (time.Duration(snap.Agent.UptimeSeconds) * time.Second).String(), "since " + at(snap.Agent.StartedAt), ""},
+		{"Connections", strconv.Itoa(snap.Tunnel.Connections), ready, readyTone},
+		{"Sign-ins since start", signins, signNote, ""},
+		{"Last successful sign-in", last, lastNote, ""},
 	}
 	host, err := os.Hostname()
 	if err != nil {
@@ -416,10 +417,10 @@ func (s *Server) handleActivityPage(w http.ResponseWriter, r *http.Request, sess
 		last = humanAge(s.now().Sub(*a.LastSuccessAt)) + " ago"
 	}
 	v.Tiles = []tile{
-		{"Credential checks", strconv.FormatUint(a.Total, 10), "since the agent started"},
-		{"Last successful check", last, when(a.LastSuccessAt)},
-		{"Checks in progress", strconv.Itoa(a.InFlight), "now"},
-		{"Users paused", strconv.Itoa(a.ThrottledUsers), "by the failure limit, now"},
+		{"Credential checks", strconv.FormatUint(a.Total, 10), "since the agent started", ""},
+		{"Last successful check", last, when(a.LastSuccessAt), ""},
+		{"Checks in progress", strconv.Itoa(a.InFlight), "now", ""},
+		{"Users paused", strconv.Itoa(a.ThrottledUsers), "by the failure limit, now", toneIf(a.ThrottledUsers, "warn")},
 	}
 	codes := make([]string, 0, len(a.ByResult))
 	for c := range a.ByResult {
