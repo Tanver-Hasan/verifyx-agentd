@@ -44,8 +44,9 @@ var resolveStateAttributes = []string{"userAccountControl", "accountExpires"}
 
 // ResolveRequest is one group lookup by the user's immutable id.
 type ResolveRequest struct {
-	// ObjectGUID is objectGUID (Active Directory) or entryUUID (other
-	// directories) as a lower-case canonical UUID.
+	// ObjectGUID is the id /v1/verify-credentials returns as
+	// user.object_guid: a canonical UUID, in either case (it is lower-cased
+	// before use).
 	ObjectGUID string
 	// Groups is GroupsDirect or GroupsNested ("" means direct).
 	Groups string
@@ -71,10 +72,12 @@ type normalizedResolve struct {
 }
 
 func normalizeResolve(req ResolveRequest) (normalizedResolve, error) {
-	n := normalizedResolve{uuid: req.ObjectGUID}
-	if !ldapconn.IsCanonicalUUID(req.ObjectGUID) {
+	var n normalizedResolve
+	u, ok := ldapconn.CanonicalUUID(req.ObjectGUID)
+	if !ok {
 		return n, reject("bad_object_guid")
 	}
+	n.uuid = u
 	switch req.Groups {
 	case "":
 		n.groups = GroupsDirect
@@ -191,20 +194,23 @@ func (s *Server) resolve(ctx context.Context, n normalizedResolve) *ResolveResul
 	return res
 }
 
-// resolveIDFilter is the id assertion: objectGUID with every byte escaped
-// on Active Directory, entryUUID (RFC 4530) elsewhere.
+// resolveIDFilter is the id assertion for the ids entryUUID returns:
+// objectGUID with every byte escaped on Active Directory; elsewhere either
+// that objectGUID or entryUUID (RFC 4530), because verify-credentials
+// returns objectGUID whenever an entry carries one, on any directory. A
+// directory whose schema has no objectGUID evaluates that half of the OR as
+// Undefined, so only entryUUID can match there. Two entries matching (one
+// by each attribute) is ambiguous, never a guess.
 func resolveIDFilter(uuid, kind string) (string, error) {
-	if kind == KindActiveDirectory {
-		guid, err := ldapconn.UUIDToGUID(uuid)
-		if err != nil {
-			return "", err
-		}
-		return "(objectGUID=" + escapeBytes(guid) + ")", nil
-	}
-	if !ldapconn.IsCanonicalUUID(uuid) {
+	guid, err := ldapconn.UUIDToGUID(uuid)
+	if err != nil {
 		return "", errors.New("bridge: bad uuid")
 	}
-	return "(entryUUID=" + ldap.EscapeFilter(uuid) + ")", nil
+	byGUID := "(objectGUID=" + escapeBytes(guid) + ")"
+	if kind == KindActiveDirectory {
+		return byGUID, nil
+	}
+	return "(|" + byGUID + "(entryUUID=" + ldap.EscapeFilter(uuid) + "))", nil
 }
 
 // outOfScope reports whether an entry with the id exists in the naming

@@ -903,7 +903,7 @@ The bridge treats a directory as Active Directory when its rootDSE lists the Act
 | | Active Directory | Other LDAP directories |
 | --- | --- | --- |
 | Defaults | The default allow-list, login attributes and `user_filter` fit as they are. | Set `ldap.allowed_attributes`, `login_attributes` (for example `uid`, `mail`) and `user_filter`. |
-| User and group id (`object_guid`) | `objectGUID`, as a UUID | `entryUUID` |
+| User and group id (`object_guid`, a lower-case UUID) | `objectGUID` | `objectGUID` when the entry has one, otherwise `entryUUID` |
 | Direct groups | `memberOf` (read in full, past Active Directory's 1500-value limit, up to `nested_group_limit`), groups under the base DN whose `member` holds the user, and the primary group (marked `primary`) | `memberOf` and groups under the base DN whose `member` holds the user |
 | Nested groups (`groups: nested`) | All groups that contain the user through nesting (`groups_mechanism: in_chain`), under the base DN | Not supported: direct groups are returned with `groups_mechanism: direct_fallback` and `groups_fallback: direct` |
 | Lockout policy | Read at start, then again by the first sign-in check once 5 minutes have passed: the user's fine-grained password policy when the service account can read it, otherwise the domain's `lockoutThreshold` and `lockoutDuration`. `auth.max_failures` is capped below it. | Not read. Set `auth.max_failures` below your directory's lockout threshold. |
@@ -988,7 +988,7 @@ Errors: `400 invalid_request`, `429 rate_limited` (`auth.rate_per_minute`), `503
 { "object_guid": "0f8fad5b-d9cb-469f-a165-70867728950e", "groups": "direct" }
 ```
 
-- `object_guid` is a lower-case UUID (`objectGUID` on Active Directory, `entryUUID` elsewhere); any other form is `400 invalid_request`. `groups` is `direct` (the default) or `nested`; `none` is refused.
+- `object_guid` is the UUID that `/v1/verify-credentials` returned (either case is accepted); on other LDAP directories the bridge matches it against `objectGUID` or `entryUUID`. Any other form (braces, no hyphens) is `400 invalid_request`. `groups` is `direct` (the default) or `nested`; `none` is refused.
 - The agent searches for the user under your base DN with `user_filter`, as the service account, and reads the groups exactly as `verify-credentials` does. It never binds as the user.
 
 A completed lookup always answers `200`:
@@ -1358,6 +1358,8 @@ sha256sum --check --ignore-missing SHA256SUMS
 ```
 
 On Windows, compare `Get-FileHash <file> -Algorithm SHA256` with the matching line in `SHA256SUMS`.
+
+The Windows executables are not Authenticode-signed yet, so Windows may show a SmartScreen or "unknown publisher" warning. Their integrity rests on the signed `SHA256SUMS` above: check the signature and the hash first, then run `Unblock-File` on the extracted `.exe` files.
 
 The image also carries an SPDX SBOM attestation and a build-provenance attestation, and the archives a build-provenance attestation, which `gh attestation verify <file> --repo Tanver-Hasan/verifyx-agentd` checks.
 

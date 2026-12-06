@@ -300,14 +300,10 @@ func TestResolveGroupsNonADFallback(t *testing.T) {
 	if _, ok := groupSet(r)[strings.ToLower(ldaptest.StaffDN)]; !ok {
 		t.Fatalf("groups = %s", body)
 	}
-	for _, op := range h.ldap.Ops() {
-		if op.Kind == "search" && strings.Contains(op.Filter, "objectGUID") {
-			t.Fatalf("objectGUID searched on a non-AD directory: %+v", op)
-		}
-	}
-	// The objectGUID of the same entry is not an id on this directory.
-	if r, body := h.resolveOK(testclient.ResolveRequest{ObjectGUID: adaUUID}); r.Result != ResultNotFound {
-		t.Fatalf("objectGUID matched on non-AD: %s", body)
+	// The entry also carries an objectGUID, which verify-credentials returns
+	// in preference to entryUUID: it is an id on this directory too.
+	if r, body := h.resolveOK(testclient.ResolveRequest{ObjectGUID: adaUUID}); r.Result != ResultOK {
+		t.Fatalf("objectGUID not matched on non-AD: %s", body)
 	}
 	h.assertNoUserBind()
 }
@@ -382,7 +378,6 @@ func TestResolveGroupsRejectsBadInput(t *testing.T) {
 	h := newVerifyHarness(t, vhOptions{})
 	cases := map[string]string{
 		"missing object_guid": `{}`,
-		"upper case uuid":     `{"object_guid":"A1A1A1A1-A1A1-A1A1-A1A1-A1A1A1A1A1A1"}`,
 		"braced uuid":         `{"object_guid":"{` + adaUUID + `}"}`,
 		"no hyphens":          `{"object_guid":"a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"}`,
 		"short uuid":          `{"object_guid":"a1a1a1a1-a1a1-a1a1-a1a1-a1a1a1a1a1a"}`,
@@ -452,10 +447,93 @@ func TestResolveIDFilterWorkedExample(t *testing.T) {
 	if err != nil || "(&"+DefaultUserFilter+f+")" != `(&(&(objectCategory=person)(objectClass=user))(objectGUID=\33\22\11\00\55\44\77\66\88\99\aa\bb\cc\dd\ee\ff))` {
 		t.Fatalf("AD filter = %s %v", f, err)
 	}
-	if f, err := resolveIDFilter("00112233-4455-6677-8899-aabbccddeeff", KindLDAP); err != nil || f != "(entryUUID=00112233-4455-6677-8899-aabbccddeeff)" {
+	if f, err := resolveIDFilter("00112233-4455-6677-8899-aabbccddeeff", KindLDAP); err != nil || f != `(|(objectGUID=\33\22\11\00\55\44\77\66\88\99\aa\bb\cc\dd\ee\ff)(entryUUID=00112233-4455-6677-8899-aabbccddeeff))` {
 		t.Fatalf("LDAP filter = %s %v", f, err)
 	}
 	if _, err := resolveIDFilter("x", KindLDAP); err == nil {
 		t.Fatal("bad uuid accepted")
+	}
+}
+
+// TestResolveGroupsAcceptsUpperCaseUUID: a canonical UUID in upper case is
+// the same id; it is lower-cased before the lookup.
+func TestResolveGroupsAcceptsUpperCaseUUID(t *testing.T) {
+	h := newVerifyHarness(t, vhOptions{noKeys: true})
+	r, body := h.resolveOK(testclient.ResolveRequest{ObjectGUID: strings.ToUpper(adaUUID)})
+	if r.Result != ResultOK {
+		t.Fatalf("upper case = %s", body)
+	}
+	if r, body := h.resolveOK(testclient.ResolveRequest{ObjectGUID: "A1a1A1a1-A1A1-a1a1-A1A1-a1a1a1a1A1A1"}); r.Result != ResultOK {
+		t.Fatalf("mixed case = %s", body)
+	}
+}
+
+// TestVerifyObjectGUIDResolves: the user.object_guid verify-credentials
+// returns is always an id resolve-groups finds, whichever of objectGUID and
+// entryUUID the entry carries, in whatever order and case the directory
+// returns them.
+func TestVerifyObjectGUIDResolves(t *testing.T) {
+	const upper = "0A0B0C0D-1111-2222-3333-44445555666F"
+	cases := map[string]struct {
+		nonAD bool
+		set   func(*ldaptest.Server)
+		want  string
+	}{
+		"ad objectGUID": {want: adaUUID},
+		"ldap objectGUID and entryUUID": {nonAD: true, want: adaUUID, set: func(s *ldaptest.Server) {
+			s.SetAttr(ldaptest.AdaDN, "entryUUID", upper)
+		}},
+		"ldap upper-case entryUUID only": {nonAD: true, want: strings.ToLower(upper), set: func(s *ldaptest.Server) {
+			s.SetAttr(ldaptest.AdaDN, "objectGUID")
+			s.SetAttr(ldaptest.AdaDN, "entryUUID", upper)
+		}},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			h := newVerifyHarness(t, vhOptions{nonAD: c.nonAD})
+			if c.set != nil {
+				c.set(h.ldap)
+			}
+			// The fixture returns attributes in map order: repeat so that
+			// both orders are seen.
+			for range 20 {
+				status, v := h.call(testclient.Input{Login: "ada", Password: ldaptest.AdaPass})
+				if status != http.StatusOK || v.Result != ResultOK || v.User == nil {
+					t.Fatalf("verify: %d %+v", status, v)
+				}
+				if v.User.ObjectGUID != c.want {
+					t.Fatalf("object_guid = %q, want %q", v.User.ObjectGUID, c.want)
+				}
+				if r, body := h.resolveOK(testclient.ResolveRequest{ObjectGUID: v.User.ObjectGUID}); r.Result != ResultOK {
+					t.Fatalf("resolve(verify's object_guid) = %s", body)
+				}
+			}
+		})
+	}
+}
+
+func TestEntryUUIDChoice(t *testing.T) {
+	guid := ldaptest.GUID(0xa1)
+	const eu = "0A0B0C0D-1111-2222-3333-44445555666F"
+	attr := func(n string, v []byte) ldapconn.Attribute { return ldapconn.Attribute{Name: n, Values: [][]byte{v}} }
+	cases := []struct {
+		name  string
+		kind  string
+		attrs []ldapconn.Attribute
+		want  string
+	}{
+		{"guid first", KindLDAP, []ldapconn.Attribute{attr("objectGUID", guid), attr("entryUUID", []byte(eu))}, adaUUID},
+		{"entryUUID first", KindLDAP, []ldapconn.Attribute{attr("entryUUID", []byte(eu)), attr("objectGUID", guid)}, adaUUID},
+		{"entryUUID lower-cased", KindLDAP, []ldapconn.Attribute{attr("entryUUID", []byte(eu))}, strings.ToLower(eu)},
+		{"unknown kind entryUUID", KindUnknown, []ldapconn.Attribute{attr("entryUUID", []byte(eu))}, strings.ToLower(eu)},
+		{"bad objectGUID falls back", KindLDAP, []ldapconn.Attribute{attr("objectGUID", []byte("short")), attr("entryUUID", []byte(eu))}, strings.ToLower(eu)},
+		{"non-canonical entryUUID", KindLDAP, []ldapconn.Attribute{attr("entryUUID", []byte("{"+eu+"}"))}, ""},
+		{"ad ignores entryUUID", KindActiveDirectory, []ldapconn.Attribute{attr("entryUUID", []byte(eu))}, ""},
+		{"none", KindLDAP, nil, ""},
+	}
+	for _, c := range cases {
+		if got := entryUUID(ldapconn.Entry{DN: "cn=x", Attributes: c.attrs}, c.kind); got != c.want {
+			t.Errorf("%s: %q, want %q", c.name, got, c.want)
+		}
 	}
 }

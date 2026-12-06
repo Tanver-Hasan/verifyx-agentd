@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptrace"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/bridge/ldapconn"
@@ -22,17 +23,20 @@ import (
 // reachability.verbose.json. It names host names and addresses, including
 // the connector network's (the file is "verbose" for that reason).
 type Reach struct {
-	Label  string     `json:"label"`
-	Host   string     `json:"host"`
-	Port   string     `json:"port"`
-	Proxy  string     `json:"proxy,omitempty"` // scheme://host:port when the agent uses one
-	DNS    *DNSResult `json:"dns,omitempty"`
-	TCP    []Connect  `json:"tcp,omitempty"`
-	UDP    string     `json:"udp,omitempty"`
-	TLS    *TLSFacts  `json:"tls,omitempty"`
-	HTTP   *HTTPFacts `json:"http,omitempty"`
-	Path   *PathStats `json:"path,omitempty"`
-	Result string     `json:"result"`
+	Label string     `json:"label"`
+	Host  string     `json:"host"`
+	Port  string     `json:"port"`
+	Proxy string     `json:"proxy,omitempty"` // scheme://host:port when the agent uses one
+	DNS   *DNSResult `json:"dns,omitempty"`
+	TCP   []Connect  `json:"tcp,omitempty"`
+	// Untried counts resolved addresses never attempted (connector network
+	// endpoints only; see endpointLimits).
+	Untried int        `json:"untried,omitempty"`
+	UDP     string     `json:"udp,omitempty"`
+	TLS     *TLSFacts  `json:"tls,omitempty"`
+	HTTP    *HTTPFacts `json:"http,omitempty"`
+	Path    *PathStats `json:"path,omitempty"`
+	Result  string     `json:"result"`
 }
 
 // DNSResult is one name lookup.
@@ -145,6 +149,99 @@ func tlsFromError(f *TLSFacts, err error) {
 	}
 }
 
+// traceRecorder collects one request's httptrace callbacks. The net
+// package's Happy Eyeballs dialer calls ConnectStart and ConnectDone from
+// concurrent dial goroutines, and a losing dial may still report after the
+// request returned, so every field is guarded by mu and each connect is
+// timed from its own address's start.
+type traceRecorder struct {
+	mu        sync.Mutex
+	start     time.Time
+	dnsStart  time.Time
+	tlsStart  time.Time
+	connStart map[string]time.Time
+	dns       *DNSResult
+	tcp       []Connect
+	tls       *TLSFacts
+	firstByte int64
+}
+
+func newTraceRecorder() *traceRecorder {
+	return &traceRecorder{start: time.Now(), connStart: map[string]time.Time{}}
+}
+
+func (t *traceRecorder) trace() *httptrace.ClientTrace {
+	return &httptrace.ClientTrace{
+		DNSStart: func(httptrace.DNSStartInfo) {
+			t.mu.Lock()
+			defer t.mu.Unlock()
+			t.dnsStart = time.Now()
+		},
+		DNSDone: func(i httptrace.DNSDoneInfo) {
+			t.mu.Lock()
+			defer t.mu.Unlock()
+			d := &DNSResult{MS: time.Since(t.dnsStart).Milliseconds()}
+			for _, a := range i.Addrs {
+				d.Addresses = append(d.Addresses, a.IP.String())
+			}
+			if i.Err != nil {
+				d.Error = shortNetError(i.Err)
+			}
+			t.dns = d
+		},
+		ConnectStart: func(_, addr string) {
+			t.mu.Lock()
+			defer t.mu.Unlock()
+			t.connStart[addr] = time.Now()
+		},
+		ConnectDone: func(_, addr string, err error) {
+			t.mu.Lock()
+			defer t.mu.Unlock()
+			c := Connect{Address: addr}
+			if s, ok := t.connStart[addr]; ok {
+				c.MS = time.Since(s).Milliseconds()
+				delete(t.connStart, addr)
+			}
+			if err != nil {
+				c.Error = shortNetError(err)
+			}
+			t.tcp = append(t.tcp, c)
+		},
+		TLSHandshakeStart: func() {
+			t.mu.Lock()
+			defer t.mu.Unlock()
+			t.tlsStart = time.Now()
+		},
+		TLSHandshakeDone: func(cs tls.ConnectionState, err error) {
+			t.mu.Lock()
+			defer t.mu.Unlock()
+			tf := &TLSFacts{MS: time.Since(t.tlsStart).Milliseconds()}
+			if err != nil {
+				tlsFromError(tf, err)
+			} else {
+				tlsFromState(tf, cs)
+			}
+			t.tls = tf
+		},
+		GotFirstResponseByte: func() {
+			t.mu.Lock()
+			defer t.mu.Unlock()
+			t.firstByte = time.Since(t.start).Milliseconds()
+		},
+	}
+}
+
+// copyInto copies what was recorded so far into r and returns the time to
+// the first response byte. The slice is copied, so a late callback cannot
+// change r.
+func (t *traceRecorder) copyInto(r *Reach) int64 {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	r.DNS, r.TLS = t.dns, t.tls
+	r.TCP = append([]Connect(nil), t.tcp...)
+	return t.firstByte
+}
+
 // probeHTTPS makes one unauthenticated GET to target the way the agent's
 // clients do (same proxy rule, verification on) and times each phase.
 func probeHTTPS(ctx context.Context, label, target string, roots *x509.CertPool, jwks bool, now func() time.Time) Reach {
@@ -161,43 +258,15 @@ func probeHTTPS(ctx context.Context, label, target string, roots *x509.CertPool,
 	if p, err := egress.ProxyFor(target); err == nil {
 		r.Proxy = p
 	}
-	var dnsStart, connStart, tlsStart, start time.Time
-	tf := &TLSFacts{}
-	trace := &httptrace.ClientTrace{
-		DNSStart: func(httptrace.DNSStartInfo) { dnsStart = time.Now() },
-		DNSDone: func(i httptrace.DNSDoneInfo) {
-			d := &DNSResult{MS: time.Since(dnsStart).Milliseconds()}
-			for _, a := range i.Addrs {
-				d.Addresses = append(d.Addresses, a.IP.String())
-			}
-			if i.Err != nil {
-				d.Error = shortNetError(i.Err)
-			}
-			r.DNS = d
-		},
-		ConnectStart: func(string, string) { connStart = time.Now() },
-		ConnectDone: func(_, addr string, err error) {
-			c := Connect{Address: addr, MS: time.Since(connStart).Milliseconds()}
-			if err != nil {
-				c.Error = shortNetError(err)
-			}
-			r.TCP = append(r.TCP, c)
-		},
-		TLSHandshakeStart: func() { tlsStart = time.Now() },
-		TLSHandshakeDone: func(cs tls.ConnectionState, err error) {
-			tf.MS = time.Since(tlsStart).Milliseconds()
-			if err != nil {
-				tlsFromError(tf, err)
-			} else {
-				tlsFromState(tf, cs)
-			}
-			r.TLS = tf
-		},
+	rec := newTraceRecorder()
+	res, err := egress.DiagnosticClient(15*time.Second, roots).Do(req.WithContext(httptrace.WithClientTrace(ctx, rec.trace())))
+	// A losing Happy Eyeballs dial can still report after Do returns: take
+	// one copy of what was recorded and never read the recorder again.
+	firstByte := rec.copyInto(&r)
+	tf := r.TLS
+	if tf == nil {
+		tf = &TLSFacts{}
 	}
-	start = time.Now()
-	var firstByte int64
-	trace.GotFirstResponseByte = func() { firstByte = time.Since(start).Milliseconds() }
-	res, err := egress.DiagnosticClient(15*time.Second, roots).Do(req.WithContext(httptrace.WithClientTrace(ctx, trace)))
 	if err != nil {
 		if r.TLS == nil {
 			// A verification error can also surface without the trace
@@ -247,6 +316,9 @@ func shortNetError(err error) string {
 	return egress.ErrorKind(err)
 }
 
+// lookupHost is the resolver (a variable for tests).
+var lookupHost = net.DefaultResolver.LookupHost
+
 // lookup resolves host with timing.
 func lookup(ctx context.Context, host string) *DNSResult {
 	start := time.Now()
@@ -255,7 +327,7 @@ func lookup(ctx context.Context, host string) *DNSResult {
 	}
 	lctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	addrs, err := net.DefaultResolver.LookupHost(lctx, host)
+	addrs, err := lookupHost(lctx, host)
 	d := &DNSResult{MS: time.Since(start).Milliseconds(), Addresses: addrs}
 	if err != nil {
 		d.Error = shortNetError(err)
@@ -276,9 +348,43 @@ func dialTimed(ctx context.Context, network, addr string, timeout time.Duration)
 	return c
 }
 
-// probeEndpoint resolves a connector network endpoint, connects over TCP
-// to its first address and opens a UDP socket to it (UDP delivery cannot
-// be confirmed without the transport; QUIC is checked by the transport).
+// endpointLimits bounds the TCP attempts of one endpoint probe. Every
+// resolved address, up to MaxAddrs, gets an attempt: address i of n left
+// gets min(DialMax, remaining budget / n), but never less than DialFloor,
+// so a hanging first address cannot use up the time of the later ones and
+// the overall budget stretches when needed (to MaxAddrs x DialFloor) rather
+// than skip an address. When every address hangs the probe takes about
+// max(Budget, MaxAddrs x DialFloor). Addresses beyond MaxAddrs are not
+// tried and are reported as such. A variable so tests can shorten it.
+var endpointLimits = struct {
+	Budget, DialMax, DialFloor time.Duration
+	MaxAddrs                   int
+}{Budget: 10 * time.Second, DialMax: 5 * time.Second, DialFloor: time.Second, MaxAddrs: 8}
+
+// dialEndpoint makes one timed TCP attempt (a variable for tests).
+var dialEndpoint = func(ctx context.Context, addr string, timeout time.Duration) Connect {
+	return dialTimed(ctx, "tcp", addr, timeout)
+}
+
+// endpointDialTimeout is the time the next of left addresses gets when
+// remaining of the budget is left.
+func endpointDialTimeout(remaining time.Duration, left int) time.Duration {
+	l := endpointLimits
+	d := l.DialMax
+	if left > 0 {
+		d = min(d, remaining/time.Duration(left))
+	}
+	return max(d, l.DialFloor)
+}
+
+// probeEndpoint resolves a connector network endpoint and connects over TCP
+// to each address it resolves to, in order, until one accepts, the way a
+// dialer given the host name does (timeouts per endpointLimits). Every
+// attempt is recorded; addresses never attempted (beyond MaxAddrs, or when
+// ctx ends) are counted in Untried. The hop is "ok" when one address
+// accepts and "tcp_failed" otherwise. It then opens a UDP socket to the
+// address that answered (or the first one), since UDP delivery cannot be
+// confirmed without the transport; QUIC is checked by the transport.
 func probeEndpoint(ctx context.Context, label, host, port string) Reach {
 	r := Reach{Label: label, Host: host, Port: port}
 	r.DNS = lookup(ctx, host)
@@ -286,20 +392,34 @@ func probeEndpoint(ctx context.Context, label, host, port string) Reach {
 		r.Result = "dns_failed"
 		return r
 	}
-	addr := net.JoinHostPort(r.DNS.Addresses[0], port)
-	c := dialTimed(ctx, "tcp", addr, 5*time.Second)
-	r.TCP = []Connect{c}
-	if conn, err := net.DialTimeout("udp", addr, 3*time.Second); err != nil {
+	addrs := r.DNS.Addresses
+	if len(addrs) > endpointLimits.MaxAddrs {
+		addrs = addrs[:endpointLimits.MaxAddrs]
+	}
+	deadline := time.Now().Add(endpointLimits.Budget)
+	udpAddr := net.JoinHostPort(r.DNS.Addresses[0], port)
+	r.Result = "tcp_failed"
+	for i, a := range addrs {
+		if ctx.Err() != nil {
+			break
+		}
+		addr := net.JoinHostPort(a, port)
+		c := dialEndpoint(ctx, addr, endpointDialTimeout(time.Until(deadline), len(addrs)-i))
+		r.TCP = append(r.TCP, c)
+		if c.Error == "" {
+			udpAddr, r.Result = addr, "ok"
+			break
+		}
+	}
+	if r.Result != "ok" {
+		r.Untried = len(r.DNS.Addresses) - len(r.TCP)
+	}
+	if conn, err := net.DialTimeout("udp", udpAddr, 3*time.Second); err != nil {
 		r.UDP = "socket failed: " + shortNetError(err)
 	} else {
 		_ = conn.Close()
 		r.UDP = "socket ok"
 	}
-	if c.Error != "" {
-		r.Result = "tcp_failed"
-		return r
-	}
-	r.Result = "ok"
 	return r
 }
 

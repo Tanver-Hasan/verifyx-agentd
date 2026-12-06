@@ -15,6 +15,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -345,5 +346,173 @@ func TestArchiveManifestAndOwnerOnlyWrite(t *testing.T) {
 	defer zr.Close()
 	if len(zr.File) != len(entries) {
 		t.Fatalf("%d files", len(zr.File))
+	}
+}
+
+// fakeResolver makes lookup return addrs for every name.
+func fakeResolver(t *testing.T, addrs ...string) {
+	t.Helper()
+	old := lookupHost
+	lookupHost = func(context.Context, string) ([]string, error) { return addrs, nil }
+	t.Cleanup(func() { lookupHost = old })
+}
+
+// A dead first address does not fail the endpoint when a later one accepts,
+// the way a dialer given the host name behaves; every attempt is recorded.
+func TestProbeEndpointTriesEveryAddress(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	_, port, _ := net.SplitHostPort(ln.Addr().String())
+	// Nothing listens on 127.0.0.1:<dead>; take a free port and close it.
+	dl, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = dl.Close()
+
+	// Same port, two addresses: ::1 has no listener on it (ln is IPv4 only).
+	fakeResolver(t, "::1", "127.0.0.1")
+	r := probeEndpoint(context.Background(), "edge-1", "edge.example", port)
+	if r.Result != "ok" || len(r.TCP) != 2 || r.TCP[0].Error == "" || r.TCP[1].Error != "" ||
+		r.TCP[1].Address != ln.Addr().String() {
+		t.Fatalf("reach = %+v", r)
+	}
+	if s := endpointStep(r); s.Status == doctor.StatusFail || !strings.Contains(s.Detail, "after 1 unreachable address") {
+		t.Fatalf("step = %+v", s)
+	}
+
+	// Every address dead: the hop fails and names how many were tried.
+	_, deadPort, _ := net.SplitHostPort(dl.Addr().String())
+	fakeResolver(t, "::1", "127.0.0.1")
+	r = probeEndpoint(context.Background(), "edge-1", "edge.example", deadPort)
+	if r.Result != "tcp_failed" || len(r.TCP) != 2 {
+		t.Fatalf("reach = %+v", r)
+	}
+	if s := endpointStep(r); s.Status != doctor.StatusFail || !strings.Contains(s.Detail, "all 2 addresses") {
+		t.Fatalf("step = %+v", s)
+	}
+}
+
+// Happy Eyeballs calls ConnectStart/ConnectDone from concurrent dial
+// goroutines, and a losing dial may report after the request returned. The
+// recorder must take that without a data race (go test -race) and time each
+// connect from its own address's start.
+func TestTraceRecorderConcurrentConnects(t *testing.T) {
+	rec := newTraceRecorder()
+	tr := rec.trace()
+	const n = 50
+	done := make(chan struct{})
+	for i := range n {
+		go func() {
+			defer func() { done <- struct{}{} }()
+			addr := net.JoinHostPort("192.0.2."+strconv.Itoa(i), "443")
+			tr.ConnectStart("tcp", addr)
+			var err error
+			if i%2 == 0 {
+				err = errors.New("refused")
+			}
+			tr.ConnectDone("tcp", addr, err)
+			tr.GotFirstResponseByte()
+		}()
+	}
+	// The caller copies while dials are still reporting.
+	var r Reach
+	for range n / 2 {
+		rec.copyInto(&r)
+		<-done
+	}
+	for range n - n/2 {
+		<-done
+	}
+	rec.copyInto(&r)
+	if len(r.TCP) != n {
+		t.Fatalf("recorded %d connects, want %d", len(r.TCP), n)
+	}
+	seen := map[string]bool{}
+	for _, c := range r.TCP {
+		seen[c.Address] = true
+	}
+	if len(seen) != n {
+		t.Fatalf("connect records lost or duplicated: %d distinct", len(seen))
+	}
+}
+
+// shortEndpointLimits shrinks endpointLimits and replaces the dialer with
+// dial for one test.
+func shortEndpointLimits(t *testing.T, budget, dialMax, floor time.Duration, maxAddrs int,
+	dial func(ctx context.Context, addr string, timeout time.Duration) Connect) {
+	t.Helper()
+	oldLimits, oldDial := endpointLimits, dialEndpoint
+	endpointLimits.Budget, endpointLimits.DialMax, endpointLimits.DialFloor, endpointLimits.MaxAddrs = budget, dialMax, floor, maxAddrs
+	dialEndpoint = dial
+	t.Cleanup(func() { endpointLimits, dialEndpoint = oldLimits, oldDial })
+}
+
+// Two hanging addresses must not use up the budget before a third one
+// that accepts is tried: each address gets its share of the budget.
+func TestProbeEndpointHangingAddressesDoNotStarveLaterOnes(t *testing.T) {
+	var timeouts []time.Duration
+	shortEndpointLimits(t, 300*time.Millisecond, 200*time.Millisecond, 20*time.Millisecond, 8,
+		func(ctx context.Context, addr string, timeout time.Duration) Connect {
+			timeouts = append(timeouts, timeout)
+			if strings.HasPrefix(addr, "192.0.2.3:") {
+				return Connect{Address: addr, MS: 1}
+			}
+			select { // a blackhole: nothing answers until the timeout
+			case <-time.After(timeout):
+			case <-ctx.Done():
+			}
+			return Connect{Address: addr, MS: timeout.Milliseconds(), Error: "timeout"}
+		})
+	fakeResolver(t, "192.0.2.1", "192.0.2.2", "192.0.2.3")
+	r := probeEndpoint(context.Background(), "edge-1", "edge.example", "7844")
+	if r.Result != "ok" || len(r.TCP) != 3 || r.TCP[2].Error != "" || r.Untried != 0 {
+		t.Fatalf("reach = %+v (timeouts %v)", r, timeouts)
+	}
+	if timeouts[0] > 100*time.Millisecond {
+		t.Fatalf("first address got %v of a 300ms budget shared by 3", timeouts[0])
+	}
+	if s := endpointStep(r); s.Status == doctor.StatusFail || !strings.Contains(s.Detail, "after 2 unreachable address") {
+		t.Fatalf("step = %+v", s)
+	}
+}
+
+// Addresses beyond MaxAddrs are not tried, and the step says so instead of
+// claiming every address failed.
+func TestProbeEndpointReportsUntriedAddresses(t *testing.T) {
+	shortEndpointLimits(t, 300*time.Millisecond, 50*time.Millisecond, 10*time.Millisecond, 2,
+		func(_ context.Context, addr string, _ time.Duration) Connect {
+			return Connect{Address: addr, Error: "connect_failed"}
+		})
+	fakeResolver(t, "192.0.2.1", "192.0.2.2", "192.0.2.3", "192.0.2.4")
+	r := probeEndpoint(context.Background(), "edge-1", "edge.example", "7844")
+	if r.Result != "tcp_failed" || len(r.TCP) != 2 || r.Untried != 2 {
+		t.Fatalf("reach = %+v", r)
+	}
+	s := endpointStep(r)
+	if s.Status != doctor.StatusFail || !strings.Contains(s.Detail, "2 address(es) not tried") ||
+		!strings.Contains(s.Detail, "the 2 address(es) tried") || strings.Contains(s.Detail, "all ") {
+		t.Fatalf("step = %+v", s)
+	}
+}
+
+func TestEndpointDialTimeout(t *testing.T) {
+	shortEndpointLimits(t, 10*time.Second, 5*time.Second, time.Second, 8, nil)
+	for _, tc := range []struct {
+		remaining time.Duration
+		left      int
+		want      time.Duration
+	}{
+		{10 * time.Second, 1, 5 * time.Second},         // capped at DialMax
+		{10 * time.Second, 4, 2500 * time.Millisecond}, // fair share
+		{2 * time.Second, 8, time.Second},              // floor
+		{-time.Second, 3, time.Second},                 // budget spent: still the floor
+	} {
+		if got := endpointDialTimeout(tc.remaining, tc.left); got != tc.want {
+			t.Errorf("endpointDialTimeout(%v, %d) = %v, want %v", tc.remaining, tc.left, got, tc.want)
+		}
 	}
 }

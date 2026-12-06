@@ -3,6 +3,7 @@ package ldapconn
 import (
 	"encoding/hex"
 	"errors"
+	"strings"
 )
 
 // GUIDToUUID converts an Active Directory objectGUID (16 bytes, Microsoft
@@ -46,6 +47,21 @@ func UUIDToGUID(u string) ([]byte, error) {
 		b[8], b[9],
 		b[10], b[11], b[12], b[13], b[14], b[15],
 	}, nil
+}
+
+// CanonicalUUID returns u in the lower-case canonical form when u is a
+// canonical UUID in either case (36 characters, hyphens at 8, 13, 18 and
+// 23, hexadecimal digits elsewhere). Any other form (braces, no hyphens,
+// another length, a "urn:uuid:" prefix) is refused.
+func CanonicalUUID(u string) (string, bool) {
+	if len(u) != 36 {
+		return "", false
+	}
+	l := strings.ToLower(u)
+	if !IsCanonicalUUID(l) {
+		return "", false
+	}
+	return l, true
 }
 
 // IsCanonicalUUID reports whether u is a UUID in the lower-case canonical
