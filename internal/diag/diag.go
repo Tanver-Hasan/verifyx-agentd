@@ -59,8 +59,9 @@ type Options struct {
 	BridgeConfig    string
 	Transport       string
 	TransportSource string
-	// Quick skips the path test; NoDirectory skips every directory test
-	// (and the service account bind).
+	// Quick skips the path test; NoDirectory skips every test that contacts
+	// the directory (and the service account bind); the bridge config,
+	// issuer JWKS and HPKE key checks still run.
 	Quick       bool
 	NoDirectory bool
 	// Duration is the live capture window (DefaultDuration when 0; at most
@@ -259,8 +260,13 @@ func Run(ctx context.Context, opts Options) *Result {
 	if stateDir != "" {
 		d.StateDir, d.StatePath = stateDir, opts.StatePath
 	}
-	if opts.BridgeConfig != "" && !opts.NoDirectory {
-		d.BridgeConfig, d.WithSecrets = opts.BridgeConfig, true
+	if opts.BridgeConfig != "" {
+		// --no-directory keeps the config, issuer and HPKE key checks; it
+		// skips only what contacts the directory, so the bind password is
+		// not needed (the key file is then stat-ed, not read).
+		d.BridgeConfig = opts.BridgeConfig
+		d.WithSecrets = !opts.NoDirectory
+		d.SkipDirectory = opts.NoDirectory
 	}
 	d.OnReport = add
 	reports := doctor.Run(ctx, d)
@@ -404,6 +410,11 @@ func Run(ctx context.Context, opts Options) *Result {
 var diagFileOrder = []string{"system.json", "time.json", "network.json", "reachability.verbose.json",
 	"service.json", "agent/routes.json", "agent/health-report.json", "agent/live-capture.json"}
 
+// endpointStep turns an endpoint probe into a step. A hop where no address
+// accepted is a failure; when some resolved addresses were not tried (more
+// than endpointLimits.MaxAddrs, or the run was interrupted) it still fails,
+// since the transport's reach is not shown, but the text says how many were
+// tried and how many were not, never that every address failed.
 func endpointStep(r Reach) doctor.Report {
 	name := "reach:" + r.Label
 	switch r.Result {
@@ -412,12 +423,29 @@ func endpointStep(r Reach) doctor.Report {
 			Detail: r.Host + ": DNS " + r.DNS.Error, Summary: "DNS " + r.DNS.Error,
 			Hint: "let this host resolve the connector network endpoints (README, Network requirements)"}
 	case "tcp_failed":
+		why := "not attempted"
+		if len(r.TCP) > 0 {
+			why = r.TCP[len(r.TCP)-1].Error
+		}
+		switch {
+		case r.Untried > 0 && len(r.TCP) > 0:
+			why = fmt.Sprintf("failed on the %d address(es) tried (last: %s); %d address(es) not tried", len(r.TCP), why, r.Untried)
+		case r.Untried > 0:
+			why = fmt.Sprintf("%d address(es) not tried", r.Untried)
+		case len(r.TCP) > 1:
+			why = fmt.Sprintf("failed on all %d addresses (last: %s)", len(r.TCP), why)
+		}
 		return doctor.Report{Name: name, Status: doctor.StatusFail,
-			Detail:  fmt.Sprintf("%s: DNS %d ms, TCP %s %s", r.Host, r.DNS.MS, r.Port, r.TCP[0].Error),
-			Summary: fmt.Sprintf("DNS %d ms, TCP %s %s", r.DNS.MS, r.Port, r.TCP[0].Error),
+			Detail:  fmt.Sprintf("%s: DNS %d ms, TCP %s %s", r.Host, r.DNS.MS, r.Port, why),
+			Summary: fmt.Sprintf("DNS %d ms, TCP %s %s", r.DNS.MS, r.Port, why),
 			Hint:    "allow outbound TCP and UDP 7844 to the connector network endpoints"}
 	}
-	s := fmt.Sprintf("DNS %d ms, TCP %s %d ms, UDP %s", r.DNS.MS, r.Port, r.TCP[0].MS, r.UDP)
+	ok := r.TCP[len(r.TCP)-1]
+	s := fmt.Sprintf("DNS %d ms, TCP %s %d ms", r.DNS.MS, r.Port, ok.MS)
+	if n := len(r.TCP) - 1; n > 0 {
+		s += fmt.Sprintf(" (after %d unreachable address(es))", n)
+	}
+	s += ", UDP " + r.UDP
 	return doctor.Report{Name: name, Detail: r.Host + ": " + s, Summary: s}
 }
 

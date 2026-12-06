@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"syscall"
 )
 
 // createOwnerOnly creates path (which must not exist) for writing with mode
@@ -36,4 +37,15 @@ func inspect(path string) (Access, error) {
 		acc.Others = append(acc.Others, "every other user")
 	}
 	return acc, nil
+}
+
+// placeNoReplace links tmp at path, failing with fs.ErrExist when path
+// exists (link(2) never replaces its target).
+func placeNoReplace(tmp, path string) error {
+	err := os.Link(tmp, path)
+	var le *os.LinkError
+	if errors.As(err, &le) && (errors.Is(le.Err, syscall.EPERM) || errors.Is(le.Err, syscall.ENOTSUP) || errors.Is(le.Err, syscall.EOPNOTSUPP)) {
+		return errNoHardLinks
+	}
+	return err
 }

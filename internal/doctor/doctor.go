@@ -135,6 +135,10 @@ type Options struct {
 	// base-DN read). The support bundle runs without it, so the password is
 	// never read; those checks are then skipped.
 	WithSecrets bool
+	// SkipDirectory skips the checks that contact the directory (TCP, TLS,
+	// bind, base DN, lockout policy) and reports nothing for them; the
+	// bridge config, its issuer's JWKS and the HPKE key are still checked.
+	SkipDirectory bool
 	// StateDir is the agent's state directory, where the bridge's HPKE key
 	// lives; "" skips the key check. Without WithSecrets the key file is
 	// only stat-ed, never read.
@@ -592,6 +596,9 @@ func bridgeChecks(ctx context.Context, opts Options) []Report {
 		return Report{Name: nameJWKS, Status: StatusOK, Detail: fmt.Sprintf("%d ES256 key(s) from %s", n, host)}
 	}))
 
+	if opts.SkipDirectory {
+		return reports
+	}
 	dc := cfg.DirectoryConfig(slog.New(slog.DiscardHandler))
 	tcp := timed(func() Report {
 		d := net.Dialer{Timeout: dc.DialTimeout}

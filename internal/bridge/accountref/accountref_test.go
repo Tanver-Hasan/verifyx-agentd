@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -154,5 +155,48 @@ func TestMalformedFilesRefused(t *testing.T) {
 	k, err := Load(p)
 	if err != nil || k.Ref("a1a1a1a1-a1a1-a1a1-a1a1-a1a1a1a1a1a1") != workedVectorRef {
 		t.Fatalf("vector file: %v", err)
+	}
+}
+
+// TestLoadOrCreateConcurrentFirstStarts: starts racing on a missing key file
+// all end up with the key the file holds, so references do not change on
+// the next start.
+func TestLoadOrCreateConcurrentFirstStarts(t *testing.T) {
+	const id = "a1a1a1a1-a1a1-a1a1-a1a1-a1a1a1a1a1a1"
+	for round := range 20 {
+		path := filepath.Join(t.TempDir(), FileName)
+		const n = 8
+		refs := make([]string, n)
+		errs := make([]error, n)
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for i := range n {
+			wg.Go(func() {
+				<-start
+				k, err := LoadOrCreate(path)
+				errs[i] = err
+				if err == nil {
+					refs[i] = k.Ref(id)
+				}
+			})
+		}
+		close(start)
+		wg.Wait()
+		stored, err := Load(path)
+		if err != nil {
+			t.Fatalf("round %d: load: %v", round, err)
+		}
+		for i := range n {
+			if errs[i] != nil {
+				t.Fatalf("round %d: start %d: %v", round, i, errs[i])
+			}
+			if refs[i] != stored.Ref(id) {
+				t.Fatalf("round %d: start %d kept a key the file does not hold", round, i)
+			}
+		}
+		entries, _ := os.ReadDir(filepath.Dir(path))
+		if len(entries) != 1 {
+			t.Fatalf("round %d: files left: %v", round, entries)
+		}
 	}
 }

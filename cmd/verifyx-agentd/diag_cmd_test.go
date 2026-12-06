@@ -347,6 +347,18 @@ func TestDiagJSONQuickAndNoDirectory(t *testing.T) {
 	if _, ok := names["ldap_bind"]; ok {
 		t.Fatal("--no-directory still bound to the directory")
 	}
+	// --no-directory skips only what contacts the directory: the bridge
+	// config, the issuer and its keys, and the HPKE key are still checked.
+	for _, n := range []string{"bridge_config", "proxy:jwks", "bridge_jwks", "bridge_hpke_key", "reach:issuer"} {
+		if st, ok := names[n]; !ok || st == doctor.StatusSkipped || st == doctor.StatusFail {
+			t.Errorf("--no-directory: %s = %q (present %v)", n, st, ok)
+		}
+	}
+	for _, n := range []string{"ldap_tcp", "ldap_tls", "ldap_base_dn", "ldap_lockout_policy"} {
+		if _, ok := names[n]; ok {
+			t.Errorf("--no-directory ran %s", n)
+		}
+	}
 	for n := range names {
 		if strings.HasPrefix(n, "path:") {
 			t.Fatalf("--quick ran %s", n)

@@ -129,7 +129,9 @@ func Canonical(s string) string {
 }
 
 // LoadOrCreate loads the key file at path, creating a new random key when
-// it does not exist.
+// it does not exist. The file is created exclusively (localfile.CreateOwnerOnly):
+// when another start creates it first, that key is loaded and used, so
+// concurrent first starts end up with the one key the file holds.
 func LoadOrCreate(path string) (*Key, error) {
 	k, err := Load(path)
 	if !errors.Is(err, ErrNoKey) {
@@ -145,7 +147,10 @@ func LoadOrCreate(path string) (*Key, error) {
 		return nil, err
 	}
 	defer clear(data)
-	if err := localfile.WriteOwnerOnly(path, data); err != nil {
+	switch err := localfile.CreateOwnerOnly(path, data); {
+	case errors.Is(err, fs.ErrExist):
+		return Load(path)
+	case err != nil:
 		return nil, err
 	}
 	return New(raw[:])
