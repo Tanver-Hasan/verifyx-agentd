@@ -221,7 +221,16 @@ type Result struct {
 	// absent from an older bridge.
 	GroupsMechanism   string `json:"groups_mechanism"`
 	RetryAfterSeconds int    `json:"retry_after_seconds"`
-	Directory         struct {
+	// AccountRef is the opaque per-account reference (package accountref)
+	// on a failed check of a found account: invalid_credentials,
+	// account_disabled, account_locked, password_expired,
+	// must_change_password, account_expired, logon_not_permitted and
+	// throttled. Absent on ok, not_found, ambiguous and
+	// directory_unavailable, when the account's id is unreadable, and from
+	// an older bridge. Count failures per AccountRef when present, otherwise
+	// per typed login.
+	AccountRef string `json:"account_ref"`
+	Directory  struct {
 		Kind string `json:"kind"`
 	} `json:"directory"`
 }

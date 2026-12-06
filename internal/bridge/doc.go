@@ -82,12 +82,41 @@
 //	  "groups_truncated": true,          // only when nested_group_limit was reached
 //	  "groups_fallback": "direct",       // only when "nested" was asked of a non-AD directory
 //	  "retry_after_seconds": 900,        // only for "throttled"
+//	  "account_ref": "<base64url>",      // optional: found account, failed check (below)
 //	  "directory": {"kind": "active_directory" | "ldap" | "unknown"}
 //	}
 //
 // primary, guid_unavailable and groups_mechanism are additive and optional:
 // an older bridge omits them, and a reader must treat them as absent
 // (false, unknown) then.
+//
+// account_ref (additive, optional; an older bridge omits it) is an opaque
+// per-account reference so the Worker can count failures per account
+// rather than per typed spelling: the UPN, sAMAccountName and mail of one
+// account give one reference, two accounts give two. It is present when the
+// bridge found exactly one entry and the check did not succeed:
+// invalid_credentials, account_disabled, account_locked, password_expired,
+// must_change_password, account_expired, logon_not_permitted, and throttled
+// (the throttle answers after the user lookup, so the account is resolved
+// then too). It is never present on ok (the Worker has user.object_guid),
+// not_found (including AD sub-code 525 after the lookup), ambiguous or
+// directory_unavailable, and it is omitted when the account's immutable id
+// cannot be read or the directory kind is unknown.
+//
+//	account_ref = base64url_nopad(HMAC-SHA256(key,
+//	                "verifyx-agentd account_ref v1" || 0x00 || id))
+//
+// id is objectGUID as a lower-case UUID on Active Directory and entryUUID
+// (lower-cased; it must be a UUID) on any other directory. key is 32 random
+// bytes generated on first use in bridge-account-ref.key beside the state
+// file (owner-only, refused when too open, never logged, never in the
+// support bundle). The reference is stable across restarts and changes only
+// if that file is deleted; it means nothing without the key and differs
+// between agents. Worked vector (package accountref, TestWorkedVector): key
+// 000102...1e1f (the bytes 0x00 to 0x1f), id
+// "a1a1a1a1-a1a1-a1a1-a1a1-a1a1a1a1a1a1" give
+// "Ba2bK7s6zE_SmmQTUMlrSLtRZatMscwsmuO8do0VSfY". The local "directory
+// verify" command has no key and never shows it.
 //
 // attributes use the /v1/search form ({"values": [...], "encoding":
 // "base64"?, "uuid": "..."?}). object_guid (the user's, and each group's)

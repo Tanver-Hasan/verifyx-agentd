@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/bridge"
+	"github.com/Tanver-Hasan/verifyx-agentd/internal/bridge/accountref"
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/bridge/credkey"
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/bridge/ldapconn"
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/bridge/reqauth"
@@ -145,8 +146,8 @@ type Options struct {
 	// StatePath is the state file ("" means state.json in StateDir). With
 	// StateDir it selects the file-access checks, which read metadata only
 	// and never a file's content: the state file, bridge-hpke.key,
-	// status.token and console.token, and, with a bridge config, the bind
-	// password file.
+	// bridge-account-ref.key, status.token and console.token, and, with a
+	// bridge config, the bind password file.
 	StatePath string
 	// SkipEgress skips the transport and port-7844 checks (tests).
 	SkipEgress bool
@@ -195,7 +196,7 @@ func Run(ctx context.Context, opts Options) []Report {
 		if statePath == "" {
 			statePath = filepath.Join(opts.StateDir, "state.json")
 		}
-		for _, p := range []string{statePath, filepath.Join(opts.StateDir, credkey.FileName),
+		for _, p := range []string{statePath, filepath.Join(opts.StateDir, credkey.FileName), filepath.Join(opts.StateDir, accountref.FileName),
 			filepath.Join(opts.StateDir, statusapi.TokenFileName), filepath.Join(opts.StateDir, consoleTokenFileName)} {
 			if r, ok := fileAccessReport(filepath.Base(p), p); ok {
 				add(r)

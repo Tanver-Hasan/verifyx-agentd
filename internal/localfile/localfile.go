@@ -1,6 +1,6 @@
 // Package localfile writes and checks the agent's local secret files
-// (state.json, bridge-hpke.key, status.token, console.token) the same way
-// everywhere: owner-only and atomic.
+// (state.json, bridge-hpke.key, bridge-account-ref.key, status.token,
+// console.token) the same way everywhere: owner-only and atomic.
 //
 // On Unix "owner-only" is mode 0600. On Windows it is a protected DACL
 // (nothing inherited from the folder) that grants full control to SYSTEM,
@@ -12,6 +12,8 @@
 package localfile
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -44,6 +46,74 @@ func WriteOwnerOnly(path string, data []byte) error {
 	if err := os.Rename(tmp, path); err != nil {
 		_ = os.Remove(tmp)
 		return fmt.Errorf("%s: %w", filepath.Base(path), err)
+	}
+	return nil
+}
+
+// CreateOwnerOnly writes data to path only if path does not exist yet, and
+// returns an error wrapping fs.ErrExist (leaving path untouched) if it does.
+// Like WriteOwnerOnly the content is written to an owner-only temporary file
+// first (a name of its own, so concurrent callers never share one), which
+// is then put in place without replacing anything: a hard link on Unix,
+// MoveFileW (no MOVEFILE_REPLACE_EXISTING) on Windows. Of two concurrent
+// callers exactly one succeeds, and a reader never sees a partly written
+// file. Where the file system has no hard links the file is created
+// directly with O_EXCL, which is still exclusive but can be read while it
+// is being written.
+func CreateOwnerOnly(path string, data []byte) error {
+	base := filepath.Base(path)
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return fmt.Errorf("%s: %w", base, err)
+	}
+	var suffix [8]byte
+	if _, err := rand.Read(suffix[:]); err != nil {
+		return fmt.Errorf("%s: %w", base, err)
+	}
+	tmp := path + ".tmp-" + hex.EncodeToString(suffix[:])
+	f, err := createOwnerOnly(tmp)
+	if err != nil {
+		return fmt.Errorf("%s: %w", base, err)
+	}
+	_, werr := f.Write(data)
+	cerr := f.Close()
+	if werr != nil || cerr != nil {
+		_ = os.Remove(tmp)
+		return errors.New(base + ": write failed")
+	}
+	err = placeNoReplace(tmp, path)
+	_ = os.Remove(tmp)
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, fs.ErrExist):
+		return fmt.Errorf("%s: %w", base, fs.ErrExist)
+	case errors.Is(err, errNoHardLinks):
+		return createDirect(path, data)
+	default:
+		return fmt.Errorf("%s: %w", base, err)
+	}
+}
+
+// errNoHardLinks is returned by placeNoReplace when the file system cannot
+// link (Unix only).
+var errNoHardLinks = errors.New("hard links not supported")
+
+// createDirect is CreateOwnerOnly's fallback: an exclusive create of path
+// itself; a failed write removes it.
+func createDirect(path string, data []byte) error {
+	base := filepath.Base(path)
+	f, err := createOwnerOnly(path)
+	if err != nil {
+		if errors.Is(err, fs.ErrExist) {
+			return fmt.Errorf("%s: %w", base, fs.ErrExist)
+		}
+		return fmt.Errorf("%s: %w", base, err)
+	}
+	_, werr := f.Write(data)
+	cerr := f.Close()
+	if werr != nil || cerr != nil {
+		_ = os.Remove(path)
+		return errors.New(base + ": write failed")
 	}
 	return nil
 }
