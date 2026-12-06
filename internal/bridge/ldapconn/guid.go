@@ -24,3 +24,49 @@ func GUIDToUUID(b []byte) (string, error) {
 	h := hex.EncodeToString(ordered)
 	return h[0:8] + "-" + h[8:12] + "-" + h[12:16] + "-" + h[16:20] + "-" + h[20:32], nil
 }
+
+// UUIDToGUID is the inverse of GUIDToUUID: it converts a UUID in the
+// lower-case canonical form (8-4-4-4-12 hexadecimal digits) to the 16
+// objectGUID bytes as Active Directory stores them, so
+// "00112233-4455-6677-8899-aabbccddeeff" becomes 33 22 11 00 55 44 77 66
+// 88 99 aa bb cc dd ee ff. Any other form, including upper-case digits, is
+// an error.
+func UUIDToGUID(u string) ([]byte, error) {
+	if !IsCanonicalUUID(u) {
+		return nil, errors.New("not a lower-case canonical UUID")
+	}
+	b, err := hex.DecodeString(u[0:8] + u[9:13] + u[14:18] + u[19:23] + u[24:36])
+	if err != nil || len(b) != 16 {
+		return nil, errors.New("not a lower-case canonical UUID")
+	}
+	return []byte{
+		b[3], b[2], b[1], b[0],
+		b[5], b[4],
+		b[7], b[6],
+		b[8], b[9],
+		b[10], b[11], b[12], b[13], b[14], b[15],
+	}, nil
+}
+
+// IsCanonicalUUID reports whether u is a UUID in the lower-case canonical
+// form: 36 characters, hyphens at 8, 13, 18 and 23, lower-case hexadecimal
+// digits elsewhere.
+func IsCanonicalUUID(u string) bool {
+	if len(u) != 36 {
+		return false
+	}
+	for i := 0; i < len(u); i++ {
+		c := u[i]
+		switch i {
+		case 8, 13, 18, 23:
+			if c != '-' {
+				return false
+			}
+		default:
+			if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+				return false
+			}
+		}
+	}
+	return true
+}

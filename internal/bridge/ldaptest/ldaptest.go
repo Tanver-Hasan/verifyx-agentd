@@ -11,6 +11,7 @@
 package ldaptest
 
 import (
+	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -25,6 +26,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	ber "github.com/go-asn1-ber/asn1-ber"
 	"github.com/go-ldap/ldap/v3"
@@ -530,7 +532,7 @@ func (s *Server) match(f *ber.Packet, e *Entry, all []*Entry) bool {
 		name := ber.DecodeString(f.Children[0].Data.Bytes())
 		want := f.Children[1].Data.Bytes()
 		for _, v := range e.values(name) {
-			if strings.EqualFold(string(v), string(want)) {
+			if valueEqual(v, want) {
 				return true
 			}
 		}
@@ -707,4 +709,15 @@ func ppolicyControl(errCode int) *ber.Packet {
 	ctrls := ber.Encode(ber.ClassContext, ber.TypeConstructed, 0, nil, "Controls")
 	ctrls.AppendChild(ctrl)
 	return ctrls
+}
+
+// valueEqual compares an attribute value with an equality assertion: case
+// insensitively for text, byte for byte when either is not UTF-8 (binary
+// values such as objectGUID, whose bytes strings.EqualFold would all read
+// as U+FFFD and so match each other).
+func valueEqual(v, want []byte) bool {
+	if !utf8.Valid(v) || !utf8.Valid(want) {
+		return bytes.Equal(v, want)
+	}
+	return strings.EqualFold(string(v), string(want))
 }

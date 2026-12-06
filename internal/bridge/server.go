@@ -23,6 +23,7 @@ const (
 	routeHealth      = "/v1/health"
 	routeSearch      = "/v1/search"
 	routeVerify      = "/v1/verify-credentials"
+	routeResolve     = "/v1/resolve-groups"
 	maxResponseBytes = 4 << 20
 	shutdownTimeout  = 10 * time.Second
 )
@@ -278,6 +279,8 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		handler = s.handleSearch
 	case r.Method == http.MethodPost && r.URL.Path == routeVerify:
 		handler = s.handleVerify
+	case r.Method == http.MethodPost && r.URL.Path == routeResolve:
+		handler = s.handleResolveGroups
 	}
 	if handler == nil {
 		writeError(rec, http.StatusNotFound, "not_found", reqID)
