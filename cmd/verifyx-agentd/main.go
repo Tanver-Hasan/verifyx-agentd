@@ -649,6 +649,7 @@ func syncRoutes(ctx context.Context, store *allowlist.Store, state *config.State
 	}
 	reg.RouteSync(allowlist.ErrorKind(err))
 	reportRouteState(reg, store)
+	logRoutePersistFailures(state.ConnectorID, err)
 	if err != nil {
 		slog.Warn("route allow-list sync failed", "event", "agentd_routes_sync_failed",
 			"connector_id", state.ConnectorID, "routes", store.Count(),
@@ -797,5 +798,22 @@ func reportPreviousAgent(ctx context.Context, stateDir string) {
 	case statusapi.PreviousUnclean:
 		slog.Warn("the previous agent was stopped without a clean shutdown; its connector transport is stopped by the OS on Linux and Windows, but may still be running elsewhere",
 			"event", "agentd_previous_agent_unclean", "state", statusapi.PreviousUnclean)
+	}
+}
+
+// logRoutePersistFailures logs each write that failed while the route list
+// was emptied to fail closed (the step only; the running agent already
+// denies every route).
+func logRoutePersistFailures(connectorID string, err error) {
+	var joined interface{ Unwrap() []error }
+	if !errors.As(err, &joined) {
+		return
+	}
+	for _, e := range joined.Unwrap() {
+		var pe *allowlist.PersistError
+		if errors.As(e, &pe) {
+			slog.Error("route allow-list fail-closed state could not be fully persisted",
+				"event", "agentd_routes_persist_failed", "connector_id", connectorID, "step", pe.Step)
+		}
 	}
 }

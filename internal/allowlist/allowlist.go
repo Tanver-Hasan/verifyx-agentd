@@ -72,6 +72,9 @@ type Store struct {
 	// what it derives from one View.
 	version uint64
 	now     func() time.Time
+	// writeMarker writes the fail-closed marker (writeFailClosed; replaced
+	// in tests to make it fail).
+	writeMarker func(reason string) error
 }
 
 // View is the list in force at one moment, for enforcement.
@@ -172,7 +175,9 @@ func ErrorKind(err error) string {
 
 // NewStore returns a store backed by the given JSON file (may not exist yet).
 func NewStore(path string) *Store {
-	return &Store{routes: map[string]Route{}, path: path, now: time.Now}
+	s := &Store{routes: map[string]Route{}, path: path, now: time.Now}
+	s.writeMarker = s.writeFailClosed
+	return s
 }
 
 // Get returns the route declaration for routeName, or false when undeclared.
@@ -205,7 +210,9 @@ func (s *Store) Count() int {
 // empty (nothing synced yet). A file that cannot be read, parsed, or validated
 // empties the store and returns an error: an unusable allow-list denies every
 // route rather than allowing any. The list's SyncedAt is the file's
-// modification time (zero when that is more than a minute in the future).
+// modification time; it is zero when that is more than a minute in the
+// future, and for an empty list, which allows nothing and is not taken as
+// a confirmation (denyAll leaves one when the marker cannot be written).
 //
 // When the list was last emptied to fail closed (a revocation or an invalid
 // document; the marker file FailClosedPath), Load restores that state: no
@@ -248,6 +255,12 @@ func (s *Store) Load() error {
 	next, err := index(routes)
 	if err != nil {
 		return fail(err)
+	}
+	if len(next) == 0 {
+		// An empty list is not a confirmation: it is also what denyAll
+		// leaves when the marker could not be written. It allows nothing
+		// either way; only its age is unknown.
+		synced = time.Time{}
 	}
 	s.replace(next, "", synced)
 	return nil
@@ -315,14 +328,38 @@ var fetchClient = egress.Client(15 * time.Second)
 // cause. The marker is written before the routes file is emptied.
 func (s *Store) denyAll(reason string, cause error) error {
 	s.replace(map[string]Route{}, reason, time.Time{})
-	if err := s.writeFailClosed(reason); err != nil {
-		return errors.Join(cause, err)
+	errs := []error{cause}
+	if err := s.writeMarker(reason); err != nil {
+		errs = append(errs, &PersistError{Step: PersistStepMarker, Err: err})
 	}
+	// The routes file is emptied whether or not the marker was written: a
+	// revoked list never stays on disk. Without the marker, Load reads the
+	// empty list as unconfirmed, so a restart still allows nothing.
 	if err := s.persist(); err != nil {
-		return errors.Join(cause, err)
+		errs = append(errs, &PersistError{Step: PersistStepRoutes, Err: err})
+		if err := os.Remove(s.path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			errs = append(errs, &PersistError{Step: PersistStepRemove, Err: err})
+		}
 	}
-	return cause
+	return errors.Join(errs...)
 }
+
+// PersistError is a failure to record a fail-closed list on disk (joined
+// to the error denyAll returns). Step says which write failed.
+type PersistError struct {
+	Step string
+	Err  error
+}
+
+func (e *PersistError) Error() string { return "routes persist (" + e.Step + "): " + e.Err.Error() }
+func (e *PersistError) Unwrap() error { return e.Err }
+
+// PersistError steps.
+const (
+	PersistStepMarker = "fail_closed_marker"
+	PersistStepRoutes = "routes_file"
+	PersistStepRemove = "routes_file_remove"
+)
 
 func (s *Store) replace(next map[string]Route, failClosed string, syncedAt time.Time) {
 	s.mu.Lock()
@@ -426,9 +463,14 @@ func (s *Store) writeFailClosed(reason string) error {
 	marker := FailClosedPath(s.path)
 	tmp := marker + ".tmp"
 	if err := os.WriteFile(tmp, []byte(reason), 0o600); err != nil {
+		_ = os.Remove(tmp)
 		return err
 	}
-	return os.Rename(tmp, marker)
+	if err := os.Rename(tmp, marker); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
 func (s *Store) clearFailClosed() error {

@@ -1,9 +1,11 @@
 package allowlist
 
 import (
+	"errors"
 	"net"
 	"net/http"
 	"os"
+	"strings"
 	"testing"
 )
 
@@ -188,6 +190,79 @@ func TestUnknownFailClosedMarkerIsLoadFailed(t *testing.T) {
 	restarted := NewStore(path)
 	_ = restarted.Load()
 	if v := restarted.Current(); len(v.Routes) != 0 || v.FailClosedReason != FailClosedLoadFailed || !v.SyncedAt.IsZero() {
+		t.Fatalf("after restart = %+v", v)
+	}
+}
+
+// TestRevocationWithoutMarkerStillEmptiesTheFile: when the fail-closed
+// marker cannot be written, the routes file is still emptied, so a restart
+// with no marker allows nothing and does not count the list as confirmed.
+func TestRevocationWithoutMarkerStillEmptiesTheFile(t *testing.T) {
+	s, srv, status, _, path := newFixture(t, routesMixed)
+	if err := fetch(s, srv); err != nil {
+		t.Fatal(err)
+	}
+	s.writeMarker = func(string) error { return errors.New("disk full") }
+	status.Store(http.StatusUnauthorized)
+	err := fetch(s, srv)
+	var pe *PersistError
+	if !errors.As(err, &pe) || pe.Step != PersistStepMarker || ErrorKind(err) != "http_401" {
+		t.Fatalf("err = %v", err)
+	}
+	if _, err := os.Stat(FailClosedPath(path)); !os.IsNotExist(err) {
+		t.Fatalf("marker: %v", err)
+	}
+	restarted := NewStore(path)
+	if err := restarted.Load(); err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if v := restarted.Current(); len(v.Routes) != 0 || !v.SyncedAt.IsZero() {
+		t.Fatalf("after restart = %+v", v)
+	}
+}
+
+// TestRevocationWithUnwritableMarkerPath: the marker path is a directory,
+// so the marker rename fails; a restart still allows nothing and nothing
+// is left behind but the directory.
+func TestRevocationWithUnwritableMarkerPath(t *testing.T) {
+	s, srv, status, _, path := newFixture(t, routesMixed)
+	if err := fetch(s, srv); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(FailClosedPath(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	status.Store(http.StatusForbidden)
+	var pe *PersistError
+	if err := fetch(s, srv); !errors.As(err, &pe) || pe.Step != PersistStepMarker {
+		t.Fatalf("err = %v", err)
+	}
+	if _, err := os.Stat(FailClosedPath(path) + ".tmp"); !os.IsNotExist(err) {
+		t.Fatalf("temporary marker left: %v", err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil || strings.TrimSpace(string(raw)) != "{}" {
+		t.Fatalf("routes file = %q %v", raw, err)
+	}
+	restarted := NewStore(path)
+	_ = restarted.Load()
+	if v := restarted.Current(); len(v.Routes) != 0 || !v.SyncedAt.IsZero() {
+		t.Fatalf("after restart = %+v", v)
+	}
+}
+
+// TestEmptyListIsNotAConfirmation: a persisted empty list loads with no
+// sync time.
+func TestEmptyListIsNotAConfirmation(t *testing.T) {
+	s, srv, _, _, path := newFixture(t, `[]`)
+	if err := fetch(s, srv); err != nil {
+		t.Fatal(err)
+	}
+	restarted := NewStore(path)
+	if err := restarted.Load(); err != nil {
+		t.Fatal(err)
+	}
+	if v := restarted.Current(); len(v.Routes) != 0 || !v.SyncedAt.IsZero() || v.FailClosedReason != "" {
 		t.Fatalf("after restart = %+v", v)
 	}
 }
