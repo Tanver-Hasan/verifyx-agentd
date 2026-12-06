@@ -292,3 +292,21 @@ func inspect(path string) (Access, error) {
 	acc.Fix = fix
 	return acc, nil
 }
+
+// placeNoReplace moves tmp to path with MoveFileW, which fails with
+// ERROR_ALREADY_EXISTS (fs.ErrExist) when path exists. The security
+// descriptor moves with the file, as for the rename in WriteOwnerOnly.
+func placeNoReplace(tmp, path string) error {
+	from, err := syscall.UTF16PtrFromString(tmp)
+	if err != nil {
+		return err
+	}
+	to, err := syscall.UTF16PtrFromString(path)
+	if err != nil {
+		return err
+	}
+	if err := syscall.MoveFile(from, to); err != nil {
+		return &os.LinkError{Op: "move", Old: tmp, New: path, Err: err}
+	}
+	return nil
+}
