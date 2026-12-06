@@ -17,6 +17,7 @@ import (
 
 	"github.com/go-ldap/ldap/v3"
 
+	"github.com/Tanver-Hasan/verifyx-agentd/internal/bridge/accountref"
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/bridge/ldapconn"
 )
 
@@ -142,6 +143,23 @@ type VerifyResult struct {
 	// local operator (the credential-check log event's "reason" and
 	// "directory verify"); it is not part of the HTTP response.
 	Cause string
+	// AccountRef is the opaque account reference (package accountref) on
+	// the results in accountRefResults, when the bridge has an account
+	// reference key and the account's immutable id was readable; ""
+	// otherwise. Never logged.
+	AccountRef string
+}
+
+// accountRefResults are the results that carry account_ref: the account
+// was found (resolved to exactly one entry) and the check did not succeed.
+// throttled is among them because the throttle answers after the lookup.
+// Never ok (the Worker has the user's object_guid then), not_found
+// (including AD sub-code 525 after the lookup), ambiguous or
+// directory_unavailable.
+var accountRefResults = map[string]bool{
+	ResultInvalidCredentials: true, ResultAccountDisabled: true, ResultAccountLocked: true,
+	ResultPasswordExpired: true, ResultMustChangePassword: true, ResultAccountExpired: true,
+	ResultLogonNotPermitted: true, ResultThrottled: true,
 }
 
 // Causes of logon_not_permitted on Active Directory (VerifyResult.Cause).
@@ -352,7 +370,7 @@ func (s *Server) verify(ctx context.Context, n normalizedVerify, password []byte
 	}
 
 	found, err := s.findUser(ctx, sess, n, res.DirectoryKind)
-	dn, psoDN := found.dn, found.psoDN
+	dn, psoDN, acctID := found.dn, found.psoDN, found.acctID
 	switch {
 	case errors.Is(err, errUserNotFound):
 		s.equalise(ctx)
@@ -365,6 +383,11 @@ func (s *Server) verify(ctx context.Context, n normalizedVerify, password []byte
 		return res
 	}
 	res.UserFound = true
+	defer func() {
+		if s.refs != nil && acctID != "" && accountRefResults[res.Result] {
+			res.AccountRef = s.refs.Ref(acctID)
+		}
+	}()
 
 	// A smart-card-only Active Directory account has a random password, so
 	// a password can never sign it in: answer without binding as the user
@@ -444,10 +467,11 @@ func (s *Server) userSearchFilter(n normalizedVerify) (string, error) {
 	return b.String(), nil
 }
 
-// findUser returns the DN of the one user whose login attributes match
-// and, on Active Directory, the DN of the fine-grained password policy that
+// findUser returns the DN of the one user whose login attributes match,
+// on Active Directory the DN of the fine-grained password policy that
 // applies to the user (msDS-ResultantPSO, "" when none applies or the
-// service account cannot read it). Any of the login attributes may match;
+// service account cannot read it), and the user's canonical immutable id
+// for account_ref ("" when unreadable; see accountID). Any of the login attributes may match;
 // two or more distinct entries are ambiguous and the bridge never binds to
 // the first of several.
 //
@@ -462,8 +486,11 @@ func (s *Server) findUser(ctx context.Context, sess ldapconn.Session, n normaliz
 		return foundUser{}, errUserNotFound
 	}
 	attrs := []string{"1.1"}
-	if kind == KindActiveDirectory {
-		attrs = []string{"msDS-ResultantPSO", "userAccountControl"}
+	switch kind {
+	case KindActiveDirectory:
+		attrs = []string{"msDS-ResultantPSO", "userAccountControl", "objectGUID"}
+	case KindLDAP:
+		attrs = []string{"entryUUID"}
 	}
 	entries, truncated, err := sess.SearchAll(ctx, ldapconn.SearchRequest{
 		BaseDN: s.cfg.LDAP.BaseDN, Scope: ldapconn.ScopeSub, Filter: filter,
@@ -482,6 +509,7 @@ func (s *Server) findUser(ctx context.Context, sess ldapconn.Session, n normaliz
 	if kind == KindActiveDirectory {
 		f.smartcard = smartcardRequired(&entries[0])
 	}
+	f.acctID = accountID(&entries[0], kind)
 	return f, nil
 }
 
@@ -491,6 +519,9 @@ type foundUser struct {
 	psoDN string // "" when none applies or it cannot be read
 	// smartcard: Active Directory userAccountControl has SMARTCARD_REQUIRED.
 	smartcard bool
+	// acctID: the user's canonical immutable id for account_ref (""
+	// when unreadable; see accountID).
+	acctID string
 }
 
 // smartcardRequired reports whether e's userAccountControl (a signed
@@ -511,6 +542,28 @@ func smartcardRequired(e *ldapconn.Entry) bool {
 		return false
 	}
 	return uint32(v)&uacSmartcardRequired != 0
+}
+
+// accountID is the canonical immutable id account_ref is derived from
+// (package accountref): on Active Directory objectGUID as a lower-case
+// UUID, on another directory entryUUID lower-cased. It is "" when the
+// directory kind is unknown (the rootDSE was unreadable), so that one
+// account never gets references from two different ids, and when the
+// attribute is missing, multi-valued or not a UUID.
+func accountID(e *ldapconn.Entry, kind string) string {
+	switch kind {
+	case KindActiveDirectory:
+		if v := values(e, "objectGUID"); len(v) == 1 {
+			if u, err := ldapconn.GUIDToUUID(v[0]); err == nil {
+				return accountref.Canonical(u)
+			}
+		}
+	case KindLDAP:
+		if v := values(e, "entryUUID"); len(v) == 1 {
+			return accountref.Canonical(string(v[0]))
+		}
+	}
+	return ""
 }
 
 // equalise performs a bind with a non-existent DN and a random password on

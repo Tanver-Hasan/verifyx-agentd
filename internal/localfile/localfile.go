@@ -1,6 +1,6 @@
 // Package localfile writes and checks the agent's local secret files
-// (state.json, bridge-hpke.key, status.token, console.token) the same way
-// everywhere: owner-only and atomic.
+// (state.json, bridge-hpke.key, bridge-account-ref.key, status.token,
+// console.token) the same way everywhere: owner-only and atomic.
 //
 // On Unix "owner-only" is mode 0600. On Windows it is a protected DACL
 // (nothing inherited from the folder) that grants full control to SYSTEM,

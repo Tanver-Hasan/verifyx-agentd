@@ -20,6 +20,7 @@ import (
 
 	jose "github.com/go-jose/go-jose/v4"
 
+	"github.com/Tanver-Hasan/verifyx-agentd/internal/bridge/accountref"
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/bridge/credkey"
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/bridge/ldapconn"
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/bridge/ldaptest"
@@ -31,6 +32,7 @@ type verifyHarness struct {
 	srv    *Server
 	ldap   *ldaptest.Server
 	ring   *credkey.Ring
+	refs   *accountref.Key
 	client *testclient.Client
 	logs   *bytes.Buffer
 	rep    *fakeReporter
@@ -46,6 +48,10 @@ type vhOptions struct {
 	// sendAll makes the fake directory send every attribute regardless
 	// of the request.
 	sendAll bool
+	// refsPath is the account reference key file ("" : a new one in the
+	// harness's directory); noRefs runs without an account reference key.
+	refsPath string
+	noRefs   bool
 }
 
 func newVerifyHarness(t *testing.T, o vhOptions) *verifyHarness {
@@ -104,11 +110,23 @@ func newVerifyHarness(t *testing.T, o vhOptions) *verifyHarness {
 		}
 		keys = ring
 	}
+	var refs *accountref.Key
+	var accountRefs AccountRefs
+	if !o.noRefs {
+		p := o.refsPath
+		if p == "" {
+			p = filepath.Join(dir, accountref.FileName)
+		}
+		if refs, err = accountref.LoadOrCreate(p); err != nil {
+			t.Fatal(err)
+		}
+		accountRefs = refs
+	}
 	logs := &bytes.Buffer{}
 	rep := &fakeReporter{}
 	srv, err := New(cfg, Deps{
 		Logger: slog.New(slog.NewJSONHandler(&lockedWriter{w: logs}, nil)), Version: "1.2.3",
-		JWKSClient: jwks.Client(), Reporter: rep, Keys: keys,
+		JWKSClient: jwks.Client(), Reporter: rep, Keys: keys, AccountRefs: accountRefs,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -116,7 +134,7 @@ func newVerifyHarness(t *testing.T, o vhOptions) *verifyHarness {
 	t.Cleanup(func() { _ = srv.Close() })
 	hs := httptest.NewServer(srv.Handler())
 	t.Cleanup(hs.Close)
-	return &verifyHarness{t: t, srv: srv, ldap: ls, ring: ring, logs: logs, rep: rep, cfg: cfg,
+	return &verifyHarness{t: t, srv: srv, ldap: ls, ring: ring, refs: refs, logs: logs, rep: rep, cfg: cfg,
 		client: &testclient.Client{BaseURL: hs.URL, Issuer: jwks.URL, ConnectorID: "conn_abc", SigningKey: signKey, KeyID: "k1"}}
 }
 
@@ -132,6 +150,7 @@ type verifyResp struct {
 	GroupsTruncated   bool                  `json:"groups_truncated"`
 	GroupsFallback    string                `json:"groups_fallback"`
 	RetryAfterSeconds int                   `json:"retry_after_seconds"`
+	AccountRef        *string               `json:"account_ref"`
 	Directory         struct{ Kind string } `json:"directory"`
 	Error             string                `json:"error"`
 }

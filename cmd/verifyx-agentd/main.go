@@ -24,6 +24,7 @@ import (
 
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/allowlist"
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/bridge"
+	"github.com/Tanver-Hasan/verifyx-agentd/internal/bridge/accountref"
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/bridge/credkey"
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/bundle"
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/config"
@@ -343,7 +344,14 @@ func cmdRun(args []string) error {
 		}
 		bridgeKeys = ring
 		reportBridgeKeys(reg, ring)
-		srv, err := bridge.New(bcfg, bridge.Deps{Logger: slog.Default(), Version: version, Reporter: reg, Keys: ring})
+		// The account reference key (account_ref in verify-credentials
+		// replies) lives beside the state file too; created on first use,
+		// refused (never repaired) when not owner-only.
+		refs, err := accountref.LoadOrCreate(filepath.Join(filepath.Dir(path), accountref.FileName))
+		if err != nil {
+			return fmt.Errorf("bridge account reference key: %w", err)
+		}
+		srv, err := bridge.New(bcfg, bridge.Deps{Logger: slog.Default(), Version: version, Reporter: reg, Keys: ring, AccountRefs: refs})
 		if err != nil {
 			return fmt.Errorf("bridge: %w", err)
 		}

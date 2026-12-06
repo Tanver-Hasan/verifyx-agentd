@@ -49,6 +49,9 @@ type Deps struct {
 	// Keys opens passwords for POST /v1/verify-credentials. Nil leaves that
 	// route answering 503 not_configured (the local tools do not need it).
 	Keys PasswordKeys
+	// AccountRefs derives account_ref for POST /v1/verify-credentials
+	// (*accountref.Key). Nil omits account_ref from every reply.
+	AccountRefs AccountRefs
 }
 
 // Reporter receives the bridge's health signals. reason is the reqauth
@@ -78,6 +81,12 @@ type Reporter interface {
 	BridgeLockoutPolicy(policy string, threshold, durationSeconds, configuredMax, effectiveMax, cooldownSeconds int)
 }
 
+// AccountRefs derives the opaque account reference from a canonical
+// immutable id (*accountref.Key).
+type AccountRefs interface {
+	Ref(id string) string
+}
+
 // PasswordKeys opens an HPKE-encrypted password (*credkey.Ring).
 type PasswordKeys interface {
 	Open(kid string, enc, ct, info, aad []byte) ([]byte, error)
@@ -104,6 +113,7 @@ type Server struct {
 	report  Reporter
 
 	keys     PasswordKeys
+	refs     AccountRefs
 	cred     ldapconn.CredentialDirectory
 	gate     *rateGate
 	throttle *failureThrottle
@@ -164,7 +174,7 @@ func New(cfg *Config, deps Deps) (*Server, error) {
 	if version == "" {
 		version = "dev"
 	}
-	s := &Server{cfg: cfg, log: log, version: version, dir: dir, auth: auth, allow: allow, now: now, report: report, keys: deps.Keys}
+	s := &Server{cfg: cfg, log: log, version: version, dir: dir, auth: auth, allow: allow, now: now, report: report, keys: deps.Keys, refs: deps.AccountRefs}
 	if cd, ok := dir.(ldapconn.CredentialDirectory); ok {
 		s.cred = cd
 	}
