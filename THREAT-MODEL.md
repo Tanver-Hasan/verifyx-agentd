@@ -110,7 +110,7 @@ The status listener answers on a loopback port, and any local account (or a web 
 - `internal/status/events_test.go`
 - `cmd/verifyx-agentd/status_cmd_test.go`
 
-## T6. A support bundle leaks credentials or directory data
+## T6. A support bundle or diagnostics archive leaks credentials or directory data
 
 **Severity:** high · **Status:** mitigated
 
@@ -121,15 +121,18 @@ Operators attach support bundles to tickets and email. A bundle that held the tr
 - Redaction is by allow-list. Every file is built from named fields. The state file is read with a loader that decodes only the connector id and control plane URL and then zeroes the buffer. The bridge config is read with a loader that validates the password source without opening the file or reading the variable. `bind_dn` and `base_dn` are replaced by a marker. (`internal/bundle/bundle.go`, `internal/config/config.go`, `internal/bridge/config.go`)
 - `doctor` runs in the bundle without secrets, so the bind and base-DN checks are skipped. `environment.txt` lists only whether known variables are set, never their values, and never looks up the bind password variable. Event fields from the running agent are filtered again against the ring's allow-list. (`internal/bundle/bundle.go`, `internal/doctor/doctor.go`)
 - The bundle file is created with mode 0600 and is never written over an existing file without `--force`. The command reminds the operator to review it. (`internal/bundle/bundle.go`, `cmd/verifyx-agentd/status_cmd.go`)
+- `diag` (the diagnostics archive) holds the bundle's files plus its own, each built from named fields: host facts, this host's interfaces and addresses, DNS and connection timings, TLS facts (read from the handshake or from its verification error; verification is never turned off), HTTP status and JWKS key count, path-test statistics, the route list, the health report without the transport version tag, a live capture of counts and states, and a manifest. It runs doctor with the bind password, which is held in memory only (as `doctor --bridge-config` does). Proxy URLs are reduced to scheme, host and port. It never reads `bridge-hpke.key`, `console.token` or the state file's credentials, and reads `status.token` only to call the status listener. The archive is written owner-only through `internal/localfile` and never over an existing file without `--force`. Anyone who can read the state folder (and, for the bind test, the bind password source) can create one. (`internal/diag`, `cmd/verifyx-agentd/diag_cmd.go`)
 
 ### Gaps
 
 - The bundle still names hosts, addresses, the connector id and the issuer. It is meant to be reviewed before it is shared.
+- The diagnostics archive also names this host's network interfaces and addresses, the directory server's names and addresses, its certificate subject, the route list's upstreams and, in `reachability.verbose.json` and `doctor.json`, the connector network's host names. It is a map of part of the customer's network and should be shared only with VerifyX support.
 
 ### Tests
 
 - `internal/bundle/bundle_test.go` builds bundles from fixtures with recognisable fake secrets in every secret-bearing field, plus a careless log line, and asserts that none of them occurs in any decompressed entry or in the raw zip.
 - `internal/config/config_test.go`, `internal/bridge/report_test.go`
+- `cmd/verifyx-agentd/diag_cmd_test.go` runs `diag` end to end against fake endpoints with a planted transport and agent credential, console token, HPKE private key, status token, bind DN and password, base DN, proxy user and password, and a directory user's DN, login and password, and asserts that none occurs in any archive file or the terminal output, that the archive matches its manifest, that every file is well-formed, and that the output file is owner-only; `internal/diag/diag_test.go` covers each collector, including the TLS-inspection finding with an untrusted certificate.
 
 ## T7. The connector transport's metrics listener is exposed or spoofed, or the transport changes under the agent
 

@@ -62,6 +62,8 @@ func main() {
 		err = cmdDoctor(os.Args[2:])
 	case "bundle":
 		err = cmdBundle(os.Args[2:])
+	case "diag":
+		err = cmdDiag(os.Args[2:], os.Stdout)
 	case "console":
 		err = cmdConsole(os.Args[2:], os.Stdout)
 	case "routes":
@@ -120,6 +122,8 @@ Usage:
   verifyx-agentd doctor [--transport <path>] [--state <path>] [--control-plane <url>]
                         [--bridge-config <path>] [--json] [--verbose]
   verifyx-agentd bundle [--output <file.zip>] [--force] [--state <path>] [--bridge-config <path>] [--transport <path>]
+  verifyx-agentd diag   [--output <file.zip>] [--force] [--state <path>] [--bridge-config <path>] [--transport <path>]
+                        [--json] [--quick] [--no-directory] [--duration <15s..60s>]
   verifyx-agentd console url [--state <path>]
   verifyx-agentd routes [--state <path>] [--json]
   verifyx-agentd events [--state <path>] [--level <level>] [--event <text>] [--json]

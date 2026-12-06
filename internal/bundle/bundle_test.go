@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/bridge"
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/bridge/credkey"
@@ -446,5 +447,29 @@ func TestContentsDescribesEveryFileWritten(t *testing.T) {
 		if !described[name] {
 			t.Errorf("Write produced %s, which Contents does not describe", name)
 		}
+	}
+}
+
+// Collect with precomputed Reports (diag) uses them for doctor.json instead
+// of running doctor, and Write equals WriteZip over Collect.
+func TestCollectUsesGivenReports(t *testing.T) {
+	reports := []doctor.Report{{Name: "only_this", Status: doctor.StatusOK, OK: true, Detail: "given"}}
+	entries := Collect(context.Background(), Options{Version: "1.0.0", Reports: reports})
+	var doc []byte
+	for _, e := range entries {
+		if e.Name == "doctor.json" {
+			doc = e.Content
+		}
+	}
+	if !bytes.Contains(doc, []byte(`"only_this"`)) || bytes.Contains(doc, []byte("control_plane_https")) {
+		t.Fatalf("doctor.json = %s", doc)
+	}
+	var buf bytes.Buffer
+	if err := WriteZip(&buf, entries, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	zr, err := zip.NewReader(bytes.NewReader(buf.Bytes()), int64(buf.Len()))
+	if err != nil || len(zr.File) != len(entries) {
+		t.Fatalf("%v %d", err, len(zr.File))
 	}
 }

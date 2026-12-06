@@ -27,6 +27,7 @@ The source is public so that you can read exactly what runs in your network.
   - [Bridge endpoints](#bridge-endpoints)
   - [Sign-in result codes](#sign-in-result-codes)
 - [Status and health reference](#status-and-health-reference)
+- [Diagnostics](#diagnostics)
 - [Troubleshooting](#troubleshooting)
 - [Operations](#operations)
 - [Not supported yet](#not-supported-yet)
@@ -393,6 +394,7 @@ Exit codes:
 | [`status`](#status-1) | Shows the running agent's health. `--live` is the liveness probe. |
 | [`doctor`](#doctor) | Runs the preflight checks. |
 | [`bundle`](#bundle) | Writes a redacted support bundle. |
+| [`diag`](#diag) | Tests every hop, explains the likely cause and writes one archive for support. Start here when something does not work. |
 | [`console url`](#console-url) | Prints the local console's address and one-time sign-in code. |
 | [`routes`](#routes) | Lists the route allow-list as last synced. |
 | [`events`](#events) | Prints the running agent's recent events. |
@@ -478,6 +480,22 @@ Writes a support bundle zip (mode 0600) and prints its path. See [Support bundle
 | `--state <path>` | see above | Only the connector id and control plane URL are read. |
 | `--bridge-config <path>` | `VERIFYX_BRIDGE_CONFIG` | Includes the redacted bridge config and the bridge checks that need no password. |
 | `--transport <path>` | as `run` finds it | Transport whose version is recorded. |
+
+### diag
+
+Tests every hop the agent depends on, prints a checklist as each step finishes, and writes one archive for support. See [Diagnostics](#diagnostics). It needs no running agent (it uses one when it finds it), takes about 30 to 60 seconds, and exits 0 when no check failed, 1 when one failed, 2 on a usage or file error.
+
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `--output <file.zip>` | `verifyx-agentd-diag-<UTC time>.zip` in the current folder | Where to write the archive (owner-only). |
+| `--force` | off | Overwrite an existing file. Without it an existing file is an error (exit 2). |
+| `--state <path>` | see above | Only the connector id and control plane URL are read. Without a state file, diag reports "not enrolled" and still runs. |
+| `--bridge-config <path>` | `VERIFYX_BRIDGE_CONFIG` | Adds the issuer and directory tests, including a bind as the service account (as `doctor` does), and the redacted config. |
+| `--transport <path>` | as `run` finds it | Transport to check and fingerprint. |
+| `--json` | off | Prints a machine-readable summary (with the archive's path, size and file list) instead of the checklist. |
+| `--quick` | off | Skips the path test (repeated connections to each destination). |
+| `--no-directory` | off | Skips every directory test, including the bind. |
+| `--duration <d>` | `15s` | Live capture window when an agent runs (1 to 60 seconds). |
 
 ### console url
 
@@ -1087,10 +1105,60 @@ In the order they run. A check marked "skipped" did not run because one it depen
 
 The `ldap_*` checks after `ldap_tls`, and `ldap_bind` in particular, need the bind password; the support bundle skips them.
 
+## Diagnostics
+
+When something does not work, run `verifyx-agentd diag` on the agent host first. It is one command that tests every hop the agent depends on, explains the most likely cause in plain words, and writes one archive (`verifyx-agentd-diag-<UTC time>.zip`) to attach to a support request.
+
+```sh
+# Linux (as the account that runs the agent, so it can read the state folder)
+sudo -u verifyx-agentd /opt/verifyx-agentd/verifyx-agentd diag --state /var/lib/verifyx-agentd/state.json --bridge-config /etc/verifyx-agentd/bridge.json
+
+# Windows (PowerShell as an administrator; the Scheduled Task runs as SYSTEM)
+& "C:\Program Files\verifyx-agentd\verifyx-agentd.exe" diag --state "C:\ProgramData\verifyx-agentd\state.json"
+
+# Container: run it inside the running container, so it sees the same network and state
+docker exec verifyx-agentd /usr/local/bin/verifyx-agentd diag --output /state/diag.zip
+docker cp verifyx-agentd:/state/diag.zip .
+```
+
+Use the same `--state` (and `--bridge-config`) as `run`. A run takes about 30 to 60 seconds; `--quick` skips the path test.
+
+### What it tests and collects
+
+| Step or file | What it holds |
+| --- | --- |
+| Checklist (`summary.txt`, `summary.json`) | Every step with ok, warn, fail or skipped, its duration and finding, the next step for anything not ok, and the single most likely cause naming the failing hop (the running agent's own reason when it has one). |
+| `system.json` | Operating system and version, kernel or build, architecture, CPUs, memory, uptime, time zone, whether the command runs elevated, the account name, container detection, Go and agent versions, the path and SHA-256 of the agent and transport binaries, and free disk space for the state folder. |
+| `time.json` | This host's clock against the control plane's, and the limits (warn above 30 s, fail above 120 s, the longest a bridge token lives). |
+| `network.json` | **This host's network interfaces and addresses** (with private or public class), MTU, default route (Linux), DNS servers (Linux; on Windows run `ipconfig /all`), and which proxy variables are set, with the proxy as `scheme://host:port` and never its user name or password. |
+| `reachability.verbose.json` | For the connector network endpoints, the control plane, the issuer and the directory server: DNS answers, every connection attempt, the TLS version, cipher suite and certificate (subject, issuer, expiry, whether it verifies with this host's trust store), the HTTP status and time to first byte, the JWKS key count, and the path test (repeated connects with min/avg/max and failures). **It names host names and addresses, including the connector network's.** |
+| `doctor.json` | The `doctor` checks, including the service account bind, base DN read and lockout policy when a bridge config is given. |
+| `agent/` | With a running agent: the route list, the health report as the heartbeat builds it, and a live capture (one snapshot a second for `--duration`) that shows intermittent drops. |
+| `status.json`, `events.jsonl`, `environment.txt`, `bridge-config.redacted.json`, `version.txt`, `debug/` | The [support bundle](#support-bundle)'s files. |
+| `service.json` | On Linux, whether a `verifyx-agentd` systemd unit is installed and its state (from one fixed `systemctl show` call). Not collected on Windows. |
+| `manifest.json` | Every file with its size and SHA-256, the flags used, the start and end time, and what the archive never holds. |
+
+A TLS certificate that this host does not trust, or one whose chain ends at a CA that is not a well-known public CA, is reported as **TLS inspection**: a proxy or firewall replaces the certificate. The agent refuses such connections; exempt the control plane, the issuer and the connector network from inspection.
+
+`diag` sends no ICMP and measures no packet loss. If the path test shows failures or slow connections, run a traceroute separately; the summary prints the command (`tracert -d <host>` on Windows, `traceroute -T -p 443 <host>` as root or `tracepath <host>` on Linux).
+
+### What it never collects
+
+The archive never holds the transport or agent credential, the bind password (it is read in memory for the bind test only, as `doctor` does), the bind DN or base DN (shown as set), the bridge's private key, the status or console token or a one-time code, proxy user names or passwords, user passwords, or directory user data (no user DNs, login names or attribute values).
+
+It does hold host names and addresses of this host, the directory server and the network path, because support needs them. The archive is created owner-only. Share it only with VerifyX support.
+
+### Reading the summary
+
+Read the `most likely cause` line first: it names the hop (connector network, control plane, this host's clock, signing keys, directory server or service account) and the next step. Then look at the first `FAIL` line; a step that depends on a failed one is skipped. `WARN` lines do not fail the run.
+
 ## Troubleshooting
+
+Start with `verifyx-agentd diag` (see [Diagnostics](#diagnostics)): its `most likely cause` line usually names the row below that applies.
 
 | Symptom | Check | Fix |
 | --- | --- | --- |
+| Anything | `verifyx-agentd diag --state <path> --bridge-config <path>` | Follow the `most likely cause` and `next step` lines; attach the archive to a support request. |
 | `enroll` says the code was not accepted | The code in the console | Codes work once and expire. Reveal a new code (an owner opens a re-enrollment window for an enrolled connector first). |
 | `enroll` says the control plane URL must use https | `--control-plane` | Use the `https://` URL. |
 | `enroll` or `doctor` cannot reach the control plane | `doctor`: `control_plane_https`, `proxy:control_plane` | Allow outbound HTTPS 443, set `HTTPS_PROXY`/`NO_PROXY` if you need a proxy, and do not let the proxy inspect TLS. |
