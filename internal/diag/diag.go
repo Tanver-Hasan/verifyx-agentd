@@ -410,6 +410,11 @@ func Run(ctx context.Context, opts Options) *Result {
 var diagFileOrder = []string{"system.json", "time.json", "network.json", "reachability.verbose.json",
 	"service.json", "agent/routes.json", "agent/health-report.json", "agent/live-capture.json"}
 
+// endpointStep turns an endpoint probe into a step. A hop where no address
+// accepted is a failure; when some resolved addresses were not tried (more
+// than endpointLimits.MaxAddrs, or the run was interrupted) it still fails,
+// since the transport's reach is not shown, but the text says how many were
+// tried and how many were not, never that every address failed.
 func endpointStep(r Reach) doctor.Report {
 	name := "reach:" + r.Label
 	switch r.Result {
@@ -422,7 +427,12 @@ func endpointStep(r Reach) doctor.Report {
 		if len(r.TCP) > 0 {
 			why = r.TCP[len(r.TCP)-1].Error
 		}
-		if len(r.TCP) > 1 {
+		switch {
+		case r.Untried > 0 && len(r.TCP) > 0:
+			why = fmt.Sprintf("failed on the %d address(es) tried (last: %s); %d address(es) not tried", len(r.TCP), why, r.Untried)
+		case r.Untried > 0:
+			why = fmt.Sprintf("%d address(es) not tried", r.Untried)
+		case len(r.TCP) > 1:
 			why = fmt.Sprintf("failed on all %d addresses (last: %s)", len(r.TCP), why)
 		}
 		return doctor.Report{Name: name, Status: doctor.StatusFail,

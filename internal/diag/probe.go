@@ -23,17 +23,20 @@ import (
 // reachability.verbose.json. It names host names and addresses, including
 // the connector network's (the file is "verbose" for that reason).
 type Reach struct {
-	Label  string     `json:"label"`
-	Host   string     `json:"host"`
-	Port   string     `json:"port"`
-	Proxy  string     `json:"proxy,omitempty"` // scheme://host:port when the agent uses one
-	DNS    *DNSResult `json:"dns,omitempty"`
-	TCP    []Connect  `json:"tcp,omitempty"`
-	UDP    string     `json:"udp,omitempty"`
-	TLS    *TLSFacts  `json:"tls,omitempty"`
-	HTTP   *HTTPFacts `json:"http,omitempty"`
-	Path   *PathStats `json:"path,omitempty"`
-	Result string     `json:"result"`
+	Label string     `json:"label"`
+	Host  string     `json:"host"`
+	Port  string     `json:"port"`
+	Proxy string     `json:"proxy,omitempty"` // scheme://host:port when the agent uses one
+	DNS   *DNSResult `json:"dns,omitempty"`
+	TCP   []Connect  `json:"tcp,omitempty"`
+	// Untried counts resolved addresses never attempted (connector network
+	// endpoints only; see endpointLimits).
+	Untried int        `json:"untried,omitempty"`
+	UDP     string     `json:"udp,omitempty"`
+	TLS     *TLSFacts  `json:"tls,omitempty"`
+	HTTP    *HTTPFacts `json:"http,omitempty"`
+	Path    *PathStats `json:"path,omitempty"`
+	Result  string     `json:"result"`
 }
 
 // DNSResult is one name lookup.
@@ -345,17 +348,43 @@ func dialTimed(ctx context.Context, network, addr string, timeout time.Duration)
 	return c
 }
 
-// endpointBudget bounds the TCP attempts of one endpoint probe, across all
-// of its addresses.
-const endpointBudget = 10 * time.Second
+// endpointLimits bounds the TCP attempts of one endpoint probe. Every
+// resolved address, up to MaxAddrs, gets an attempt: address i of n left
+// gets min(DialMax, remaining budget / n), but never less than DialFloor,
+// so a hanging first address cannot use up the time of the later ones and
+// the overall budget stretches when needed (to MaxAddrs x DialFloor) rather
+// than skip an address. When every address hangs the probe takes about
+// max(Budget, MaxAddrs x DialFloor). Addresses beyond MaxAddrs are not
+// tried and are reported as such. A variable so tests can shorten it.
+var endpointLimits = struct {
+	Budget, DialMax, DialFloor time.Duration
+	MaxAddrs                   int
+}{Budget: 10 * time.Second, DialMax: 5 * time.Second, DialFloor: time.Second, MaxAddrs: 8}
+
+// dialEndpoint makes one timed TCP attempt (a variable for tests).
+var dialEndpoint = func(ctx context.Context, addr string, timeout time.Duration) Connect {
+	return dialTimed(ctx, "tcp", addr, timeout)
+}
+
+// endpointDialTimeout is the time the next of left addresses gets when
+// remaining of the budget is left.
+func endpointDialTimeout(remaining time.Duration, left int) time.Duration {
+	l := endpointLimits
+	d := l.DialMax
+	if left > 0 {
+		d = min(d, remaining/time.Duration(left))
+	}
+	return max(d, l.DialFloor)
+}
 
 // probeEndpoint resolves a connector network endpoint and connects over TCP
 // to each address it resolves to, in order, until one accepts, the way a
-// dialer given the host name does: the hop fails only when every address
-// fails (or the budget runs out). Every attempt is recorded. It then opens a
-// UDP socket to the address that answered (or the first one), since UDP
-// delivery cannot be confirmed without the transport; QUIC is checked by
-// the transport.
+// dialer given the host name does (timeouts per endpointLimits). Every
+// attempt is recorded; addresses never attempted (beyond MaxAddrs, or when
+// ctx ends) are counted in Untried. The hop is "ok" when one address
+// accepts and "tcp_failed" otherwise. It then opens a UDP socket to the
+// address that answered (or the first one), since UDP delivery cannot be
+// confirmed without the transport; QUIC is checked by the transport.
 func probeEndpoint(ctx context.Context, label, host, port string) Reach {
 	r := Reach{Label: label, Host: host, Port: port}
 	r.DNS = lookup(ctx, host)
@@ -363,21 +392,27 @@ func probeEndpoint(ctx context.Context, label, host, port string) Reach {
 		r.Result = "dns_failed"
 		return r
 	}
-	tctx, cancel := context.WithTimeout(ctx, endpointBudget)
-	defer cancel()
+	addrs := r.DNS.Addresses
+	if len(addrs) > endpointLimits.MaxAddrs {
+		addrs = addrs[:endpointLimits.MaxAddrs]
+	}
+	deadline := time.Now().Add(endpointLimits.Budget)
 	udpAddr := net.JoinHostPort(r.DNS.Addresses[0], port)
 	r.Result = "tcp_failed"
-	for _, a := range r.DNS.Addresses {
-		if tctx.Err() != nil {
+	for i, a := range addrs {
+		if ctx.Err() != nil {
 			break
 		}
 		addr := net.JoinHostPort(a, port)
-		c := dialTimed(tctx, "tcp", addr, 5*time.Second)
+		c := dialEndpoint(ctx, addr, endpointDialTimeout(time.Until(deadline), len(addrs)-i))
 		r.TCP = append(r.TCP, c)
 		if c.Error == "" {
 			udpAddr, r.Result = addr, "ok"
 			break
 		}
+	}
+	if r.Result != "ok" {
+		r.Untried = len(r.DNS.Addresses) - len(r.TCP)
 	}
 	if conn, err := net.DialTimeout("udp", udpAddr, 3*time.Second); err != nil {
 		r.UDP = "socket failed: " + shortNetError(err)
