@@ -1245,6 +1245,8 @@ sha256sum --check --ignore-missing SHA256SUMS
 
 On Windows, compare `Get-FileHash <file> -Algorithm SHA256` with the matching line in `SHA256SUMS`.
 
+The Windows executables are not Authenticode-signed yet, so Windows may show a SmartScreen or "unknown publisher" warning. Their integrity rests on the signed `SHA256SUMS` above: check the signature and the hash first, then run `Unblock-File` on the extracted `.exe` files.
+
 The image also carries an SPDX SBOM attestation and a build-provenance attestation, and the archives a build-provenance attestation, which `gh attestation verify <file> --repo Tanver-Hasan/verifyx-agentd` checks.
 
 ## Security
