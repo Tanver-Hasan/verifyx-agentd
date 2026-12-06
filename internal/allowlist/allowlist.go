@@ -8,6 +8,10 @@
 // confirm it, so a consumer that enforces a maximum age (the route proxy,
 // 10 minutes by default) refuses everything once the control plane has been
 // unreachable for longer than that.
+//
+// A list emptied to fail closed (a revocation or an invalid document)
+// stays that way across a restart: the reason is persisted in the marker
+// file FailClosedPath, which only a successful Fetch removes.
 package allowlist
 
 import (
@@ -202,15 +206,26 @@ func (s *Store) Count() int {
 // empties the store and returns an error: an unusable allow-list denies every
 // route rather than allowing any. The list's SyncedAt is the file's
 // modification time (zero when that is more than a minute in the future).
+//
+// When the list was last emptied to fail closed (a revocation or an invalid
+// document; the marker file FailClosedPath), Load restores that state: no
+// routes, the recorded reason and no SyncedAt, so a restart does not make a
+// revoked list look confirmed. Only a successful Fetch removes the marker.
 func (s *Store) Load() error {
+	fail := func(err error) error {
+		s.replace(map[string]Route{}, FailClosedLoadFailed, time.Time{})
+		return fmt.Errorf("routes load: %w", err)
+	}
+	if reason, err := s.readFailClosed(); err != nil {
+		return fail(err)
+	} else if reason != "" {
+		s.replace(map[string]Route{}, reason, time.Time{})
+		return nil
+	}
 	raw, err := os.ReadFile(s.path)
 	if errors.Is(err, fs.ErrNotExist) {
 		s.replace(map[string]Route{}, "", time.Time{})
 		return nil
-	}
-	fail := func(err error) error {
-		s.replace(map[string]Route{}, FailClosedLoadFailed, time.Time{})
-		return fmt.Errorf("routes load: %w", err)
 	}
 	if err != nil {
 		return fail(err)
@@ -284,16 +299,25 @@ func (s *Store) Fetch(ctx context.Context, controlPlane, connectorID, agentToken
 		return invalid(err)
 	}
 	s.replace(next, "", s.now())
-	return s.persist()
+	// The routes first, then the marker: a crash in between leaves the
+	// marker, so the next start still denies everything until a sync.
+	if err := s.persist(); err != nil {
+		return err
+	}
+	return s.clearFailClosed()
 }
 
 // fetchClient is the proxy-aware client for the routes endpoint.
 var fetchClient = egress.Client(15 * time.Second)
 
-// denyAll empties the allow-list in memory and on disk, records reason, and
-// returns cause.
+// denyAll empties the allow-list in memory and on disk, records reason (in
+// memory and in the fail-closed marker, so a restart keeps it), and returns
+// cause. The marker is written before the routes file is emptied.
 func (s *Store) denyAll(reason string, cause error) error {
 	s.replace(map[string]Route{}, reason, time.Time{})
+	if err := s.writeFailClosed(reason); err != nil {
+		return errors.Join(cause, err)
+	}
 	if err := s.persist(); err != nil {
 		return errors.Join(cause, err)
 	}
@@ -360,4 +384,59 @@ func trimSlash(s string) string {
 		s = s[:len(s)-1]
 	}
 	return s
+}
+
+// FailClosedPath is the marker file beside the routes file that records why
+// the list was emptied to fail closed (one reason code, no newline). It
+// exists from denyAll until the next successful Fetch.
+func FailClosedPath(routesPath string) string { return routesPath + ".fail-closed" }
+
+// persistedFailClosed are the reasons denyAll records; any other marker
+// content is read as load_failed.
+var persistedFailClosed = map[string]bool{
+	FailClosedUnauthorized: true, FailClosedForbidden: true, FailClosedNotFound: true, FailClosedInvalidResponse: true,
+}
+
+// readFailClosed returns the recorded fail-closed reason, "" when there is
+// no marker.
+func (s *Store) readFailClosed() (string, error) {
+	if s.path == "" {
+		return "", nil
+	}
+	raw, err := os.ReadFile(FailClosedPath(s.path))
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return "", nil
+	case err != nil:
+		return "", err
+	}
+	if reason := string(raw); persistedFailClosed[reason] {
+		return reason, nil
+	}
+	return FailClosedLoadFailed, nil
+}
+
+func (s *Store) writeFailClosed(reason string) error {
+	if s.path == "" {
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(s.path), 0o700); err != nil {
+		return err
+	}
+	marker := FailClosedPath(s.path)
+	tmp := marker + ".tmp"
+	if err := os.WriteFile(tmp, []byte(reason), 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, marker)
+}
+
+func (s *Store) clearFailClosed() error {
+	if s.path == "" {
+		return nil
+	}
+	if err := os.Remove(FailClosedPath(s.path)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return nil
 }
