@@ -49,3 +49,5 @@ func placeNoReplace(tmp, path string) error {
 	}
 	return err
 }
+
+func openRead(path string) (*os.File, error) { return os.Open(path) }

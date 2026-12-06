@@ -169,7 +169,7 @@ func Load(path string) (*Key, error) {
 	if err := checkOwnerOnly(path); err != nil {
 		return nil, err
 	}
-	fh, err := os.Open(path)
+	fh, err := localfile.OpenRead(path)
 	if err != nil {
 		return nil, fmt.Errorf("accountref: %w", err)
 	}
