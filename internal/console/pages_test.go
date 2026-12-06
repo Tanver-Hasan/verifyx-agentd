@@ -5,6 +5,7 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -251,5 +252,32 @@ func TestRoutesShowScopesAndVPCType(t *testing.T) {
 	body := h.get("/routes").body
 	if !strings.Contains(body, "crm.read, crm.write") || !strings.Contains(body, "<td>private</td>") {
 		t.Fatalf("scopes or VPC type missing")
+	}
+}
+
+func TestOverviewShowsRouteEnforcement(t *testing.T) {
+	h := newHarness(t)
+	h.reg.TunnelState(status.TunnelRunning, "", "")
+	ready := true
+	h.reg.TunnelReadiness(&ready, 2, "")
+	h.reg.HeartbeatResult(200, "")
+	h.login()
+	if body := h.get("/").body; !strings.Contains(body, "Route enforcement") || !strings.Contains(body, "off: requests reach upstreams") {
+		t.Fatalf("proxy off:\n%s", body)
+	}
+
+	var list atomic.Pointer[status.RouteProxyList]
+	list.Store(&status.RouteProxyList{Allowing: true})
+	h.reg.EnableRouteProxy(status.RouteProxyInfo{Listen: "127.0.0.1:7395", MaxAge: 10 * time.Minute}, func() status.RouteProxyList { return *list.Load() })
+	h.reg.RouteProxyServing(true)
+	h.reg.RouteProxyRequest("forwarded", "")
+	if body := h.get("/").body; !strings.Contains(body, "enforcing on 127.0.0.1:7395") || !strings.Contains(body, "1 forwarded") {
+		t.Fatalf("enforcing:\n%s", body)
+	}
+
+	list.Store(&status.RouteProxyList{Allowing: false, RefusingReason: "stale"})
+	body := h.get("/").body
+	if !strings.Contains(body, "refusing every request (stale)") || !strings.Contains(body, "Failing hop: "+status.HopRouteProxy) {
+		t.Fatalf("refusing all:\n%s", body)
 	}
 }
