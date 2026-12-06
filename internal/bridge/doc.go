@@ -90,8 +90,18 @@
 // (false, unknown) then.
 //
 // attributes use the /v1/search form ({"values": [...], "encoding":
-// "base64"?, "uuid": "..."?}). object_guid is objectGUID as a UUID on
-// Active Directory, entryUUID elsewhere, "" when neither is readable.
+// "base64"?, "uuid": "..."?}). object_guid (the user's, and each group's)
+// is the entry's immutable id as a lower-case canonical UUID, chosen the
+// same way whatever order or case the directory returns: objectGUID (16
+// bytes, read as ldapconn.GUIDToUUID does) whenever the entry carries one,
+// on any directory; otherwise, except on Active Directory, entryUUID (RFC
+// 4530), lower-cased; "" when neither is readable or entryUUID is not a
+// canonical UUID. A directory other than Active Directory that holds only
+// objectGUID therefore returns that, and one that holds both returns
+// objectGUID (usually what an earlier bridge, which took whichever came
+// first, returned there: directories tend to list operational attributes
+// such as entryUUID last).
+// POST /v1/resolve-groups looks up exactly these ids.
 // Group names come from group_name_attribute; a memberOf value outside the
 // base DN is returned with its DN and its first RDN's value as name, and,
 // because the bridge never reads outside the base DN, with
@@ -233,11 +243,11 @@
 //	  "groups": "direct" | "nested"
 //	}
 //
-//	  - object_guid: required. The lower-case canonical UUID (8-4-4-4-12
-//	    hexadecimal digits, a-f only) that /v1/verify-credentials returns as
-//	    user.object_guid: objectGUID on Active Directory, entryUUID
-//	    elsewhere. Any other form (upper case, braces, no hyphens, missing) is
-//	    400 invalid_request (logged reason bad_object_guid) before the
+//	  - object_guid: required. A canonical UUID (8-4-4-4-12 hexadecimal
+//	    digits), in either case: it is lower-cased before use. It is the
+//	    value /v1/verify-credentials returns as user.object_guid. Any other
+//	    form (braces, no hyphens, a urn:uuid: prefix, missing) is 400
+//	    invalid_request (logged reason bad_object_guid) before the
 //	    directory is contacted.
 //	  - groups: optional, default "direct". "nested" as in
 //	    /v1/verify-credentials. "none" is refused with 400 invalid_request
@@ -245,8 +255,11 @@
 //
 // Lookup: one subtree search under ldap.base_dn with the service account,
 // filter (&<user_filter>(objectGUID=<the 16 GUID bytes, every byte
-// escaped>)) on Active Directory and (&<user_filter>(entryUUID=<uuid>))
-// elsewhere. The directory kind comes from the rootDSE (as for
+// escaped>)) on Active Directory and
+// (&<user_filter>(|(objectGUID=<the same bytes>)(entryUUID=<uuid>)))
+// elsewhere, matching both ids verify-credentials can return there (a
+// schema without objectGUID evaluates that half as Undefined). Two entries
+// matching is ambiguous. The directory kind comes from the rootDSE (as for
 // verify-credentials); when the rootDSE cannot be read the result is
 // directory_unavailable, since the id attribute is not known.
 //

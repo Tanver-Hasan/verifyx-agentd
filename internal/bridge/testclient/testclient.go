@@ -146,8 +146,8 @@ func (c *Client) VerifyCredentials(ctx context.Context, in Input) (int, []byte, 
 
 // ResolveRequest is the POST /v1/resolve-groups request body.
 type ResolveRequest struct {
-	// ObjectGUID is the user's objectGUID (Active Directory) or entryUUID
-	// as a lower-case canonical UUID, as /v1/verify-credentials returns it
+	// ObjectGUID is the user id (a canonical UUID, either case accepted)
+	// as /v1/verify-credentials returns it
 	// in user.object_guid.
 	ObjectGUID string `json:"object_guid"`
 	// Groups is "direct" (the default when empty) or "nested".
