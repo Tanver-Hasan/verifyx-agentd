@@ -89,7 +89,7 @@ func TestSnapshotJSONNamesAreStable(t *testing.T) {
 		"control_plane": {"last_heartbeat_attempt_at", "last_heartbeat_success_at", "last_http_status", "consecutive_failures", "last_error_kind", "health_report", "clock_skew_seconds", "last_round_trip_ms", "round_trips"},
 		"routes":        {"count", "count_by_kind", "last_sync_attempt_at", "last_sync_success_at", "last_sync_error_kind", "fail_closed", "fail_closed_reason"},
 		"tunnel":        {"state", "restart_count", "last_exit_reason", "transport_version", "metrics_address", "ready", "connections", "last_metrics_read_at", "last_metrics_error_kind", "backoff_seconds", "next_start_at"},
-		"bridge":        {"enabled", "listen", "ldap_tls_mode", "ldap_server_name", "ldap_reachable", "ldap_checked_at", "ldap_error_kind", "directory_kind", "naming_contexts", "directory_info_read_at", "open_cursors", "jwks", "requests", "authentications", "hpke_key", "lockout"},
+		"bridge":        {"enabled", "listen", "ldap_tls_mode", "ldap_server_name", "ldap_reachable", "ldap_checked_at", "ldap_error_kind", "directory_kind", "naming_contexts", "directory_info_read_at", "open_cursors", "secret_attributes_dropped", "jwks", "requests", "authentications", "hpke_key", "lockout"},
 	}
 	for section, keys := range want {
 		got, ok := doc[section]
@@ -431,5 +431,28 @@ func TestBridgeLockoutPolicy(t *testing.T) {
 	r.BridgeLockoutPolicy("unreadable", -1, -1, 5, 5, 900)
 	if l := r.Snapshot().Bridge.Lockout; l.DirectoryThreshold != nil || l.DirectoryDurationSeconds != nil || l.Reduced {
 		t.Fatalf("unreadable: %+v", l)
+	}
+}
+
+func TestSnapshotCountsDroppedSecretAttributes(t *testing.T) {
+	r := New(Config{Version: "1.0.0"})
+	if r.Snapshot().Bridge.SecretAttributesDropped != 0 {
+		t.Fatal("count before the bridge is enabled")
+	}
+	r.EnableBridge(BridgeInfo{Listen: "127.0.0.1:7391", SecretAttributesDropped: 3}, nil)
+	s := r.Snapshot()
+	if s.Bridge.SecretAttributesDropped != 3 {
+		t.Fatalf("count = %d", s.Bridge.SecretAttributesDropped)
+	}
+	raw, err := json.Marshal(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"secret_attributes_dropped":3`) {
+		t.Fatalf("json: %s", raw)
+	}
+	r.EnableBridge(BridgeInfo{SecretAttributesDropped: -1}, nil)
+	if r.Snapshot().Bridge.SecretAttributesDropped != 0 {
+		t.Fatal("negative count kept")
 	}
 }

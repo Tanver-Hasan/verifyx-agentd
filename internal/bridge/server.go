@@ -155,6 +155,10 @@ func New(cfg *Config, deps Deps) (*Server, error) {
 	for _, a := range cfg.LDAP.AllowedAttributes {
 		allow[strings.ToLower(a)] = a
 	}
+	if dropped := cfg.DroppedSecretAttributes(); len(dropped) > 0 {
+		// Attribute names only (they are not secret); never values.
+		log.Warn("bridge_config_secret_attribute_dropped", "count", len(dropped), "names", dropped)
+	}
 	version := deps.Version
 	if version == "" {
 		version = "dev"

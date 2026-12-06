@@ -85,6 +85,10 @@ type Server struct {
 	// Hidden lists DNs the service account cannot read: searches never
 	// return them.
 	Hidden []string
+	// SendAllAttributes makes the server ignore the requested attribute
+	// list and send every attribute of an entry (a misbehaving directory),
+	// so tests can check what the bridge lets out.
+	SendAllAttributes bool
 
 	ln     net.Listener
 	tlsCfg *tls.Config
@@ -352,6 +356,9 @@ func (s *Server) search(conn net.Conn, msgID int64, p, op *ber.Packet, connID in
 	var attrs []string
 	for _, a := range op.Children[7].Children {
 		attrs = append(attrs, ber.DecodeString(a.Data.Bytes()))
+	}
+	if s.SendAllAttributes {
+		attrs = nil
 	}
 	pageSize, cookie := pagingOf(p)
 	s.record(Op{Conn: connID, Kind: "search", BindDN: boundAs, Base: base, Filter: fstr})

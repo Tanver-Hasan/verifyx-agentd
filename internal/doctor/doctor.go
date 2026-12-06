@@ -520,6 +520,12 @@ func bridgeChecks(ctx context.Context, opts Options) []Report {
 		if !opts.WithSecrets {
 			detail += " (bind password not read)"
 		}
+		if dropped := cfg.DroppedSecretAttributes(); len(dropped) > 0 {
+			return Report{Name: nameConfig, Status: StatusWarn,
+				Detail: detail + fmt.Sprintf("; %d secret-bearing attribute(s) dropped from ldap.allowed_attributes and never returned: %s",
+					len(dropped), strings.Join(dropped, ", ")),
+				Hint: "remove these names from ldap.allowed_attributes; the bridge never returns or filters on secret-bearing attributes"}
+		}
 		return Report{Name: nameConfig, Status: StatusOK, Detail: detail}
 	})
 	if cfgReport.Status == StatusFail {

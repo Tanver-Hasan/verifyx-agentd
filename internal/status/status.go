@@ -62,6 +62,9 @@
 //	bridge.naming_contexts            naming contexts the directory publishes (count only)
 //	bridge.directory_info_read_at     when the rootDSE was last read
 //	bridge.open_cursors               open paged searches
+//	bridge.secret_attributes_dropped  never-returned (secret-bearing) names the config listed in
+//	                                  ldap.allowed_attributes and the bridge dropped (count only;
+//	                                  "config show" and doctor name them)
 //	bridge.jwks.last_fetch_at, bridge.jwks.last_fetch_ok (null before the first fetch),
 //	bridge.jwks.last_success_at, bridge.jwks.key_count
 //	bridge.jwks.key_ids               ids of the issuer's usable request-signing keys (public; at most
@@ -254,22 +257,25 @@ type Tunnel struct {
 
 // Bridge is the directory bridge's state.
 type Bridge struct {
-	Enabled         bool            `json:"enabled"`
-	Listen          string          `json:"listen"`
-	LDAPTLSMode     string          `json:"ldap_tls_mode"`
-	LDAPServerName  string          `json:"ldap_server_name"`
-	LDAPReachable   *bool           `json:"ldap_reachable"`
-	LDAPCheckedAt   *time.Time      `json:"ldap_checked_at"`
-	LDAPErrorKind   string          `json:"ldap_error_kind"`
-	DirectoryKind   string          `json:"directory_kind"`
-	NamingContexts  int             `json:"naming_contexts"`
-	DirectoryInfoAt *time.Time      `json:"directory_info_read_at"`
-	OpenCursors     int             `json:"open_cursors"`
-	JWKS            JWKS            `json:"jwks"`
-	Requests        Requests        `json:"requests"`
-	Authentications Authentications `json:"authentications"`
-	HPKEKey         HPKEKey         `json:"hpke_key"`
-	Lockout         Lockout         `json:"lockout"`
+	Enabled         bool       `json:"enabled"`
+	Listen          string     `json:"listen"`
+	LDAPTLSMode     string     `json:"ldap_tls_mode"`
+	LDAPServerName  string     `json:"ldap_server_name"`
+	LDAPReachable   *bool      `json:"ldap_reachable"`
+	LDAPCheckedAt   *time.Time `json:"ldap_checked_at"`
+	LDAPErrorKind   string     `json:"ldap_error_kind"`
+	DirectoryKind   string     `json:"directory_kind"`
+	NamingContexts  int        `json:"naming_contexts"`
+	DirectoryInfoAt *time.Time `json:"directory_info_read_at"`
+	OpenCursors     int        `json:"open_cursors"`
+	// SecretAttributesDropped counts the never-returned names dropped from
+	// ldap.allowed_attributes when the config was loaded.
+	SecretAttributesDropped int             `json:"secret_attributes_dropped"`
+	JWKS                    JWKS            `json:"jwks"`
+	Requests                Requests        `json:"requests"`
+	Authentications         Authentications `json:"authentications"`
+	HPKEKey                 HPKEKey         `json:"hpke_key"`
+	Lockout                 Lockout         `json:"lockout"`
 }
 
 // Lockout is the directory lockout policy the bridge read and the failure
@@ -334,6 +340,8 @@ type BridgeInfo struct {
 	Listen         string
 	LDAPTLSMode    string
 	LDAPServerName string
+	// SecretAttributesDropped is len(bridge.Config.DroppedSecretAttributes()).
+	SecretAttributesDropped int
 }
 
 // Config configures a Registry.
@@ -559,6 +567,7 @@ func (r *Registry) EnableBridge(info BridgeInfo, openCursors func() int) {
 	r.bridge.Listen = info.Listen
 	r.bridge.LDAPTLSMode = info.LDAPTLSMode
 	r.bridge.LDAPServerName = info.LDAPServerName
+	r.bridge.SecretAttributesDropped = max(0, info.SecretAttributesDropped)
 	r.cursorGauge = openCursors
 }
 

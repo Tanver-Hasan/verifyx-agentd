@@ -442,7 +442,7 @@ Reads the running agent's status listener, using `status.token` beside the state
 | `--json` | off | Prints the full snapshot as JSON (see [The status snapshot](#the-status-snapshot)). |
 | `--live` | off | Liveness only: prints `alive`, or `not alive: a loop is stuck (<loops>)`. |
 
-The text output has one line each for `overall`, `agent`, `tunnel`, `heartbeat`, `routes`, and, with the bridge, `bridge`, `bridge key`, `sign-ins` and `lockout`, followed by a "next steps" block that explains every reason code (see [Reason codes](#reason-codes)).
+The text output has one line each for `overall`, `agent`, `tunnel`, `heartbeat`, `routes`, and, with the bridge, `bridge`, `bridge key`, `sign-ins` and `lockout` (and `attributes` when never-returned names were dropped from the allow-list), followed by a "next steps" block that explains every reason code (see [Reason codes](#reason-codes)).
 
 | Exit | Without `--live` | With `--live` |
 | --- | --- | --- |
@@ -700,6 +700,7 @@ Off unless you pass a bridge config. When on, it:
 - accepts only requests carrying a short-lived token signed by your VerifyX tenant, verified against the tenant's published keys, bound to this connector and to the exact request;
 - connects to your directory with LDAPS, or with LDAP followed immediately by StartTLS. There is no cleartext mode and no option to skip certificate checks;
 - searches only under the base DN you configure, and only in the naming context that holds it (on Active Directory a base such as `CN=Configuration,<your base>` or `DC=DomainDnsZones,<your base>` is refused even though it is spelled under it), and returns only attributes on your allow-list;
+- never returns, or lets a filter test, a password or other secret-bearing attribute, even one on your allow-list (see [Never returned](#never-returned));
 - checks sign-in passwords (`POST /v1/verify-credentials`): VerifyX encrypts each password to a key that only this agent holds (HPKE, RFC 9180), so the tunnel and the connector transport never see it. The agent finds the user with the service account, binds as that user over TLS, and returns a result code, the user's allowed attributes and groups.
 - stops forwarding wrong passwords before your directory locks the account: after the failure budget is used up within `auth.failure_window` it pauses that user without contacting the directory, and refuses even the right password until the cool-down ends. The budget is `auth.max_failures`; on Active Directory the agent also reads the lockout threshold (the domain policy, or the user's fine-grained password policy when the service account can read it) and caps the budget at the threshold minus 2 (at least 1). When `auth.cooldown` is not set, the cool-down is the directory's lockout duration if that is shorter than 15 minutes (at least 1 minute). `status` and `doctor` show the budget in force and warn when the policy cannot be read; on other directories set `auth.max_failures` below the lockout threshold yourself.
 
@@ -762,7 +763,7 @@ Example for OpenLDAP or another LDAP directory, with StartTLS and the password i
     "bind_dn": "cn=verifyx,ou=services,dc=corp,dc=example",
     "bind_password_env": "VERIFYX_BIND_PASSWORD",
     "base_dn": "dc=corp,dc=example",
-    "allowed_attributes": ["uid", "mail", "cn", "givenName", "sn", "displayName", "memberOf", "objectClass"]
+    "allowed_attributes": ["uid", "mail", "cn", "givenName", "sn", "displayName", "memberOf", "objectClass", "entryUUID"]
   },
   "login_attributes": ["uid", "mail"],
   "user_filter": "(|(objectClass=inetOrgPerson)(objectClass=posixAccount))",
@@ -802,7 +803,7 @@ A connection that fails at the network level is tried up to 3 times. A certifica
 | `ldap.bind_password_file` | path | one of the two | | file of at most 4096 bytes; trailing line breaks are removed; must not be empty | The service account's password. |
 | `ldap.bind_password_env` | string | one of the two | | an environment variable name (`[A-Za-z_][A-Za-z0-9_]*`, at most 128 characters); the value must not be empty | The variable that holds the password. It is removed from the agent's environment once read. |
 | `ldap.base_dn` | string | yes | | a valid, non-empty DN | Every search, and every user lookup, stays under it and in its naming context. |
-| `ldap.allowed_attributes` | array of strings | no | `objectGUID`, `sAMAccountName`, `userPrincipalName`, `mail`, `givenName`, `sn`, `displayName`, `memberOf`, `userAccountControl`, `distinguishedName`, `cn`, `objectClass`, `objectCategory`, `whenChanged`, `uSNChanged`, `member`, `primaryGroupID` | attribute names (a letter, then letters, digits or `-`, at most 128) | The only attributes a search may filter on or return, and the only user attributes a sign-in returns. Names are matched without regard to case. |
+| `ldap.allowed_attributes` | array of strings | no | `objectGUID`, `sAMAccountName`, `userPrincipalName`, `mail`, `givenName`, `sn`, `displayName`, `memberOf`, `userAccountControl`, `distinguishedName`, `cn`, `objectClass`, `objectCategory`, `whenChanged`, `uSNChanged`, `member`, `primaryGroupID` | attribute names (a letter, then letters, digits or `-`, at most 128) | The only attributes a search may filter on or return, and the only user attributes a sign-in returns. Names are matched without regard to case. A [never-returned](#never-returned) name is dropped from the list, with a warning, rather than refused. |
 | `ldap.trust_account_state_codes` | boolean | no | `true` | | Active Directory only: report `password_verified: true` for the account-state codes that AD returns only after checking the password (see [Sign-in result codes](#sign-in-result-codes)). |
 
 #### Sign-in
@@ -848,10 +849,33 @@ The failure count is kept in memory, per agent, for up to 10,000 users at a time
 - `ldap.ca_file` cannot be read or holds no PEM certificate;
 - `ldap.bind_dn` or `ldap.base_dn` is missing or not a valid DN;
 - an attribute name is invalid, or `login_attributes`, `default_attributes` or `group_name_attribute` names an attribute that is not on `ldap.allowed_attributes`;
+- `login_attributes`, `default_attributes`, `group_name_attribute` or `user_filter` names a [never-returned](#never-returned) attribute (in any case, with or without an option such as `;binary`);
 - `user_filter` is not a valid LDAP filter or is longer than 1024 characters;
 - a number or duration is outside the range in the tables above.
 
 There is no setting to skip certificate verification or to allow TLS below 1.2.
+
+#### Never returned
+
+These attributes hold passwords, password hashes or history, or other secrets. The bridge never returns them and never lets a filter name them, whatever `ldap.allowed_attributes` says. Names are matched without regard to case, and on the base name: `UNICODEPWD`, `unicodePwd;binary` and `msLAPS-Password;range=0-1499` all match.
+
+| Group | Attributes |
+| --- | --- |
+| Active Directory password data | `dBCSPwd`, `lmPwdHistory`, `msSFU30Password`, `ntPwdHistory`, `supplementalCredentials`, `unicodePwd`, `unixUserPassword`, `userPassword` |
+| Account and trust secrets | `currentValue`, `initialAuthIncoming`, `initialAuthOutgoing`, `msDS-ManagedPassword`, `priorValue`, `trustAuthIncoming`, `trustAuthOutgoing` |
+| LAPS | `ms-Mcs-AdmPwd`, `msLAPS-EncryptedDSRMPassword`, `msLAPS-EncryptedDSRMPasswordHistory`, `msLAPS-EncryptedPassword`, `msLAPS-EncryptedPasswordHistory`, `msLAPS-Password` |
+| BitLocker and TPM | `msFVE-KeyPackage`, `msFVE-RecoveryPassword`, `msTPM-OwnerInformation` |
+| Credential roaming | `msPKIAccountCredentials`, `msPKIDPAPIMasterKeys` |
+| Other directories | `authPassword`, `ipaNTHash`, `krbMKey`, `krbPrincipalKey`, `passwordHistory`, `pwdHistory`, `sambaLMPassword`, `sambaNTPassword`, `sambaPasswordHistory`, `userPKCS12` |
+
+| Where the name appears | What happens |
+| --- | --- |
+| `ldap.allowed_attributes` | Dropped when the config loads; the agent still starts. It logs one warning (`bridge_config_secret_attribute_dropped`, with the count and the names), `doctor` warns on `bridge_config` and names them, `status` shows a count (`bridge.secret_attributes_dropped`), `config show` lists them under `dropped attributes`, and the console shows the list without them. Remove them from the file. |
+| `login_attributes`, `default_attributes`, `group_name_attribute`, `user_filter` | The config is refused. |
+| `attributes` or `filter` of `POST /v1/search`, `attributes` or `login_attributes` of `POST /v1/verify-credentials`, `directory test` and `directory lookup` | Refused like any name off the allow-list: `400 invalid_request`. |
+| A directory answer | Removed before the answer leaves the agent, even if the directory sends it unasked. |
+
+This is a list of known secret-bearing names, not a classifier: an attribute not on it is governed only by your allow-list. Keep the allow-list to the attributes VerifyX needs.
 
 #### Active Directory and other LDAP directories
 
@@ -1019,7 +1043,7 @@ See [Health endpoints](#health-endpoints). In short: `/healthz` and `status --li
 | `control_plane` | `last_heartbeat_attempt_at`, `last_heartbeat_success_at`, `last_http_status`, `consecutive_failures`, `last_error_kind` (for example `timeout`, `dns`, `tls`, `connect_failed`, `proxy_failed`, `http_status`), `health_report` (`stored`, `rejected`, `absent` or `unknown`), `clock_skew_seconds` |
 | `routes` | `count`, `count_by_kind` (`agent`, `first_party`), `last_sync_attempt_at`, `last_sync_success_at`, `last_sync_error_kind`, `fail_closed`, `fail_closed_reason` |
 | `tunnel` | `state` (`starting`, `running`, `backing_off`, `stopped`), `restart_count`, `last_exit_reason`, `transport_version`, `metrics_address`, `ready`, `connections`, `last_metrics_read_at`, `last_metrics_error_kind` |
-| `bridge` | `enabled`, `listen`, `ldap_tls_mode`, `ldap_server_name`, `ldap_reachable`, `ldap_checked_at`, `open_cursors`, `jwks` (`last_fetch_at`, `last_fetch_ok`, `last_success_at`, `key_count`), `requests` (`authorized`, `denied`, `denied_by_reason`), `authentications` (`total`, `by_result`), `hpke_key` (`kid`, `created_at`, `previous_kid`, `previous_not_after`), `lockout` (`policy`: `domain`, `unreadable`, `not_active_directory` or `unknown`; `directory_threshold`, `directory_lockout_duration_seconds`, `configured_max_failures`, `effective_max_failures`, `effective_cooldown_seconds`, `reduced`, `read_at`) |
+| `bridge` | `enabled`, `listen`, `ldap_tls_mode`, `ldap_server_name`, `ldap_reachable`, `ldap_checked_at`, `open_cursors`, `secret_attributes_dropped` (never-returned names dropped from `ldap.allowed_attributes`; a count), `jwks` (`last_fetch_at`, `last_fetch_ok`, `last_success_at`, `key_count`), `requests` (`authorized`, `denied`, `denied_by_reason`), `authentications` (`total`, `by_result`), `hpke_key` (`kid`, `created_at`, `previous_kid`, `previous_not_after`), `lockout` (`policy`: `domain`, `unreadable`, `not_active_directory` or `unknown`; `directory_threshold`, `directory_lockout_duration_seconds`, `configured_max_failures`, `effective_max_failures`, `effective_cooldown_seconds`, `reduced`, `read_at`) |
 
 ### What the heartbeat reports to VerifyX
 
@@ -1050,7 +1074,7 @@ In the order they run. A check marked "skipped" did not run because one it depen
 | `clock_skew` | This host's clock against the control plane's `Date` header, plus the skew the running agent measured. | Warns above 30 s; fails above 120 s. |
 | `proxy:control_plane` | Which proxy the agent would use for the control plane. | Warns when a proxy variable is not a valid URL. |
 | `file_access:<state file>`, `file_access:bridge-hpke.key`, `file_access:status.token`, `file_access:console.token` | Who can read or change each file that exists (metadata only; nothing is opened). | Warns when anyone but the owner can, with the `chmod` or `icacls` command that fixes it. |
-| `bridge_config` | The bridge config loads and names the enrolled connector. | Fails on any [rejecting rule](#rules-that-reject-a-config) or a different `connector_id`. |
+| `bridge_config` | The bridge config loads and names the enrolled connector. | Fails on any [rejecting rule](#rules-that-reject-a-config) or a different `connector_id`. Warns, naming them, when `ldap.allowed_attributes` lists [never-returned](#never-returned) attributes (they are dropped). |
 | `file_access:bind_password_file` | Who can read the bind password file. | Warns when it is not owner-only. |
 | `bridge_hpke_key` | The password-encryption key loads. | Warns when there is none yet; fails when it cannot be read or is not owner-only. |
 | `proxy:jwks` | Which proxy the agent would use for the issuer. | As `proxy:control_plane`. |

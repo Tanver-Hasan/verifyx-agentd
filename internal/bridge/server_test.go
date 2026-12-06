@@ -104,6 +104,13 @@ func newHarness(t *testing.T) *harness {
 
 func newHarnessWith(t *testing.T, rep Reporter) *harness {
 	t.Helper()
+	return newHarnessConfig(t, rep, nil)
+}
+
+// newHarnessConfig is newHarnessWith with mutate applied to the config
+// document before it is parsed.
+func newHarnessConfig(t *testing.T, rep Reporter, mutate func(m map[string]any)) *harness {
+	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -116,6 +123,9 @@ func newHarnessWith(t *testing.T, rep Reporter) *harness {
 	m := baseConfig(t)
 	m["issuer"] = jwks.URL
 	m["max_page_size"] = 100
+	if mutate != nil {
+		mutate(m)
+	}
 	cfg, err := parse(t, m)
 	if err != nil {
 		t.Fatal(err)

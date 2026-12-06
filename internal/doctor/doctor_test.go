@@ -275,3 +275,32 @@ func TestPreloadedBridgeConfig(t *testing.T) {
 		t.Fatalf("bind = %+v", r)
 	}
 }
+
+// A secret-bearing name on the allow-list is a warning on the config check,
+// not a failure: the later checks still run.
+func TestBridgeConfigWarnsOnDroppedSecretAttributes(t *testing.T) {
+	srv := issuer(t, nil)
+	path := bridgeConfig(t, srv, srv.Listener.Addr().String(), "")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	doc["ldap"].(map[string]any)["allowed_attributes"] = []string{"mail", "cn", "unicodePwd", "MS-MCS-ADMPWD;binary"}
+	raw, _ = json.Marshal(doc)
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	m := byName(Run(context.Background(), Options{SkipEgress: true, BridgeConfig: path, HTTPClient: srv.Client()}))
+	r := m["bridge_config"]
+	if r.Status != StatusWarn || !strings.Contains(r.Detail, "2 secret-bearing attribute(s)") ||
+		!strings.Contains(r.Detail, "unicodePwd, ms-Mcs-AdmPwd") || !strings.Contains(r.Hint, "remove these names from ldap.allowed_attributes") {
+		t.Fatalf("config = %+v", r)
+	}
+	if m["bridge_jwks"].Status != StatusOK {
+		t.Fatalf("later checks must still run: jwks = %+v", m["bridge_jwks"])
+	}
+}

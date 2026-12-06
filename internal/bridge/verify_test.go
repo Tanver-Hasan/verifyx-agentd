@@ -43,6 +43,9 @@ type vhOptions struct {
 	mutate     func(m map[string]any)
 	noKeys     bool
 	farGroups  int
+	// sendAll makes the fake directory send every attribute regardless
+	// of the request.
+	sendAll bool
 }
 
 func newVerifyHarness(t *testing.T, o vhOptions) *verifyHarness {
@@ -56,6 +59,7 @@ func newVerifyHarness(t *testing.T, o vhOptions) *verifyHarness {
 		ls.AddFarUser(o.farGroups)
 	}
 	ls.AD = !o.nonAD
+	ls.SendAllAttributes = o.sendAll
 	if err := ls.Start("127.0.0.1:0"); err != nil {
 		t.Fatal(err)
 	}
