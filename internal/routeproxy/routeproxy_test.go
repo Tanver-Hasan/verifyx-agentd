@@ -525,8 +525,13 @@ func TestDialPinnedToRoute(t *testing.T) {
 	if _, err := s.dial(ctx, "tcp", ln.Addr().String()); !errors.Is(err, errDialRefused) {
 		t.Fatalf("dial to another address: %v", err)
 	}
-	ctx = context.WithValue(context.Background(), ctxKey{}, target{dial: ln.Addr().String()})
-	c, err := s.dial(ctx, "tcp", ln.Addr().String())
+	up, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer up.Close()
+	ctx = context.WithValue(context.Background(), ctxKey{}, target{dial: up.Addr().String()})
+	c, err := s.dial(ctx, "tcp", up.Addr().String())
 	if err != nil {
 		t.Fatalf("dial to the route: %v", err)
 	}
@@ -652,4 +657,83 @@ func TestServingReported(t *testing.T) {
 	if fmt.Sprint(rep.serving) != "[true false]" {
 		t.Fatalf("serving = %v", rep.serving)
 	}
+}
+
+// TestRouteBackToProxyEquivalentHostsRefused: every spelling of this host
+// on the proxy's port is the proxy itself.
+func TestRouteBackToProxyEquivalentHostsRefused(t *testing.T) {
+	src := &mutableSource{}
+	h := start(t, src, nil)
+	_, port, err := net.SplitHostPort(h.addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, host := range []string{
+		"localhost", "LOCALHOST", "LocalHost", "localhost.", "LOCALHOST.",
+		"proxy.localhost", "a.b.LOCALHOST.",
+		"127.0.0.1", "127.0.0.2", "0.0.0.0", "[::1]", "[::]", "[::ffff:127.0.0.1]", "[0:0:0:0:0:0:0:1]",
+	} {
+		authority := host + ":" + port
+		src.set(allowlist.View{Routes: []allowlist.Route{{RouteName: "self", Upstream: "http://" + authority}}, SyncedAt: time.Now(), Version: uint64(i + 1)})
+		before := h.rep.count(OutcomeRefused + "/" + ReasonLoop)
+		if res := h.get(authority, "/", nil); res.StatusCode != http.StatusForbidden {
+			t.Errorf("%s: status %d", authority, res.StatusCode)
+		}
+		if h.rep.count(OutcomeRefused+"/"+ReasonLoop) != before+1 {
+			t.Errorf("%s: not refused as a loop (%v)", authority, h.rep.counts)
+		}
+	}
+	if h.rep.count(OutcomeForwarded+"/") != 0 {
+		t.Fatalf("a loop was forwarded: %v", h.rep.counts)
+	}
+}
+
+func TestIsLocalHost(t *testing.T) {
+	for _, h := range []string{"localhost", "LOCALHOST.", "x.localhost", "x.y.localhost.", "127.0.0.1", "127.255.0.1", "::1", "0.0.0.0", "::", "::ffff:127.0.0.1"} {
+		if !isLocalHost(h) {
+			t.Errorf("%q is not local", h)
+		}
+	}
+	for _, h := range []string{"localhost.example", "notlocalhost", "xlocalhost", "10.0.0.1", "192.168.1.1", "::2", "example.com", ""} {
+		if isLocalHost(h) {
+			t.Errorf("%q is local", h)
+		}
+	}
+}
+
+// TestDialRefusesTheProxyAfterResolution: whatever name the route lists,
+// the dial refuses an address that is this proxy once resolved.
+func TestDialRefusesTheProxyAfterResolution(t *testing.T) {
+	ln, err := Listen(context.Background(), "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	s, err := New(ln, Config{Routes: &mutableSource{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, port, _ := net.SplitHostPort(ln.Addr().String())
+	for _, addr := range []string{ln.Addr().String(), "localhost:" + port, "0.0.0.0:" + port, "[::1]:" + port} {
+		ctx := context.WithValue(context.Background(), ctxKey{}, target{dial: addr})
+		c, err := s.dial(ctx, "tcp", addr)
+		if c != nil {
+			_ = c.Close()
+		}
+		if !errors.Is(err, errDialLoop) {
+			t.Errorf("dial %s: %v", addr, err)
+		}
+	}
+	// Another port on the same host is not this proxy.
+	up, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer up.Close()
+	ctx := context.WithValue(context.Background(), ctxKey{}, target{dial: up.Addr().String()})
+	c, err := s.dial(ctx, "tcp", up.Addr().String())
+	if err != nil {
+		t.Fatalf("dial another port: %v", err)
+	}
+	_ = c.Close()
 }

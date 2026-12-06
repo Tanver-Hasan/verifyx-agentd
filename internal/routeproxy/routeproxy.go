@@ -35,7 +35,10 @@
 //	port_not_listed        a route has the host, none has the port
 //	scheme_not_listed      a route has the host and port with another scheme
 //	ambiguous              origin-form matches routes with different schemes
-//	loop                   the route points back at this proxy
+//	loop                   the route points back at this proxy: its port is the
+//	                       proxy's and its host is localhost or a name under it
+//	                       (any case, trailing dot or not), a loopback IP, or
+//	                       0.0.0.0 or ::
 //	connect_not_supported  CONNECT
 //	upgrade_not_supported  an Upgrade request (WebSocket, h2c): not proxied yet
 //
@@ -50,9 +53,12 @@
 // proxy is transparent and adds nothing. Redirects are returned to the
 // caller, never followed. The dial is pinned: it refuses any address other
 // than the matched route's host:port, never uses an HTTP(S)_PROXY, and has
-// connect, TLS handshake and response-header timeouts. TLS to an https
-// upstream uses the standard library client with the system roots and full
-// verification; there is no option to skip it.
+// connect, TLS handshake and response-header timeouts. After name
+// resolution it also refuses a loopback or unspecified IP on the proxy's
+// own port (a name that resolves to this proxy): 502, logged with
+// error_kind "loop". TLS to an https upstream uses the standard library
+// client with the system roots and full verification; there is no option
+// to skip it.
 //
 // # Logs
 //
@@ -77,6 +83,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/allowlist"
@@ -241,7 +248,7 @@ func New(ln net.Listener, cfg Config) (*Server, error) {
 		s.now = time.Now
 	}
 	_, s.selfPort, _ = net.SplitHostPort(ln.Addr().String())
-	s.dialer = net.Dialer{Timeout: DialTimeout, KeepAlive: 30 * time.Second}
+	s.dialer = net.Dialer{Timeout: DialTimeout, KeepAlive: 30 * time.Second, ControlContext: s.checkDialLoop}
 	tr := &http.Transport{
 		Proxy:                 nil, // never through HTTP(S)_PROXY: the dial is pinned to the route
 		DialContext:           s.dial,
@@ -400,7 +407,7 @@ func (s *Server) match(r *http.Request) (target, string) {
 		}
 	}
 	t := found[0]
-	if t.port == s.selfPort && isLoopbackHost(t.host) {
+	if t.port == s.selfPort && isLocalHost(t.host) {
 		return target{}, ReasonLoop
 	}
 	return t, ""
@@ -496,13 +503,25 @@ func canonicalHost(h string) (string, bool) {
 	return strings.ToLower(h), true
 }
 
-func isLoopbackHost(h string) bool {
-	if h == "localhost" {
+// isLocalHost reports whether a connection to h reaches this machine, so
+// that h on the proxy's port is the proxy itself: "localhost" and every
+// name under it (RFC 6761 section 6.3), in any case and with or without
+// the trailing dot, a loopback IP (IPv4-mapped included), and the
+// unspecified addresses 0.0.0.0 and ::, which connect to this host. A name
+// that only resolves to a loopback address is caught at dial time
+// (checkDialLoop).
+func isLocalHost(h string) bool {
+	h = strings.TrimSuffix(strings.ToLower(h), ".")
+	if h == "localhost" || strings.HasSuffix(h, ".localhost") {
 		return true
 	}
-	ip := net.ParseIP(h)
-	return ip != nil && ip.IsLoopback()
+	if ip := net.ParseIP(h); ip != nil {
+		return isLocalIP(ip)
+	}
+	return false
 }
+
+func isLocalIP(ip net.IP) bool { return ip.IsLoopback() || ip.IsUnspecified() }
 
 func isUpgrade(h http.Header) bool {
 	if len(h.Values("Upgrade")) > 0 {
@@ -553,6 +572,29 @@ func deleteProxyHeaders(h http.Header) {
 // errDialRefused is a dial to an address other than the matched route's.
 var errDialRefused = errors.New("route proxy: dial address is not the matched route")
 
+// errDialLoop is a dial whose resolved address is this proxy: a local IP
+// (loopback or unspecified) on the proxy's port.
+var errDialLoop = errors.New("route proxy: upstream address is this proxy")
+
+// checkDialLoop runs for every address the dialer is about to connect to,
+// after name resolution: the match-time loop check sees only the listed
+// name, this sees the IP it resolved to (a name pointing at 127.0.0.1, or
+// a numeric form such as "127.1" a system resolver expands).
+func (s *Server) checkDialLoop(_ context.Context, _, address string, _ syscall.RawConn) error {
+	host, port, err := net.SplitHostPort(address)
+	if err != nil {
+		return errDialRefused
+	}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return errDialRefused
+	}
+	if port == s.selfPort && isLocalIP(ip) {
+		return errDialLoop
+	}
+	return nil
+}
+
 // dial connects only to the matched route's host:port.
 func (s *Server) dial(ctx context.Context, network, addr string) (net.Conn, error) {
 	t, ok := ctx.Value(ctxKey{}).(target)
@@ -584,7 +626,10 @@ func (s *Server) upstreamFailed(w http.ResponseWriter, r *http.Request, err erro
 	t, _ := r.Context().Value(ctxKey{}).(target)
 	s.report(func(rp Reporter) { rp.RouteProxyRequest(OutcomeUpstreamFailed, "") })
 	kind := egress.ErrorKind(err)
-	if errors.Is(err, errDialRefused) {
+	switch {
+	case errors.Is(err, errDialLoop):
+		kind = ReasonLoop
+	case errors.Is(err, errDialRefused):
 		kind = "dial_refused"
 	}
 	if n, ok := s.shouldLog("upstream:" + t.route); ok {
