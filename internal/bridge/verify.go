@@ -401,7 +401,7 @@ func (s *Server) verify(ctx context.Context, n normalizedVerify, password []byte
 		return res
 	}
 
-	user, raw, err := s.readUser(ctx, sess, dn, n)
+	user, raw, err := s.readUser(ctx, sess, dn, n, res.DirectoryKind)
 	if err != nil {
 		res.Result = ResultDirectoryDown
 		return res
@@ -649,7 +649,7 @@ func mapBindResult(err error, kind string, trust bool) (string, bool, string) {
 // allow-listed.
 var internalUserAttributes = []string{"objectGUID", "entryUUID", "memberOf", "primaryGroupID", "objectSid"}
 
-func (s *Server) readUser(ctx context.Context, sess ldapconn.Session, dn string, n normalizedVerify) (*VerifyUser, *ldapconn.Entry, error) {
+func (s *Server) readUser(ctx context.Context, sess ldapconn.Session, dn string, n normalizedVerify, kind string) (*VerifyUser, *ldapconn.Entry, error) {
 	attrs := append(append([]string(nil), n.attrs...), internalUserAttributes...)
 	entries, _, err := sess.SearchAll(ctx, ldapconn.SearchRequest{
 		BaseDN: dn, Scope: ldapconn.ScopeBase, Filter: "(objectClass=*)", Attributes: attrs, PageSize: 1, MaxBytes: verifyEntryMaxSize,
@@ -662,22 +662,28 @@ func (s *Server) readUser(ctx context.Context, sess ldapconn.Session, dn string,
 	}
 	e := entries[0]
 	f := s.formatEntry(e, n.requested)
-	return &VerifyUser{DN: e.DN, ObjectGUID: entryUUID(e), Attributes: f.Attributes}, &e, nil
+	return &VerifyUser{DN: e.DN, ObjectGUID: entryUUID(e, kind), Attributes: f.Attributes}, &e, nil
 }
 
-// entryUUID is objectGUID (AD) as a UUID, or entryUUID (RFC 4530).
-func entryUUID(e ldapconn.Entry) string {
-	for _, a := range e.Attributes {
-		if len(a.Values) == 0 {
-			continue
+// entryUUID is the entry's immutable id as a lower-case canonical UUID,
+// chosen the same way whatever order the directory returns attributes in:
+// objectGUID (16 bytes) when it is present; otherwise, except on Active
+// Directory, entryUUID (RFC 4530), lower-cased. Active Directory has no
+// entryUUID, so there only objectGUID counts. A value of neither form gives
+// "" (no id is ever made up). POST /v1/resolve-groups looks up exactly
+// these ids (resolveIDFilter).
+func entryUUID(e ldapconn.Entry, kind string) string {
+	if v := values(&e, "objectGUID"); len(v) > 0 {
+		if u, err := ldapconn.GUIDToUUID(v[0]); err == nil {
+			return u
 		}
-		switch strings.ToLower(a.Name) {
-		case "objectguid":
-			if u, err := ldapconn.GUIDToUUID(a.Values[0]); err == nil {
-				return u
-			}
-		case "entryuuid":
-			return string(a.Values[0])
+	}
+	if kind == KindActiveDirectory {
+		return ""
+	}
+	if v := values(&e, "entryUUID"); len(v) > 0 {
+		if u, ok := ldapconn.CanonicalUUID(string(v[0])); ok {
+			return u
 		}
 	}
 	return ""
@@ -725,8 +731,8 @@ func (s *Server) groupRequest(filter string) ldapconn.SearchRequest {
 	}
 }
 
-func (s *Server) toGroup(e ldapconn.Entry) VerifyGroup {
-	g := VerifyGroup{DN: e.DN, ObjectGUID: entryUUID(e)}
+func (s *Server) toGroup(e ldapconn.Entry, kind string) VerifyGroup {
+	g := VerifyGroup{DN: e.DN, ObjectGUID: entryUUID(e, kind)}
 	if v := values(&e, s.cfg.GroupNameAttribute); len(v) > 0 && utf8.Valid(v[0]) {
 		g.Name = string(v[0])
 	}
@@ -787,7 +793,7 @@ func (s *Server) readGroups(ctx context.Context, sess ldapconn.Session, dn strin
 		out = append(out, g)
 	}
 	for _, e := range found {
-		add(s.toGroup(e))
+		add(s.toGroup(e, kind))
 	}
 	memberOf, moreMemberOf, err := s.allValues(ctx, sess, dn, user, "memberOf", limit)
 	if err != nil {
@@ -812,7 +818,7 @@ func (s *Server) readGroups(ctx context.Context, sess ldapconn.Session, dn strin
 					req := s.groupRequest("(objectSid=" + escapeBytes(gsid) + ")")
 					req.PageSize = 2
 					if g, _, err := sess.SearchAll(ctx, req, 1); err == nil && len(g) == 1 {
-						pgroup := s.toGroup(g[0])
+						pgroup := s.toGroup(g[0], kind)
 						pgroup.Primary = true
 						add(pgroup)
 					} else if err != nil {

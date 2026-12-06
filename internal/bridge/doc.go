@@ -4,7 +4,8 @@
 // reqauth) and translates a narrow JSON API into LDAP operations against the
 // customer's directory over LDAPS or StartTLS (package ldapconn).
 //
-// Routes: GET /v1/health, POST /v1/search and POST /v1/verify-credentials.
+// Routes: GET /v1/health, POST /v1/search, POST /v1/verify-credentials and
+// POST /v1/resolve-groups.
 // Everything else is 404. Every route requires the request token described
 // in package reqauth (it binds the method, the path and the SHA-256 of the
 // exact body).
@@ -22,7 +23,8 @@
 // reason base_dn_other_naming_context) although it is lexically under the
 // base. When the naming contexts cannot be read, any base other than
 // ldap.base_dn itself fails with 502 directory_unavailable (fail closed).
-// Credential verification searches only at ldap.base_dn.
+// Credential verification and group resolution look users up only under
+// ldap.base_dn.
 //
 // # POST /v1/verify-credentials (contract shared with the VerifyX service)
 //
@@ -88,8 +90,18 @@
 // (false, unknown) then.
 //
 // attributes use the /v1/search form ({"values": [...], "encoding":
-// "base64"?, "uuid": "..."?}). object_guid is objectGUID as a UUID on
-// Active Directory, entryUUID elsewhere, "" when neither is readable.
+// "base64"?, "uuid": "..."?}). object_guid (the user's, and each group's)
+// is the entry's immutable id as a lower-case canonical UUID, chosen the
+// same way whatever order or case the directory returns: objectGUID (16
+// bytes, read as ldapconn.GUIDToUUID does) whenever the entry carries one,
+// on any directory; otherwise, except on Active Directory, entryUUID (RFC
+// 4530), lower-cased; "" when neither is readable or entryUUID is not a
+// canonical UUID. A directory other than Active Directory that holds only
+// objectGUID therefore returns that, and one that holds both returns
+// objectGUID (usually what an earlier bridge, which took whichever came
+// first, returned there: directories tend to list operational attributes
+// such as entryUUID last).
+// POST /v1/resolve-groups looks up exactly these ids.
 // Group names come from group_name_attribute; a memberOf value outside the
 // base DN is returned with its DN and its first RDN's value as name, and,
 // because the bridge never reads outside the base DN, with
@@ -214,4 +226,130 @@
 // A login that matches no user performs a bind with a non-existent DN and a
 // random password before answering, so it costs the same connect, TLS and
 // bind round trip as a wrong password.
+//
+// # POST /v1/resolve-groups (contract shared with the VerifyX service)
+//
+// Returns the groups and account state of a user the Worker already knows,
+// by the user's immutable id, without a password: for example to refresh
+// group claims of a session or a token. The bridge reads everything with
+// its service account and never binds as the user. Same request token
+// (method, path and body hash bound), same 1 MiB body limit, unknown JSON
+// members rejected.
+//
+// Request body:
+//
+//	{
+//	  "object_guid": "<uuid>",
+//	  "groups": "direct" | "nested"
+//	}
+//
+//	  - object_guid: required. A canonical UUID (8-4-4-4-12 hexadecimal
+//	    digits), in either case: it is lower-cased before use. It is the
+//	    value /v1/verify-credentials returns as user.object_guid. Any other
+//	    form (braces, no hyphens, a urn:uuid: prefix, missing) is 400
+//	    invalid_request (logged reason bad_object_guid) before the
+//	    directory is contacted.
+//	  - groups: optional, default "direct". "nested" as in
+//	    /v1/verify-credentials. "none" is refused with 400 invalid_request
+//	    (reason groups_none): the route exists to return groups.
+//
+// Lookup: one subtree search under ldap.base_dn with the service account,
+// filter (&<user_filter>(objectGUID=<the 16 GUID bytes, every byte
+// escaped>)) on Active Directory and
+// (&<user_filter>(|(objectGUID=<the same bytes>)(entryUUID=<uuid>)))
+// elsewhere, matching both ids verify-credentials can return there (a
+// schema without objectGUID evaluates that half as Undefined). Two entries
+// matching is ambiguous. The directory kind comes from the rootDSE (as for
+// verify-credentials); when the rootDSE cannot be read the result is
+// directory_unavailable, since the id attribute is not known.
+//
+// Worked example (Active Directory, default user_filter): object_guid
+// "00112233-4455-6677-8899-aabbccddeeff" is the objectGUID byte string
+// 33 22 11 00 55 44 77 66 88 99 aa bb cc dd ee ff (the first three fields
+// little-endian, as ldapconn.GUIDToUUID reads them; ldapconn.UUIDToGUID is
+// the inverse), searched with
+//
+//	(&(&(objectCategory=person)(objectClass=user))(objectGUID=\33\22\11\00\55\44\77\66\88\99\aa\bb\cc\dd\ee\ff))
+//
+// A user found there, enabled, direct member of Staff and with primary group
+// Domain Users, gives:
+//
+//	{"result": "ok", "account_enabled": true, "account_state_known": true,
+//	 "groups": [{"dn": "CN=Staff,OU=Groups,DC=corp,DC=example",
+//	             "object_guid": "b1b1b1b1-b1b1-b1b1-b1b1-b1b1b1b1b1b1", "name": "Staff"},
+//	            {"dn": "CN=Domain Users,CN=Users,DC=corp,DC=example",
+//	             "object_guid": "b3b3b3b3-b3b3-b3b3-b3b3-b3b3b3b3b3b3", "name": "Domain Users",
+//	             "primary": true}],
+//	 "groups_mechanism": "member_of",
+//	 "directory": {"kind": "active_directory"}}
+//
+// Response 200 for every completed lookup:
+//
+//	{
+//	  "result": "ok" | "not_found" | "out_of_scope" | "ambiguous" |
+//	            "directory_unavailable" | "throttled",
+//	  "account_enabled": true | false,      // only for "ok"
+//	  "account_state_known": true | false,  // only for "ok"
+//	  "groups": [...],                      // only for "ok": the verify-credentials group objects
+//	  "groups_mechanism": "member_of" | "in_chain" | "direct_fallback",  // only for "ok"
+//	  "groups_truncated": true,             // only when nested_group_limit was reached
+//	  "groups_fallback": "direct",          // only when "nested" was asked of a non-AD directory
+//	  "retry_after_seconds": 30,            // only for "throttled"
+//	  "directory": {"kind": "active_directory" | "ldap" | "unknown"}
+//	}
+//
+// Groups are built exactly as for /v1/verify-credentials (the same code:
+// memberOf in full through range retrieval, member, in-chain for "nested"
+// on Active Directory, the primary group, nested_group_limit truncation,
+// guid_unavailable for memberOf values outside the base DN, the non-AD
+// fallback).
+//
+// Results:
+//
+//   - ok: exactly one entry under ldap.base_dn matches.
+//   - not_found: no entry under ldap.base_dn matches, and none with that id
+//     is known elsewhere in the naming context (see out_of_scope).
+//   - out_of_scope: no entry under ldap.base_dn matches, but an entry with
+//     that id exists in the naming context that holds ldap.base_dn,
+//     outside ldap.base_dn or not matching user_filter (for example a
+//     group, or a user moved out of the synchronised OU). The bridge finds
+//     out with a second subtree search at the head of that naming context
+//     with the id assertion alone, requesting no attributes ("1.1"); the
+//     entry's DN is used only to check it lies in that naming context and
+//     is never returned or logged. When the naming contexts cannot be read
+//     (or none holds the base DN) the answer is not_found: the bridge never
+//     claims out_of_scope without evidence. A failed second search is
+//     directory_unavailable.
+//   - ambiguous: two or more entries under ldap.base_dn match (not expected
+//     for a GUID; no groups are read).
+//   - directory_unavailable: the directory could not be reached or a read
+//     failed.
+//   - throttled: part of the result set so a Worker handles it, but this
+//     bridge does not return it: the per-user password failure throttle
+//     does not apply (no password is checked). Lookups go through the same
+//     global gate as credential checks (auth.rate_per_minute,
+//     auth.max_concurrent; one bucket shared by both routes), which answers
+//     429 rate_limited or 503 busy like /v1/verify-credentials.
+//
+// account_enabled (Active Directory): false when userAccountControl has
+// ACCOUNTDISABLE (0x2), or when accountExpires is set (neither 0 nor
+// 0x7FFFFFFFFFFFFFFF) and is not after the bridge's clock (FILETIME, 100 ns
+// intervals since 1601-01-01 UTC); otherwise true, with
+// account_state_known true. A locked-out account is not disabled: lockout
+// is temporary, ends by itself or by an administrator, and is not read here.
+// Password expiry is not read either. When userAccountControl cannot be
+// read or either attribute cannot be parsed, account_enabled is false and
+// account_state_known false (fail closed). On any other directory there is
+// no portable account state: account_enabled is true and
+// account_state_known false, and the Worker decides.
+//
+// Logging: one event, bridge_resolve_groups, with result, duration_ms,
+// directory_kind, group_count and groups_truncated only. Never the id, a
+// DN, a filter or a group name. Rejections log bridge_resolve_rejected with
+// a reason code.
+//
+// Errors (non-200, body {"error": "<code>", "request_id": "..."}): 400
+// invalid_request, 401 unauthorized, 429 rate_limited, 503 busy, 503
+// not_configured (the directory client cannot open service-account
+// sessions). No HPKE key or login attribute is needed.
 package bridge

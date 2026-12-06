@@ -902,7 +902,7 @@ The bridge treats a directory as Active Directory when its rootDSE lists the Act
 | | Active Directory | Other LDAP directories |
 | --- | --- | --- |
 | Defaults | The default allow-list, login attributes and `user_filter` fit as they are. | Set `ldap.allowed_attributes`, `login_attributes` (for example `uid`, `mail`) and `user_filter`. |
-| User and group id (`object_guid`) | `objectGUID`, as a UUID | `entryUUID` |
+| User and group id (`object_guid`, a lower-case UUID) | `objectGUID` | `objectGUID` when the entry has one, otherwise `entryUUID` |
 | Direct groups | `memberOf` (read in full, past Active Directory's 1500-value limit, up to `nested_group_limit`), groups under the base DN whose `member` holds the user, and the primary group (marked `primary`) | `memberOf` and groups under the base DN whose `member` holds the user |
 | Nested groups (`groups: nested`) | All groups that contain the user through nesting (`groups_mechanism: in_chain`), under the base DN | Not supported: direct groups are returned with `groups_mechanism: direct_fallback` and `groups_fallback: direct` |
 | Lockout policy | Read at start, then again by the first sign-in check once 5 minutes have passed: the user's fine-grained password policy when the service account can read it, otherwise the domain's `lockoutThreshold` and `lockoutDuration`. `auth.max_failures` is capped below it. | Not read. Set `auth.max_failures` below your directory's lockout threshold. |
@@ -912,17 +912,18 @@ A group outside the base DN (for example in another domain) is returned with its
 
 ### Bridge endpoints
 
-The bridge is a small HTTP server on the host's loopback address (`listen` in the bridge config, default `127.0.0.1:7391`). Nothing outside the host can open it: the only caller is your VerifyX tenant, whose requests arrive through the connector's outbound connection. The bridge turns each request into LDAP operations against your directory and answers in JSON. It has three routes; anything else is `404 not_found`.
+The bridge is a small HTTP server on the host's loopback address (`listen` in the bridge config, default `127.0.0.1:7391`). Nothing outside the host can open it: the only caller is your VerifyX tenant, whose requests arrive through the connector's outbound connection. The bridge turns each request into LDAP operations against your directory and answers in JSON. It has four routes; anything else is `404 not_found`.
 
 | Method and path | What VerifyX uses it for | LDAP operations it performs |
 | --- | --- | --- |
 | `GET /v1/health` | The connection test and the health shown in the console | A bind as the service account |
 | `POST /v1/search` | Looking up people and groups | A paged search as the service account, under your base DN |
 | `POST /v1/verify-credentials` | Checking a user's password at sign-in | A search for the user as the service account, then a bind as that user on a separate connection, then a read of the user's attributes and groups |
+| `POST /v1/resolve-groups` | Refreshing a known user's groups and account state without a password | A search for the user by `objectGUID` (or `entryUUID`) as the service account under your base DN, then a read of the user's groups; never a bind as the user |
 
 There is no route that writes to the directory, and none that returns a password or a password hash.
 
-**Every request must carry a request token.** `Authorization: Bearer <token>`, on all three routes including health. The token is a JWT signed with your tenant's token-signing key (ES256, type `verifyx-bridge+jwt`), checked against the keys published at `<issuer>/.well-known/jwks.json`. The bridge accepts it only when:
+**Every request must carry a request token.** `Authorization: Bearer <token>`, on all four routes including health. The token is a JWT signed with your tenant's token-signing key (ES256, type `verifyx-bridge+jwt`), checked against the keys published at `<issuer>/.well-known/jwks.json`. The bridge accepts it only when:
 
 - `iss` equals the `issuer` in the bridge config, and `aud` holds `urn:verifyx:connector:<connector_id>` for this connector;
 - it is fresh: a lifetime of at most 120 seconds, with 30 seconds of clock skew allowed;
@@ -980,24 +981,43 @@ A completed check always answers `200`, whatever the outcome:
 
 Errors: `400 invalid_request`, `429 rate_limited` (`auth.rate_per_minute`), `503 busy` (`auth.max_concurrent`), `503 not_configured` (no key or no login attributes).
 
+**`POST /v1/resolve-groups`** returns the groups and account state of a user VerifyX already knows, by the `object_guid` that `verify-credentials` returned, without a password:
+
+```json
+{ "object_guid": "0f8fad5b-d9cb-469f-a165-70867728950e", "groups": "direct" }
+```
+
+- `object_guid` is the UUID that `/v1/verify-credentials` returned (either case is accepted); on other LDAP directories the bridge matches it against `objectGUID` or `entryUUID`. Any other form (braces, no hyphens) is `400 invalid_request`. `groups` is `direct` (the default) or `nested`; `none` is refused.
+- The agent searches for the user under your base DN with `user_filter`, as the service account, and reads the groups exactly as `verify-credentials` does. It never binds as the user.
+
+A completed lookup always answers `200`:
+
+```json
+{ "result": "ok", "account_enabled": true, "account_state_known": true, "groups": [ { "dn": "...", "object_guid": "...", "name": "Staff" } ], "groups_mechanism": "member_of", "directory": { "kind": "active_directory" } }
+```
+
+`result` is `ok`, `not_found`, `out_of_scope` (the id exists in your directory, but outside the base DN or not matching `user_filter`), `ambiguous`, `directory_unavailable` or `throttled` (reserved; this version does not return it). `account_enabled`, `account_state_known` and `groups` come only with `ok`. On Active Directory `account_enabled` is `false` for a disabled account (`userAccountControl`) or one whose `accountExpires` has passed; a locked-out account still counts as enabled. On other directories `account_state_known` is `false`. Lookups share the `auth.rate_per_minute` and `auth.max_concurrent` limits with password checks.
+
+Errors: `400 invalid_request`, `429 rate_limited`, `503 busy`, `503 not_configured`.
+
 Every error has the form `{"error": "<code>", "request_id": "..."}`. The reason behind a `400` or a `401` is written to the agent's log under the same `request_id`, not returned to the caller. These endpoints are separate from the agent's own [health endpoints](#health-endpoints) and [local admin console](#local-admin-console), which are for you on the host.
 
 #### Bridge error codes
 
 | HTTP | `error` | Route | Meaning | What to do |
 | --- | --- | --- | --- | --- |
-| 400 | `invalid_request` | search, verify | Bad JSON or a value outside the rules: an attribute not on the allow-list, a base DN out of scope or in another naming context, a filter too long or complex, a bad cursor, an unknown key id, a password that does not decrypt. | The reason is in the agent log (`events --event bridge`). |
+| 400 | `invalid_request` | search, verify, resolve | Bad JSON or a value outside the rules: an attribute not on the allow-list, a base DN out of scope or in another naming context, a filter too long or complex, a bad cursor, an unknown key id, a password that does not decrypt. | The reason is in the agent log (`events --event bridge`). |
 | 401 | `unauthorized` | all | The request token is missing or fails a check (issuer, audience, lifetime, replay, method, path, body hash, signature, or keys unavailable). | Check `status` for `jwks_unavailable` or `clock_skew`; the denial reason is counted in the `/status` snapshot's `bridge.requests.denied_by_reason`. |
 | 404 | `not_found` | other | Unknown method or path. | |
 | 409 | `cursor_busy` | search | Another request is reading the same paged search. | Retry after the first finishes. |
 | 410 | `cursor_expired` | search | The paged search was closed (idle for 60 s, finished, or the agent restarted). | Start the search again. |
 | 422 | `result_too_large` | search | The page would exceed 4 MiB. | Ask for a smaller page or fewer attributes. |
-| 429 | `rate_limited` | verify | More than `auth.rate_per_minute`. | Raise the limit if the load is expected. |
+| 429 | `rate_limited` | verify, resolve | More than `auth.rate_per_minute`. | Raise the limit if the load is expected. |
 | 502 | `directory_unavailable` | search | The directory could not be reached or answered with an error. | Run `doctor --bridge-config ...`. |
 | 503 | `too_many_cursors` | search | 32 paged searches are already open. | Retry later. |
-| 503 | `busy` | verify | `auth.max_concurrent` checks are already in progress. | Raise the limit if the load is expected. |
+| 503 | `busy` | verify, resolve | `auth.max_concurrent` checks are already in progress. | Raise the limit if the load is expected. |
 | 503 | `not_configured` | verify | No password-encryption key, or no login attribute is on the allow-list. | Check `bridge key show` and `login_attributes`. |
-| 500 | `internal_error` | search, verify | An unexpected failure. | Collect a support bundle. |
+| 500 | `internal_error` | search, verify, resolve | An unexpected failure. | Collect a support bundle. |
 
 ### Sign-in result codes
 

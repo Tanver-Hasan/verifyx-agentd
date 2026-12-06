@@ -1,5 +1,7 @@
 // Package testclient is the reference client for the directory bridge's
-// POST /v1/verify-credentials: it does exactly what the VerifyX tenant
+// POST /v1/verify-credentials and POST /v1/resolve-groups (ResolveGroups:
+// the same request token over the JSON body, no password). For
+// verify-credentials it does exactly what the VerifyX tenant
 // Worker must do, in the required order, so the Worker implementation can
 // be compared with it line by line.
 //
@@ -139,6 +141,32 @@ func (c *Client) VerifyCredentials(ctx context.Context, in Input) (int, []byte, 
 	if err != nil {
 		return 0, nil, err
 	}
+	return c.Post(ctx, path, body, jti)
+}
+
+// ResolveRequest is the POST /v1/resolve-groups request body.
+type ResolveRequest struct {
+	// ObjectGUID is the user id (a canonical UUID, either case accepted)
+	// as /v1/verify-credentials returns it
+	// in user.object_guid.
+	ObjectGUID string `json:"object_guid"`
+	// Groups is "direct" (the default when empty) or "nested".
+	Groups string `json:"groups,omitempty"`
+}
+
+// ResolveGroups performs one POST /v1/resolve-groups (no password, so no
+// HPKE) and returns the HTTP status and response body.
+func (c *Client) ResolveGroups(ctx context.Context, in ResolveRequest) (int, []byte, error) {
+	body, err := json.Marshal(in)
+	if err != nil {
+		return 0, nil, err
+	}
+	return c.Post(ctx, "/v1/resolve-groups", body, NewJTI())
+}
+
+// Post signs a request token for POST path over the exact body with jti
+// and sends it, returning the HTTP status and response body.
+func (c *Client) Post(ctx context.Context, path string, body []byte, jti string) (int, []byte, error) {
 	tok, err := c.Token(http.MethodPost, path, body, jti)
 	if err != nil {
 		return 0, nil, err
@@ -205,6 +233,43 @@ func (r Result) ShowAccountState() bool { return r.PasswordVerified && r.Result 
 // DecodeResult parses a 200 response body.
 func DecodeResult(body []byte) (Result, error) {
 	var r Result
+	err := json.Unmarshal(body, &r)
+	return r, err
+}
+
+// ResolveGroup is one group in a POST /v1/resolve-groups response (the same
+// object as in /v1/verify-credentials).
+type ResolveGroup struct {
+	DN              string `json:"dn"`
+	ObjectGUID      string `json:"object_guid"`
+	Name            string `json:"name"`
+	Primary         bool   `json:"primary"`
+	GUIDUnavailable bool   `json:"guid_unavailable"`
+}
+
+// ResolveResult is the response body of a completed group lookup (HTTP
+// 200). AccountEnabled, AccountStateKnown and Groups are present only for
+// "ok". AccountStateKnown false means the directory gave no account state
+// (not Active Directory, or unreadable); AccountEnabled is then true on a
+// directory that is not Active Directory and false when the state could
+// not be read.
+type ResolveResult struct {
+	Result            string         `json:"result"`
+	AccountEnabled    *bool          `json:"account_enabled"`
+	AccountStateKnown *bool          `json:"account_state_known"`
+	Groups            []ResolveGroup `json:"groups"`
+	GroupsMechanism   string         `json:"groups_mechanism"`
+	GroupsTruncated   bool           `json:"groups_truncated"`
+	GroupsFallback    string         `json:"groups_fallback"`
+	RetryAfterSeconds int            `json:"retry_after_seconds"`
+	Directory         struct {
+		Kind string `json:"kind"`
+	} `json:"directory"`
+}
+
+// DecodeResolveResult parses a 200 response body of /v1/resolve-groups.
+func DecodeResolveResult(body []byte) (ResolveResult, error) {
+	var r ResolveResult
 	err := json.Unmarshal(body, &r)
 	return r, err
 }
