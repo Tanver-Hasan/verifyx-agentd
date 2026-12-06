@@ -428,6 +428,8 @@ Starts the connector transport, the heartbeat (every 30 s), route sync (at start
 | `--status-listen <addr>` | `127.0.0.1:7393` | Loopback address of the status listener. `""` turns it off (then `status`, `events`, `doctor`'s running-agent skew and the bundle's live sections cannot reach the agent). |
 | `--tunnel-metrics <addr\|auto>` | `auto` | Loopback address the transport's metrics listener uses. `auto` picks a free `127.0.0.1` port at every start. |
 | `--console-listen <addr>` | `VERIFYX_CONSOLE_LISTEN`, else off | Loopback address of the [local admin console](#local-admin-console), for example `127.0.0.1:7394`. |
+| `--route-proxy-listen <addr>` | `VERIFYX_ROUTE_PROXY_LISTEN`, else off | Loopback address of the [route proxy](#route-proxy), for example `127.0.0.1:7395`, which checks every forwarded request against the route allow-list. |
+| `--route-proxy-max-age <duration>` | `VERIFYX_ROUTE_PROXY_MAX_AGE`, else `10m` | How long the route proxy keeps forwarding on a route list that VerifyX has not confirmed (`1m` to `24h`). |
 | `--log-level <level>` | `VERIFYX_LOG_LEVEL`, else `info` | `debug`, `info`, `warn` (or `warning`) or `error`. `debug` also logs the transport's raw output and keeps the last 300 lines for the support bundle's `debug/` section. |
 
 The transport binary is looked for in this order: `--transport`; `VERIFYX_TRANSPORT`; `verifyx-transport` (`verifyx-transport.exe` on Windows) in the same folder as `verifyx-agentd`; `verifyx-transport` on `PATH`. `doctor` shows which one was used. The transport is started with its credential in its environment only (never on its command line), receives only an allow-listed set of environment variables, and is restarted when it exits, waiting 1 second after the first exit and doubling up to 5 minutes. On Linux and Windows the operating system stops the transport if the agent dies.
@@ -607,6 +609,8 @@ The console needs no JavaScript and loads nothing from the network: its pages, c
 | `VERIFYX_TRANSPORT` | Path of the connector transport binary (same as `--transport`). | `verifyx-transport` beside the agent; `/usr/local/libexec/verifyx-transport` in the image | `run`, `doctor`, `bundle` |
 | `VERIFYX_BRIDGE_CONFIG` | Path of the directory bridge config (same as `--bridge-config`). | none (bridge off) | `run`, `doctor`, `bundle`, `directory`, `bridge key`, `config show` |
 | `VERIFYX_CONSOLE_LISTEN` | Loopback address of the local admin console (same as `--console-listen`). | none (console off) | `run` |
+| `VERIFYX_ROUTE_PROXY_LISTEN` | Loopback address of the route proxy (same as `--route-proxy-listen`). | none (proxy off) | `run` |
+| `VERIFYX_ROUTE_PROXY_MAX_AGE` | Maximum age of an unconfirmed route list (same as `--route-proxy-max-age`). | `10m` | `run` |
 | `VERIFYX_LOG_LEVEL` | `debug`, `info`, `warn` or `error` (same as `--log-level`). | `info` | `run` |
 | The name in `ldap.bind_password_env` | The service account's password, when the bridge config names a variable instead of a file. The agent removes it from its own environment as soon as it is read, and it never reaches the transport. | none | `run`, `doctor --bridge-config`, `directory` (not `bundle`, `config show` or `bridge key`, which never read the password) |
 | `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY` (and lower case) | Proxy for the agent's HTTPS clients: enrollment, heartbeat, route sync, the bridge's key fetch and `doctor`'s HTTPS checks. Never used for LDAP. Also passed to the transport. | direct | `enroll`, `run`, `doctor` |
@@ -650,6 +654,15 @@ Every listener is checked at start to be on a loopback address (`127.0.0.0/8`, `
 | Status listener | `127.0.0.1:7393` | always (default) | `--status-listen`; `""` turns it off |
 | Local admin console | off; `127.0.0.1:7394` in the examples | `--console-listen` or `VERIFYX_CONSOLE_LISTEN` is set | the same flag or variable |
 | Transport metrics | a free `127.0.0.1` port, new at each start | always | `--tunnel-metrics 127.0.0.1:<port>` |
+| Route proxy | off; `127.0.0.1:7395` in the examples | `--route-proxy-listen` or `VERIFYX_ROUTE_PROXY_LISTEN` is set | the same flag or variable |
+
+### Route proxy
+
+`run --route-proxy-listen 127.0.0.1:7395` puts the agent in the data path. The connector transport forwards each route to this loopback address, with the Host header set to the route's upstream `host:port`. The proxy forwards a request only when a route in the allow-list has that scheme, host and port, and only to that upstream. Anything else gets `403`. The directory bridge's route is checked like any other.
+
+It refuses every request (`403`) when there is no route list yet, when the list was emptied (revoked, invalid or unreadable), or when VerifyX has not confirmed the list for longer than `--route-proxy-max-age` (10 minutes by default; route syncs run every 30 seconds). Redirects are passed back and never followed. Hop-by-hop and `Proxy-*` headers are removed in both directions. WebSocket and other upgrades are refused. TLS to an `https` upstream is always verified against the system's trusted roots. `status` shows a `route proxy` line, and the overview of the console shows it under *Route enforcement*.
+
+The proxy is off by default, and nothing changes until VerifyX registers the proxy's address as each route's target.
 
 ### Outbound connections
 

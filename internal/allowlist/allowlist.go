@@ -1,5 +1,13 @@
 // Package allowlist fetches and stores the connector's declared routes so the
-// daemon can enforce the route allow-list locally.
+// daemon can enforce the route allow-list locally (package routeproxy).
+//
+// Freshness: the store remembers when the control plane last confirmed the
+// list in force (View.SyncedAt): every successful Fetch, or, after a restart,
+// the modification time of the persisted file, which every successful Fetch
+// rewrites. A network error, 5xx or 429 keeps the last list but does not
+// confirm it, so a consumer that enforces a maximum age (the route proxy,
+// 10 minutes by default) refuses everything once the control plane has been
+// unreachable for longer than that.
 package allowlist
 
 import (
@@ -53,7 +61,43 @@ type Store struct {
 	// ("" when the current list came from a valid document or nothing has
 	// been synced yet).
 	failClosed string
+	// syncedAt is when the control plane last confirmed the list in force
+	// (zero: never, or unknown).
+	syncedAt time.Time
+	// version counts replacements of the list, so a consumer can cache
+	// what it derives from one View.
+	version uint64
+	now     func() time.Time
 }
+
+// View is the list in force at one moment, for enforcement.
+type View struct {
+	Routes []Route
+	// SyncedAt is when the control plane last confirmed this list; zero
+	// when it never has (nothing synced or loaded yet, or the persisted
+	// file's time is unusable).
+	SyncedAt time.Time
+	// FailClosedReason is set when the list was emptied to deny every
+	// route (see State).
+	FailClosedReason string
+	// Version changes whenever the list is replaced.
+	Version uint64
+}
+
+// Current returns the routes in force with their freshness, read together.
+func (s *Store) Current() View {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	v := View{Routes: make([]Route, 0, len(s.routes)), SyncedAt: s.syncedAt, FailClosedReason: s.failClosed, Version: s.version}
+	for _, r := range s.routes {
+		v.Routes = append(v.Routes, r)
+	}
+	return v
+}
+
+// maxFutureMTime is how far in the future a persisted file's modification
+// time may be before Load treats the list's age as unknown.
+const maxFutureMTime = time.Minute
 
 // Fail-closed reasons reported by State.
 const (
@@ -73,6 +117,8 @@ type State struct {
 	// FailClosedReason then says which.
 	FailClosed       bool
 	FailClosedReason string
+	// SyncedAt is View.SyncedAt.
+	SyncedAt time.Time
 }
 
 // State returns the current route counts and fail-closed state.
@@ -84,6 +130,7 @@ func (s *Store) State() State {
 		CountByKind:      map[string]int{KindAgent: 0, KindFirstParty: 0},
 		FailClosed:       s.failClosed != "",
 		FailClosedReason: s.failClosed,
+		SyncedAt:         s.syncedAt,
 	}
 	for _, r := range s.routes {
 		st.CountByKind[r.Kind]++
@@ -121,7 +168,7 @@ func ErrorKind(err error) string {
 
 // NewStore returns a store backed by the given JSON file (may not exist yet).
 func NewStore(path string) *Store {
-	return &Store{routes: map[string]Route{}, path: path}
+	return &Store{routes: map[string]Route{}, path: path, now: time.Now}
 }
 
 // Get returns the route declaration for routeName, or false when undeclared.
@@ -153,19 +200,24 @@ func (s *Store) Count() int {
 // Load restores the last persisted allow-list. A missing file leaves the store
 // empty (nothing synced yet). A file that cannot be read, parsed, or validated
 // empties the store and returns an error: an unusable allow-list denies every
-// route rather than allowing any.
+// route rather than allowing any. The list's SyncedAt is the file's
+// modification time (zero when that is more than a minute in the future).
 func (s *Store) Load() error {
 	raw, err := os.ReadFile(s.path)
 	if errors.Is(err, fs.ErrNotExist) {
-		s.replace(map[string]Route{}, "")
+		s.replace(map[string]Route{}, "", time.Time{})
 		return nil
 	}
 	fail := func(err error) error {
-		s.replace(map[string]Route{}, FailClosedLoadFailed)
+		s.replace(map[string]Route{}, FailClosedLoadFailed, time.Time{})
 		return fmt.Errorf("routes load: %w", err)
 	}
 	if err != nil {
 		return fail(err)
+	}
+	var synced time.Time
+	if info, err := os.Stat(s.path); err == nil && !info.ModTime().After(s.now().Add(maxFutureMTime)) {
+		synced = info.ModTime()
 	}
 	var stored map[string]Route
 	if err := json.Unmarshal(raw, &stored); err != nil {
@@ -182,7 +234,7 @@ func (s *Store) Load() error {
 	if err != nil {
 		return fail(err)
 	}
-	s.replace(next, "")
+	s.replace(next, "", synced)
 	return nil
 }
 
@@ -231,7 +283,7 @@ func (s *Store) Fetch(ctx context.Context, controlPlane, connectorID, agentToken
 	if err != nil {
 		return invalid(err)
 	}
-	s.replace(next, "")
+	s.replace(next, "", s.now())
 	return s.persist()
 }
 
@@ -241,17 +293,19 @@ var fetchClient = egress.Client(15 * time.Second)
 // denyAll empties the allow-list in memory and on disk, records reason, and
 // returns cause.
 func (s *Store) denyAll(reason string, cause error) error {
-	s.replace(map[string]Route{}, reason)
+	s.replace(map[string]Route{}, reason, time.Time{})
 	if err := s.persist(); err != nil {
 		return errors.Join(cause, err)
 	}
 	return cause
 }
 
-func (s *Store) replace(next map[string]Route, failClosed string) {
+func (s *Store) replace(next map[string]Route, failClosed string, syncedAt time.Time) {
 	s.mu.Lock()
 	s.routes = next
 	s.failClosed = failClosed
+	s.syncedAt = syncedAt
+	s.version++
 	s.mu.Unlock()
 }
 

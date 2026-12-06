@@ -181,6 +181,21 @@ func writeDependencyLines(w io.Writer, s *status.Snapshot, now time.Time) {
 	}
 	line("routes", routeState, routes)
 
+	p := s.RouteProxy
+	switch {
+	case !p.Enabled:
+		line("route proxy", "off", "not configured: requests are not checked locally against the allow-list")
+	case !p.Enforcing:
+		line("route proxy", "not serving", p.Listen)
+	default:
+		state, detail := "enforcing", fmt.Sprintf("%s, list confirmed %s", p.Listen, ago(p.ListConfirmedAt, now))
+		if !p.Allowing {
+			state, detail = "refusing", p.Listen+", refusing every request ("+p.RefusingReason+")"
+		}
+		line("route proxy", state, fmt.Sprintf("%s; %d forwarded, %d refused, %d upstream failure(s)",
+			detail, p.Requests.Forwarded, p.Requests.Refused, p.Requests.UpstreamFailed))
+	}
+
 	b := s.Bridge
 	if !b.Enabled {
 		line("bridge", "off", "not configured")

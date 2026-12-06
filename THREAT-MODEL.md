@@ -327,3 +327,34 @@ The state file holds the transport credential and the agent credential, `bridge-
 
 - `internal/localfile/localfile_windows_test.go`: a file written under a folder that grants Users read has a protected DACL with exactly SYSTEM, Administrators and the current account, also after it is replaced; an inherited Users entry is refused with the icacls fix.
 - `internal/bridge/credkey/ring_windows_test.go`, `internal/config/config_windows_test.go`, `internal/doctor/fileaccess_windows_test.go`, and the Unix mode tests beside them.
+
+## T15. A request through the connector reaches an upstream that is not on the route allow-list
+
+**Severity:** high · **Status:** partial
+
+The route allow-list says which upstreams on the customer network VerifyX may reach through this connector. While the transport dials each upstream itself, nothing on the customer host checks a request against that list: a control-plane bug, a mis-registered route or a compromised tunnel configuration could point traffic at any host the agent's machine can reach (another internal service, a cloud metadata address, the agent's own status listener or console). Once VerifyX sends requests through the route proxy, the proxy must forward only to listed upstreams. It must also refuse everything when the list cannot be trusted, and must not let a caller choose where it dials.
+
+### Controls
+
+- Off by default (`run --route-proxy-listen`). Its own loopback listener and handler, separate from the bridge, the status listener and the console. A non-loopback address is refused before listening, and the bound address is checked again. (`internal/routeproxy/routeproxy.go`, `internal/loopback`)
+- Every request is matched against the list in force by scheme, host and port. The target comes from the Host header (port required) or from an absolute-form request line. Host names are compared case-insensitively and IP literals as IPs; nothing is resolved for matching. A malformed authority (userinfo, a path, a signed or out-of-range port, control characters) is refused. The directory bridge's `first_party` route gets no exception. An upstream with userinfo, a path, a query or a fragment is never matched. CONNECT and upgrade requests are refused, and so is a route that points back at the proxy itself. (`internal/routeproxy/routeproxy.go`)
+- The proxy fails closed. It refuses everything when nothing was synced or loaded, when the list was emptied (revoked, invalid or unreadable, see `internal/allowlist`), or when the control plane has not confirmed the list for longer than the maximum age (10 minutes by default, 1 minute to 24 hours). The age is measured from the last successful sync, or from the persisted file's modification time after a restart. A modification time more than a minute in the future counts as never confirmed. (`internal/allowlist/allowlist.go`, `internal/routeproxy/routeproxy.go`)
+- The dial is pinned. The outbound request goes to the matched route's upstream with the Host header taken from the list. The dialer refuses any address other than that route's `host:port`. No HTTP(S)_PROXY is used, so the environment cannot redirect it. Redirects are returned to the caller and never followed. Connect, TLS handshake and response-header timeouts apply. TLS uses the standard library client with full verification, and there is no option to skip it. (`internal/routeproxy/routeproxy.go`)
+- Hop-by-hop headers (Connection and the headers it names, Keep-Alive, TE except `trailers`, Trailer, Transfer-Encoding, Upgrade) and every `Proxy-*` header are removed in both directions, so a caller cannot smuggle proxy credentials or connection options to the upstream, and the upstream cannot send them back. (`internal/routeproxy/routeproxy.go`)
+- Logs and status carry reason codes, counts, route names and durations only. A refusal is logged at most once per reason every 10 seconds, so a flood cannot fill the log. No header value, path, query, body or caller-supplied Host is logged. (`internal/routeproxy/routeproxy.go`, `internal/status/status.go`)
+- `status`, `status --json` (`route_proxy`) and the console overview show whether the proxy is enforcing and whether it refuses everything. An enabled proxy that is not serving, or that refuses everything, makes the agent degraded (`route_proxy_not_forwarding`). Neither is sent in the health report yet (see T9). (`internal/status/status.go`, `internal/console/pages.go`, `internal/healthreport/healthreport.go`)
+
+### Gaps
+
+- Not effective until VerifyX registers the proxy's address as each route's target and sets the Host header to the route's upstream. Until then, and on installs without `--route-proxy-listen`, the transport still dials upstreams directly.
+- The route's `allow.methods` and `allow.paths` are not enforced here. Only scheme, host and port are checked.
+- Any local process can send requests to the proxy. It reaches only listed upstreams, which that process could reach directly anyway.
+- Host names are resolved by the host's resolver at dial time, so whoever controls the customer's DNS for a listed name controls where it dials.
+- https upstreams are verified against the system roots only. A private CA must be in the system store, because there is no CA bundle option.
+- WebSocket and other upgraded connections are refused, not proxied.
+
+### Tests
+
+- `internal/routeproxy/routeproxy_test.go`: a listed route is forwarded (plain and verified TLS; an untrusted certificate gives 502); a `first_party` route is matched like any other; an unlisted host, a wrong port, a wrong or unknown scheme, CONNECT and upgrades are refused with 403; a missing, stale (clock and file age) or unreadable list refuses everything; Host spoofs and malformed authorities are refused, and an absolute-form request line wins over the Host header; a route back to the proxy is refused; unusable upstreams are never matched; the dial is pinned; hop-by-hop and `Proxy-*` headers are stripped both ways; a redirect is not followed; non-loopback listen addresses are refused; logs hold no Authorization value, cookie, path, query or caller Host; refusal logs are rate limited.
+- `internal/allowlist/freshness_test.go`: the sync time moves only on a confirmed list; it survives a 5xx; after a restart it is the file time; a future file time and a list emptied to deny all count as never confirmed.
+- `internal/status/status_test.go`, `internal/healthreport/healthreport_test.go`, `internal/console/pages_test.go`, `cmd/verifyx-agentd/status_cmd_test.go`, `cmd/verifyx-agentd/routeproxy_cmd_test.go`.
