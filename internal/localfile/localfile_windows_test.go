@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/localfile/localfiletest"
@@ -122,4 +123,43 @@ func hasSID(sec *fileSecurity, sid string) bool {
 		}
 	}
 	return false
+}
+
+// OpenRead must succeed while another handle with DELETE access is open on
+// the file, as MoveFileW's is for a moment after CreateOwnerOnly puts the
+// file in place; os.Open fails then with ERROR_SHARING_VIOLATION.
+func TestOpenReadSharesDelete(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "secret")
+	if err := CreateOwnerOnly(path, []byte("content")); err != nil {
+		t.Fatal(err)
+	}
+	name, err := syscall.UTF16PtrFromString(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const deleteAccess = 0x00010000 // DELETE
+	h, err := syscall.CreateFile(name, deleteAccess,
+		syscall.FILE_SHARE_READ|syscall.FILE_SHARE_WRITE|syscall.FILE_SHARE_DELETE,
+		nil, syscall.OPEN_EXISTING, syscall.FILE_ATTRIBUTE_NORMAL, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = syscall.CloseHandle(h) }()
+
+	if f, err := os.Open(path); err == nil {
+		_ = f.Close()
+		t.Log("os.Open shares delete on this Go version")
+	} else if !errors.Is(err, syscall.Errno(32)) { // ERROR_SHARING_VIOLATION
+		t.Fatalf("os.Open: %v", err)
+	}
+	f, err := OpenRead(path)
+	if err != nil {
+		t.Fatalf("OpenRead with a DELETE handle open: %v", err)
+	}
+	defer f.Close()
+	buf := make([]byte, 16)
+	n, err := f.Read(buf)
+	if err != nil || string(buf[:n]) != "content" {
+		t.Fatalf("read %q, %v", buf[:n], err)
+	}
 }

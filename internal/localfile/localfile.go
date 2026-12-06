@@ -170,3 +170,13 @@ func CheckOwnerOnly(path string) error {
 	}
 	return nil
 }
+
+// OpenRead opens path for reading. On Windows it also shares delete access
+// (FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE), which os.Open does
+// not: CreateOwnerOnly's MoveFileW, and WriteOwnerOnly's rename, hold a
+// handle with DELETE access on the file for a moment after it already has
+// its final name, and an open that does not share delete fails then with
+// ERROR_SHARING_VIOLATION. Sharing delete lets the file be renamed or
+// replaced while it is read; the reader keeps the content it opened. On
+// Unix it is os.Open. It checks nothing: loaders call CheckOwnerOnly first.
+func OpenRead(path string) (*os.File, error) { return openRead(path) }
