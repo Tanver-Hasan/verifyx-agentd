@@ -35,6 +35,10 @@ const (
 	// duration 5 minutes) that applies to the user "psouser".
 	PSODN     = "CN=fgpp,CN=Password Settings Container,CN=System,DC=corp,DC=example"
 	PSOUserDN = "CN=psouser,OU=People,DC=corp,DC=example"
+	// SmartcardDN is a user whose userAccountControl has SMARTCARD_REQUIRED
+	// (0x40000; NORMAL_ACCOUNT | SMARTCARD_REQUIRED = 262656). It binds with
+	// StatePass, which a real smart-card-only account never could.
+	SmartcardDN = "CN=smartcard,OU=People,DC=corp,DC=example"
 )
 
 // SetAttr replaces an attribute of the entry dn (for example the domain
@@ -96,7 +100,14 @@ var PPolicyUsers = []PPolicyUser{{"pplocked", "account_locked"}, {"ppexpired", "
 var StateUsers = []StateUser{
 	{"locked", "775"}, {"disabled", "533"}, {"pwexpired", "532"}, {"mustchange", "773"},
 	{"acctexpired", "701"}, {"logonhours", "530"}, {"workstation", "531"}, {"nosuchuser", "525"},
+	{"protected", "52f"}, {"toomanysids", "568"}, {"nologonright", "569"},
 }
+
+// AnyPasswordSubCodes are the sub-codes the fixture returns whatever the
+// password: 775 (locked, measured) and 52f (Protected Users: the simple
+// bind's NTLM path is refused before a password is judged; reported, not
+// measured).
+var AnyPasswordSubCodes = map[string]bool{"775": true, "52f": true}
 
 func user(dn, sam string, guid byte, rid uint32) *Entry {
 	return &Entry{DN: dn, Attrs: map[string][][]byte{
@@ -129,7 +140,8 @@ func group(dn, name string, guid byte, rid uint32, members ...string) *Entry {
 // primary group Domain Users, memberOf also listing a group outside the base
 // DN), one user per account state (the locked one is refused whatever the
 // password, like data 775), two users sharing a mail address, a user under
-// a fine-grained password policy, and a user in manyGroups groups.
+// a fine-grained password policy, a smart-card-only user (SmartcardDN), and
+// a user in manyGroups groups.
 func (s *Server) ADFixture(manyGroups int) {
 	s.AD = true
 	s.NamingContexts = []string{BaseDN, ConfigNC, SchemaNC, DomainDNSNC, ForestDNSNC}
@@ -167,9 +179,13 @@ func (s *Server) ADFixture(manyGroups int) {
 		u.Password = StatePass
 		u.BindCode = 49 // invalidCredentials, refined by the AD sub-code
 		u.BindDiag = ADBindDiag(st.Sub)
-		u.BindAnyPassword = st.Sub == "775"
+		u.BindAnyPassword = AnyPasswordSubCodes[st.Sub]
 		entries = append(entries, u)
 	}
+	sc := user(SmartcardDN, "smartcard", 0x98, 1701)
+	sc.Password = StatePass
+	sc.Attrs["userAccountControl"] = b("262656")
+	entries = append(entries, sc)
 	pso := user(PSOUserDN, "psouser", 0x99, 1700)
 	pso.Password = StatePass
 	pso.Attrs["msDS-ResultantPSO"] = b(PSODN)

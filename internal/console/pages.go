@@ -392,7 +392,7 @@ var resultMeanings = map[string]string{
 	bridge.ResultPasswordExpired:    "Password expired",
 	bridge.ResultMustChangePassword: "Password must be changed first",
 	bridge.ResultAccountExpired:     "Account expired",
-	bridge.ResultLogonNotPermitted:  "Sign-in not permitted (hours or workstation)",
+	bridge.ResultLogonNotPermitted:  "Sign-in not permitted (hours, workstation or account restriction)",
 	bridge.ResultDirectoryDown:      "The directory could not be reached",
 	bridge.ResultThrottled:          "Paused by the failure limit; the directory was not contacted",
 	"other":                         "Other result codes",

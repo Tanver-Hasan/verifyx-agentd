@@ -228,6 +228,16 @@ func cmdDirectoryVerify(args []string, out io.Writer) error {
 	return nil
 }
 
+// causeExplanations explain a logon_not_permitted cause to the operator
+// running "directory verify" on the host. The cause is not part of the
+// HTTP response.
+var causeExplanations = map[string]string{
+	bridge.CauseAccountRestriction:  "the directory refused the account (AD data 52f); a member of Protected Users cannot sign in with a password through an LDAP bind",
+	bridge.CauseSmartcardRequired:   "the account requires a smart card (userAccountControl SMARTCARD_REQUIRED), so its password is random; no bind was tried",
+	bridge.CauseTooManySIDs:         "the user is in too many groups for a logon token (AD data 568); reduce the user's group memberships",
+	bridge.CauseLogonTypeNotGranted: "the account lacks the network logon right on the domain controller (AD data 569), for example through \"Deny access to this computer from the network\"",
+}
+
 func writeVerifyResult(out io.Writer, res *bridge.VerifyResult) {
 	fmt.Fprintf(out, "result:    %s\n", res.Result)
 	pv := "no (the directory's answer does not confirm the password)"
@@ -238,6 +248,9 @@ func writeVerifyResult(out io.Writer, res *bridge.VerifyResult) {
 	fmt.Fprintf(out, "directory: %s\n", res.DirectoryKind)
 	if res.RetryAfterSeconds > 0 {
 		fmt.Fprintf(out, "retry in:  %d s (the bridge stops before the directory locks the account)\n", res.RetryAfterSeconds)
+	}
+	if why, ok := causeExplanations[res.Cause]; ok {
+		fmt.Fprintf(out, "cause:     %s\n", why)
 	}
 	if res.User == nil {
 		return
