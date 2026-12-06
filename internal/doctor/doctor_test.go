@@ -304,3 +304,28 @@ func TestBridgeConfigWarnsOnDroppedSecretAttributes(t *testing.T) {
 		t.Fatalf("later checks must still run: jwks = %+v", m["bridge_jwks"])
 	}
 }
+
+// SkipDirectory keeps the bridge config, issuer and HPKE key checks and
+// reports nothing that would contact the directory.
+func TestBridgeChecksSkipDirectory(t *testing.T) {
+	srv := issuer(t, nil)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	refused := ln.Addr().String()
+	_ = ln.Close()
+	m := byName(Run(context.Background(), Options{SkipEgress: true, BridgeConfig: bridgeConfig(t, srv, refused, ""),
+		StateDir: t.TempDir(), HTTPClient: srv.Client(), SkipDirectory: true}))
+	for name, want := range map[string]string{"bridge_config": StatusOK, "proxy:jwks": StatusOK, "bridge_jwks": StatusOK,
+		"bridge_hpke_key": StatusWarn} {
+		if m[name].Status != want {
+			t.Errorf("%s = %+v, want %s", name, m[name], want)
+		}
+	}
+	for _, name := range []string{"ldap_tcp", "ldap_tls", "ldap_bind", "ldap_base_dn", "ldap_lockout_policy"} {
+		if r, ok := m[name]; ok {
+			t.Errorf("%s reported with SkipDirectory: %+v", name, r)
+		}
+	}
+}
