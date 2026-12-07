@@ -243,6 +243,14 @@ func writeDependencyLines(w io.Writer, s *status.Snapshot, now time.Time) {
 		}
 	}
 	line("bridge key", word(b.HPKEKey.KID != ""), key)
+	rkey := "none yet"
+	if b.ResponseKey.KID != "" {
+		rkey = "kid " + b.ResponseKey.KID + ", created " + ago(b.ResponseKey.CreatedAt, now)
+		if b.ResponseKey.PreviousKID != "" {
+			rkey += "; previous kid " + b.ResponseKey.PreviousKID + " published until " + b.ResponseKey.PreviousNotAfter.UTC().Format(time.RFC3339)
+		}
+	}
+	line("response key", word(b.ResponseKey.KID != ""), rkey)
 	auth := fmt.Sprintf("%d check(s)", b.Authentications.Total)
 	if b.Authentications.Total > 0 {
 		codes := make([]string, 0, len(b.Authentications.ByResult))

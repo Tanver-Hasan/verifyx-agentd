@@ -97,6 +97,9 @@
 //	bridge.authentications.throttled_users  users the failure throttle is pausing now (a count; never who)
 //	bridge.hpke_key.kid, bridge.hpke_key.created_at   the current password-encryption key ("" / null when none)
 //	bridge.hpke_key.previous_kid, bridge.hpke_key.previous_not_after   the rotated-out key during its grace period
+//	bridge.response_key.kid, bridge.response_key.created_at   the current response-signing key ("" / null when none)
+//	bridge.response_key.previous_kid, bridge.response_key.previous_not_after   the rotated-out key, still published
+//	                                  (never signing) during its grace period
 //	bridge.lockout.policy             directory lockout policy the bridge read: "domain" | "unreadable" |
 //	                                  "not_active_directory" | "unknown" (not read yet)
 //	bridge.lockout.directory_threshold            the domain's lockoutThreshold (0: never locks); null when unknown
@@ -311,6 +314,7 @@ type Bridge struct {
 	Requests                Requests        `json:"requests"`
 	Authentications         Authentications `json:"authentications"`
 	HPKEKey                 HPKEKey         `json:"hpke_key"`
+	ResponseKey             ResponseKey     `json:"response_key"`
 	Lockout                 Lockout         `json:"lockout"`
 }
 
@@ -341,6 +345,15 @@ type Authentications struct {
 
 // HPKEKey describes the bridge's password-encryption key (public facts only).
 type HPKEKey struct {
+	KID              string     `json:"kid"`
+	CreatedAt        *time.Time `json:"created_at"`
+	PreviousKID      string     `json:"previous_kid"`
+	PreviousNotAfter *time.Time `json:"previous_not_after"`
+}
+
+// ResponseKey describes the bridge's response-signing key (public facts
+// only).
+type ResponseKey struct {
 	KID              string     `json:"kid"`
 	CreatedAt        *time.Time `json:"created_at"`
 	PreviousKID      string     `json:"previous_kid"`
@@ -720,6 +733,15 @@ func (r *Registry) BridgeHPKEKey(kid string, createdAt time.Time, previousKID st
 	r.bridge.HPKEKey = HPKEKey{KID: kid, CreatedAt: &c, PreviousKID: previousKID, PreviousNotAfter: copyTime(previousNotAfter)}
 }
 
+// BridgeResponseKey records the bridge's current response-signing key and,
+// during its grace period, the previous one (previousKID "" when none).
+func (r *Registry) BridgeResponseKey(kid string, createdAt time.Time, previousKID string, previousNotAfter *time.Time) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	c := createdAt.UTC()
+	r.bridge.ResponseKey = ResponseKey{KID: kid, CreatedAt: &c, PreviousKID: previousKID, PreviousNotAfter: copyTime(previousNotAfter)}
+}
+
 // BridgeLDAPHealth records the result of a directory health check: errKind
 // is "" when reachable, otherwise a short code ("bind_failed" when the
 // directory answered but refused the service account, "unavailable", ...).
@@ -932,6 +954,8 @@ func copyBridge(b Bridge) Bridge {
 	b.Authentications.ByResult = by
 	b.HPKEKey.CreatedAt = copyTime(b.HPKEKey.CreatedAt)
 	b.HPKEKey.PreviousNotAfter = copyTime(b.HPKEKey.PreviousNotAfter)
+	b.ResponseKey.CreatedAt = copyTime(b.ResponseKey.CreatedAt)
+	b.ResponseKey.PreviousNotAfter = copyTime(b.ResponseKey.PreviousNotAfter)
 	b.Lockout.DirectoryThreshold = copyInt(b.Lockout.DirectoryThreshold)
 	b.Lockout.DirectoryDurationSeconds = copyInt(b.Lockout.DirectoryDurationSeconds)
 	b.Lockout.ReadAt = copyTime(b.Lockout.ReadAt)

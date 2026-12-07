@@ -14,15 +14,19 @@ The directory bridge runs on a customer host and turns HTTP calls into LDAP oper
 - Token confusion: typ must be verifyx-bridge+jwt and aud must contain urn:verifyx:connector:<this connector>, so an access token, ID token or a token for another connector signed by the same tenant key is refused. (`internal/bridge/reqauth/reqauth.go`)
 - Replay and tampering: lifetime is at most 120 s, the jti is remembered until expiry in a bounded cache that refuses new tokens when full, and the token is bound to the HTTP method, the path (no query string) and the SHA-256 of the body, compared in constant time. (`internal/bridge/reqauth/reqauth.go`)
 - The bridge listens on a loopback address only, and starts only when a bridge config is passed to agentd run and names the enrolled connector. (`internal/bridge/config.go`, `cmd/verifyx-agentd/main.go`)
+- Forged answers: every response written after the request token verified carries `VerifyX-Bridge-Signature`, an ES256 compact JWS (go-jose) over the request token's jti, the HTTP status and the SHA-256 of the exact body, with a key only the agent holds (`bridge-response.key`, owner-only, rotated with the HPKE key). Another holder of the transport credential, or anything on the tunnel path, can no longer answer in the agent's name or alter an answer (for example turn `invalid_credentials` into `ok`, or change groups) without the Worker noticing, once the Worker verifies it (`testclient.VerifyResponse` is the reference). Responses refused before the token verified (401, 404) are unsigned and carry nothing to trust. (`internal/bridge/server.go`, `internal/bridge/respkey`, `internal/bridge/testclient/respverify.go`)
 
 ### Gaps
 
 - The jti replay cache is per agentd process: after a restart, or with two agents on one connector, a captured token can be replayed once within its 120 s lifetime. mTLS between the tenant Worker and the bridge (approved as a second layer) is not built, and the tenant Worker does not mint these tokens yet.
+- Response signatures protect only once the Worker refuses an unsigned or unverifiable response; until VerifyX enforces them (in progress against the contract in `internal/bridge/doc.go`), a forged answer is still accepted. The response key is not in a hardware or OS key store (as for the HPKE key, T10).
 
 ### Tests
 
 - `internal/bridge/reqauth/reqauth_test.go`
 - `internal/bridge/server_test.go`
+- `internal/bridge/response_signing_test.go`: every route signed and verified, errors after authentication signed, 401 and 404 unsigned, tampered body, jti, status or signature detected, rotation, signing failure.
+- `internal/bridge/respkey/respkey_test.go`: worked vector, permissions, rotation and pruning, concurrent first starts.
 
 ## T2. The bridge's JWKS fetch is redirected, flooded or starved
 
@@ -205,6 +209,7 @@ The agent tells the control plane how it is doing every 30 seconds. A careless r
 ### Gaps
 
 - The report is not signed beyond the agent credential that authenticates the heartbeat. An attacker holding that credential can send any health they like. That is acceptable only because the report grants nothing.
+- The heartbeat also carries the bridge's public keys (`bridge_keys`, `bridge_response_keys`; not part of the health report). Those are trusted for what they are: the keys VerifyX encrypts passwords to and verifies bridge responses with (T11). The bridge's answers themselves no longer rest on the transport credential alone: they are signed with the response key (T1).
 
 ### Tests
 
@@ -248,6 +253,7 @@ If an attacker could make the Worker encrypt to a key the attacker holds, they w
 
 - The public key reaches VerifyX only in the agent's heartbeat, on the agent's own HTTPS connection to the control plane, authenticated by the agent credential, as `bridge_keys` (at most two entries: the current key and, during its grace period, the previous one). The bridge has no route that serves its key. (`internal/heartbeat/heartbeat.go`, `cmd/verifyx-agentd/main.go`)
 - The key id is the SHA-256 of the raw public key, so a kid cannot be paired with a different key without detection. (`internal/bridge/credkey/credkey.go`)
+- The response-signing public key travels the same way, as `bridge_response_keys` (at most two entries; a rotated-out key is published with `not_after` and never signs). Its kid is the RFC 7638 thumbprint of the key. (`internal/heartbeat/heartbeat.go`, `internal/bridge/respkey`)
 
 ### Gaps
 
@@ -256,7 +262,7 @@ If an attacker could make the Worker encrypt to a key the attacker holds, they w
 
 ### Tests
 
-- `internal/heartbeat/heartbeat_test.go`: shape and bound of `bridge_keys`.
+- `internal/heartbeat/heartbeat_test.go`: shape and bound of `bridge_keys`. and `bridge_response_keys`.
 
 ## T12. A captured encrypted password is replayed
 
@@ -309,7 +315,7 @@ Every wrong password the bridge sends counts toward the directory's lockout poli
 
 **Severity:** high · **Status:** mitigated
 
-The state file holds the transport credential and the agent credential, `bridge-hpke.key` decrypts sign-in passwords, and `status.token` and `console.token` open the status listener and the console. On Windows the mode bits do nothing: a file created with the standard library inherits its folder's access list, so under a shared or loosely set folder `BUILTIN\Users` could read all of them (found in the first real Active Directory test).
+The state file holds the transport credential and the agent credential, `bridge-hpke.key` decrypts sign-in passwords, `bridge-response.key` signs the bridge's answers, and `status.token` and `console.token` open the status listener and the console. On Windows the mode bits do nothing: a file created with the standard library inherits its folder's access list, so under a shared or loosely set folder `BUILTIN\Users` could read all of them (found in the first real Active Directory test).
 
 ### Controls
 

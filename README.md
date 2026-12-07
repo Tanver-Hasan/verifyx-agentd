@@ -347,7 +347,7 @@ For a directory, mount the bridge config, the bind password file and the CA file
 
 There is no Windows service yet; run the agent from a Scheduled Task (for example as `SYSTEM`, at startup). Keep its files in a folder of their own, such as `C:\ProgramData\verifyx-agentd`, and pass `--state C:\ProgramData\verifyx-agentd\state.json` (or set `VERIFYX_AGENTD_STATE`) to every command.
 
-- Enroll from an elevated prompt or as the task's account. The agent writes the state file, `bridge-hpke.key`, `status.token` and `console.token` with an access list for SYSTEM, Administrators and the account that wrote them only, whatever the folder allows, so an administrator can enroll and a `SYSTEM` task can run it.
+- Enroll from an elevated prompt or as the task's account. The agent writes the state file, `bridge-hpke.key`, `bridge-response.key`, `status.token` and `console.token` with an access list for SYSTEM, Administrators and the account that wrote them only, whatever the folder allows, so an administrator can enroll and a `SYSTEM` task can run it.
 - Restrict the bind password file yourself, for example `icacls C:\ProgramData\verifyx-agentd\bind.pw /inheritance:r /grant:r *S-1-5-18:F *S-1-5-32-544:F`.
 - Run `verifyx-agentd doctor --state ... --bridge-config ...`: the `file_access:*` lines show who else can read each secret file and the `icacls` command that fixes it, and `ldap_lockout_policy` shows the domain's lockout threshold and the failure budget the bridge will use.
 - A Scheduled Task does not keep the agent's log output. See [Logs](#logs) for a way to keep it in a file.
@@ -377,7 +377,7 @@ A proxy that inspects TLS on these connections will break the agent.
 verifyx-agentd <command> [flags]
 ```
 
-Run any command with `--help` for its flags. Flags take one or two dashes (`-state` and `--state` are the same). Every command that takes `--state` uses, when it is not given, `VERIFYX_AGENTD_STATE`, else `~/.verifyx-agentd/state.json` in the home folder of the account that runs it. The files the agent keeps beside the state file (`routes.json`, `bridge-hpke.key`, `status.token`, `console.token`) are found from that path, so pass the same `--state` to every command.
+Run any command with `--help` for its flags. Flags take one or two dashes (`-state` and `--state` are the same). Every command that takes `--state` uses, when it is not given, `VERIFYX_AGENTD_STATE`, else `~/.verifyx-agentd/state.json` in the home folder of the account that runs it. The files the agent keeps beside the state file (`routes.json`, `bridge-hpke.key`, `bridge-response.key`, `status.token`, `console.token`) are found from that path, so pass the same `--state` to every command.
 
 Exit codes:
 
@@ -543,17 +543,17 @@ Exit codes: 0 for a result (`test`, `lookup`) or for `ok` (`verify`); 1 for a di
 
 ### bridge key show, rotate
 
-Shows or replaces the bridge's password-encryption key in `bridge-hpke.key` beside the state file. Neither prints the private key.
+Shows or replaces the bridge's password-encryption key (`bridge-hpke.key`) and its response-signing key (`bridge-response.key`), both beside the state file. `rotate` always rotates both. Neither command prints a private key.
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
-| `--state <path>` | see above | Locates `bridge-hpke.key`. |
-| `--bridge-config <path>` | `VERIFYX_BRIDGE_CONFIG` | Read for `hpke.previous_key_grace` only (no password is read). |
-| `--json` | off | `show` only: prints `{"bridge_keys": [...]}` as the heartbeat sends them. |
+| `--state <path>` | see above | Locates `bridge-hpke.key` and `bridge-response.key`. |
+| `--bridge-config <path>` | `VERIFYX_BRIDGE_CONFIG` | Read for `hpke.previous_key_grace` only, which applies to both keys (no password is read). |
+| `--json` | off | `show` only: prints `{"bridge_keys": [...], "bridge_response_keys": [...]}` as the heartbeat sends them (`bridge_response_keys` is left out while there is no response key). |
 
-`show` prints, for the current key and any previous key in its grace period, the key id (`kid`), the suite (DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, ChaCha20-Poly1305), the public key, the creation time and, for the previous key, when it stops working. It fails when no key exists yet.
+`show` prints, for the current key and any previous key in its grace period, the key id (`kid`), the suite (DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, ChaCha20-Poly1305), the public key, the creation time and, for the previous key, when it stops working. It fails when no key exists yet. It then prints the response-signing key the same way (key id, ES256 on P-256, the public coordinates `x` and `y`, the creation time and, for the previous key, until when it stays published), or `none yet` when the agent has not started with the bridge since response signing was added.
 
-`rotate` creates a new current key; the old current key becomes the previous key until `hpke.previous_key_grace` (24 h by default) has passed, replacing any older previous key. A running agent picks the new key up and publishes it with its next heartbeat (within 30 s). Pass the same `--bridge-config` the agent uses: these commands remove a previous key whose grace period has passed, measured with the grace they are given (24 h without a config).
+`rotate` creates a new current key; the old current key becomes the previous key until `hpke.previous_key_grace` (24 h by default) has passed, replacing any older previous key. The response-signing key rotates with it: the new key signs from then on, and the old one stays published for the same grace period but signs nothing. A running agent picks the new key up and publishes it with its next heartbeat (within 30 s). Pass the same `--bridge-config` the agent uses: these commands remove a previous key whose grace period has passed, measured with the grace they are given (24 h without a config).
 
 ### config show
 
@@ -634,6 +634,7 @@ The transport receives only an allow-list of the agent's environment: the variab
 | `routes.json.fail-closed` | Beside the state file | `run`, when the control plane revokes the connector (401, 403, 404) or sends an invalid route list; removed at the next successful sync | The fail-closed reason (no secrets) | Mode 0600 on Linux | Present: the agent keeps denying all routes after a restart until the next successful sync. |
 | `bridge-hpke.key` | Beside the state file | `run` with a bridge config (first start), or `bridge key rotate` | The bridge's password-encryption private keys (current and previous) | Owner-only | `run` and `bridge key` refuse it. Restrict it, then run `bridge key rotate`. |
 | `bridge-account-ref.key` | Beside the state file | `run` with a bridge config (first start) | A random key that turns an account's immutable id into the opaque `account_ref` VerifyX uses to count failed sign-ins per account | Owner-only | `run` refuses it. Restrict it; if others may have read it, delete it (a new key is made at the next start, and failure counts start over). |
+| `bridge-response.key` | Beside the state file | `run` with a bridge config (first start), or `bridge key rotate` | The bridge's response-signing private keys (current and, during its grace period, the previous one, which no longer signs) | Owner-only | `run` and `bridge key` refuse it. Restrict it, then run `bridge key rotate`. |
 | `status.token` | Beside the state file | `run`, at every start, while the status listener is on; removed on a clean stop | The status listener's address and a random token | Owner-only | Only accounts that can read it can use `status`, `events`, `doctor`'s skew reading and `bundle`'s live sections. A file left behind after a crash is reported and replaced at the next start. |
 | `console.token` | Beside the state file | `run` with `--console-listen`; removed on a clean stop | The console's address and its current one-time sign-in code | Owner-only | Only accounts that can read it can sign in to the console. |
 | Bridge config | `--bridge-config` or `VERIFYX_BRIDGE_CONFIG` | You | The [bridge configuration](#bridge-configuration-reference) (JSON, at most 1 MiB) | Not checked by the agent; keep it writable by administrators only | An invalid file stops `run`. |
@@ -678,7 +679,7 @@ The proxy is off by default, and nothing changes until VerifyX registers the pro
 
 ## Protecting the agent's files
 
-The agent's secret files (the state file with the transport credential and agent credential, `bridge-hpke.key`, `bridge-account-ref.key`, `status.token` and `console.token`) are written owner-only and atomically. On Linux that is mode 0600. On Windows the agent creates each file with a protected access list (nothing inherited from the folder) that gives full control only to SYSTEM, the Administrators group and the account the agent runs as, which also becomes the owner, so the files stay private even in a folder that `Users` can read. The agent refuses to load the state file or the key when anyone else can read or change it; `doctor` reports each file and the bind password file you provide, with the exact command to fix it, for example:
+The agent's secret files (the state file with the transport credential and agent credential, `bridge-hpke.key`, `bridge-account-ref.key`, `bridge-response.key`, `status.token` and `console.token`) are written owner-only and atomically. On Linux that is mode 0600. On Windows the agent creates each file with a protected access list (nothing inherited from the folder) that gives full control only to SYSTEM, the Administrators group and the account the agent runs as, which also becomes the owner, so the files stay private even in a folder that `Users` can read. The agent refuses to load the state file or the key when anyone else can read or change it; `doctor` reports each file and the bind password file you provide, with the exact command to fix it, for example:
 
 ```powershell
 icacls "C:\ProgramData\verifyx-agentd\state.json" /inheritance:r /grant:r *S-1-5-18:F *S-1-5-32-544:F *<agent account SID>:F /remove *S-1-5-32-545
@@ -740,6 +741,8 @@ Off unless you pass a bridge config. When on, it:
 Use a dedicated, read-only directory account that is not an administrator.
 
 The password-encryption key is created on first start as `bridge-hpke.key` beside the state file (owner-only, see [Protecting the agent's files](#protecting-the-agents-files)). Its public half goes to VerifyX with the heartbeat, over the agent's own HTTPS connection, never through the tunnel. Rotate it with `verifyx-agentd bridge key rotate`.
+
+The bridge signs every answer to an authenticated request (header `VerifyX-Bridge-Signature`, ES256), so VerifyX can tell this agent's answers from forged or altered ones. The signing key is created on first start as `bridge-response.key` beside the state file (owner-only), its public half goes to VerifyX with the heartbeat in the same way, and `verifyx-agentd bridge key rotate` rotates it together with the password-encryption key.
 
 On Active Directory, a sign-in result that reveals account state (disabled, expired, password expired, must change password, outside logon hours or workstations) is reported with `password_verified: true`, because Active Directory returns those codes only for the right password (measured on Windows Server 2025; a locked account, code 775, is reported whatever the password and stays `false`). Set `ldap.trust_account_state_codes` to `false` to report all of them as not verified.
 
@@ -1096,7 +1099,7 @@ See [Health endpoints](#health-endpoints). In short: `/healthz` and `status --li
 | `control_plane` | `last_heartbeat_attempt_at`, `last_heartbeat_success_at`, `last_http_status`, `consecutive_failures`, `last_error_kind` (for example `timeout`, `dns`, `tls`, `connect_failed`, `proxy_failed`, `http_status`), `health_report` (`stored`, `rejected`, `absent` or `unknown`), `clock_skew_seconds` |
 | `routes` | `count`, `count_by_kind` (`agent`, `first_party`), `last_sync_attempt_at`, `last_sync_success_at`, `last_sync_error_kind`, `fail_closed`, `fail_closed_reason` |
 | `tunnel` | `state` (`starting`, `running`, `backing_off`, `stopped`), `restart_count`, `last_exit_reason`, `transport_version`, `metrics_address`, `ready`, `connections`, `last_metrics_read_at`, `last_metrics_error_kind` |
-| `bridge` | `enabled`, `listen`, `ldap_tls_mode`, `ldap_server_name`, `ldap_reachable`, `ldap_checked_at`, `open_cursors`, `secret_attributes_dropped` (never-returned names dropped from `ldap.allowed_attributes`; a count), `jwks` (`last_fetch_at`, `last_fetch_ok`, `last_success_at`, `key_count`), `requests` (`authorized`, `denied`, `denied_by_reason`), `authentications` (`total`, `by_result`), `hpke_key` (`kid`, `created_at`, `previous_kid`, `previous_not_after`), `lockout` (`policy`: `domain`, `unreadable`, `not_active_directory` or `unknown`; `directory_threshold`, `directory_lockout_duration_seconds`, `configured_max_failures`, `effective_max_failures`, `effective_cooldown_seconds`, `reduced`, `read_at`) |
+| `bridge` | `enabled`, `listen`, `ldap_tls_mode`, `ldap_server_name`, `ldap_reachable`, `ldap_checked_at`, `open_cursors`, `secret_attributes_dropped` (never-returned names dropped from `ldap.allowed_attributes`; a count), `jwks` (`last_fetch_at`, `last_fetch_ok`, `last_success_at`, `key_count`), `requests` (`authorized`, `denied`, `denied_by_reason`), `authentications` (`total`, `by_result`), `hpke_key` (`kid`, `created_at`, `previous_kid`, `previous_not_after`), `response_key` (the response-signing key: `kid`, `created_at`, `previous_kid`, `previous_not_after`), `lockout` (`policy`: `domain`, `unreadable`, `not_active_directory` or `unknown`; `directory_threshold`, `directory_lockout_duration_seconds`, `configured_max_failures`, `effective_max_failures`, `effective_cooldown_seconds`, `reduced`, `read_at`) |
 
 ### What the heartbeat reports to VerifyX
 
@@ -1126,7 +1129,7 @@ In the order they run. A check marked "skipped" did not run because one it depen
 | `control_plane_https` | An unauthenticated HTTPS request to the control plane (15 s); any HTTP status proves reachability and TLS. | Fails on a network, DNS, TLS or proxy error; warns when the answer came without TLS. |
 | `clock_skew` | This host's clock against the control plane's `Date` header, plus the skew the running agent measured. | Warns above 30 s; fails above 120 s. |
 | `proxy:control_plane` | Which proxy the agent would use for the control plane. | Warns when a proxy variable is not a valid URL. |
-| `file_access:<state file>`, `file_access:bridge-hpke.key`, `file_access:bridge-account-ref.key`, `file_access:status.token`, `file_access:console.token` | Who can read or change each file that exists (metadata only; nothing is opened). | Warns when anyone but the owner can, with the `chmod` or `icacls` command that fixes it. |
+| `file_access:<state file>`, `file_access:bridge-hpke.key`, `file_access:bridge-account-ref.key`, `file_access:bridge-response.key`, `file_access:status.token`, `file_access:console.token` | Who can read or change each file that exists (metadata only; nothing is opened). | Warns when anyone but the owner can, with the `chmod` or `icacls` command that fixes it. |
 | `bridge_config` | The bridge config loads and names the enrolled connector. | Fails on any [rejecting rule](#rules-that-reject-a-config) or a different `connector_id`. Warns, naming them, when `ldap.allowed_attributes` lists [never-returned](#never-returned) attributes (they are dropped). |
 | `file_access:bind_password_file` | Who can read the bind password file. | Warns when it is not owner-only. |
 | `bridge_hpke_key` | The password-encryption key loads. | Warns when there is none yet; fails when it cannot be read or is not owner-only. |
@@ -1220,6 +1223,7 @@ Start with `verifyx-agentd diag` (see [Diagnostics](#diagnostics)): its `most li
 | `doctor` shows a proxy you did not expect, or `WARN` on `proxy:*` | `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY` in the agent's environment (the service's, not your shell's) | Fix or unset them; add the control plane or issuer to `NO_PROXY` to bypass the proxy. |
 | `doctor` warns on `file_access:*` | The hint on that line | Run the `chmod` or `icacls` command it prints. For the state file or the key, also re-enroll or rotate the key. |
 | `run` or `bridge key` refuses `bridge-hpke.key` | `doctor`: `file_access:bridge-hpke.key`, `bridge_hpke_key` | Restrict the file, then `bridge key rotate`. |
+| `run` or `bridge key` refuses `bridge-response.key` | `doctor`: `file_access:bridge-response.key` | Restrict the file, then `bridge key rotate`. |
 
 ## Operations
 
@@ -1234,17 +1238,17 @@ The state file, `bridge-hpke.key`, `routes.json` and the bridge config are kept;
 
 ### Move to another host or re-enroll
 
-Enrollment is one-time. An owner opens a re-enrollment window for the connector in the VerifyX console and reveals a new code. Install the agent on the new host, copy the bridge config, the bind password file and the CA file (not the state file or `bridge-hpke.key`), then `enroll` and start it. The old host's credentials stop working when the new host enrolls; stop and uninstall the old agent. The new host makes a new password-encryption key and sends it with its first heartbeat; sign-ins resume once it has arrived.
+Enrollment is one-time. An owner opens a re-enrollment window for the connector in the VerifyX console and reveals a new code. Install the agent on the new host, copy the bridge config, the bind password file and the CA file (not the state file, `bridge-hpke.key` or `bridge-response.key`), then `enroll` and start it. The old host's credentials stop working when the new host enrolls; stop and uninstall the old agent. The new host makes new password-encryption and response-signing keys and sends them with its first heartbeat; sign-ins resume once it has arrived.
 
 Re-enroll in place the same way when the state file was lost or may have been read by someone else.
 
-### Rotate the password-encryption key
+### Rotate the password-encryption and response-signing keys
 
 ```sh
 verifyx-agentd bridge key rotate --state <state file> --bridge-config <bridge config>
 ```
 
-The running agent publishes the new key within 30 seconds. The previous key keeps working for `hpke.previous_key_grace` (24 h by default), so sign-ins in flight during the change succeed. Run it as the agent's account (or an administrator on Windows) so the key file stays owner-only.
+The running agent publishes the new keys within 30 seconds. The previous password-encryption key keeps working for `hpke.previous_key_grace` (24 h by default), so sign-ins in flight during the change succeed; the previous response-signing key stays published for the same time but no longer signs, and the running agent signs with the new key from its next heartbeat. Run it as the agent's account (or an administrator on Windows) so the key file stays owner-only.
 
 ### Rotate the service account password
 

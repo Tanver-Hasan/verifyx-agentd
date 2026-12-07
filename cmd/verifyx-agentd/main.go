@@ -26,6 +26,7 @@ import (
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/bridge"
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/bridge/accountref"
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/bridge/credkey"
+	"github.com/Tanver-Hasan/verifyx-agentd/internal/bridge/respkey"
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/bundle"
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/config"
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/console"
@@ -350,6 +351,7 @@ func cmdRun(args []string) error {
 	var bcfg *bridge.Config
 	var bridgeSrv *bridge.Server
 	var bridgeKeys *credkey.Ring
+	var responseKeys *respkey.Ring
 	if *bridgeConfig != "" {
 		bcfg, err = bridge.LoadConfig(*bridgeConfig)
 		if err != nil {
@@ -367,6 +369,16 @@ func cmdRun(args []string) error {
 		}
 		bridgeKeys = ring
 		reportBridgeKeys(reg, ring)
+		// The response-signing key (VerifyX-Bridge-Signature) lives beside
+		// the state file too; created on first use, refused (never repaired)
+		// when not owner-only, rotated together with the HPKE key.
+		resp, err := respkey.LoadOrCreate(filepath.Join(filepath.Dir(path), respkey.FileName),
+			respkey.Options{Grace: time.Duration(bcfg.HPKE.PreviousKeyGrace)})
+		if err != nil {
+			return fmt.Errorf("bridge response-signing key: %w", err)
+		}
+		responseKeys = resp
+		reportResponseKeys(reg, resp)
 		// The account reference key (account_ref in verify-credentials
 		// replies) lives beside the state file too; created on first use,
 		// refused (never repaired) when not owner-only.
@@ -374,7 +386,7 @@ func cmdRun(args []string) error {
 		if err != nil {
 			return fmt.Errorf("bridge account reference key: %w", err)
 		}
-		srv, err := bridge.New(bcfg, bridge.Deps{Logger: slog.Default(), Version: version, Reporter: reg, Keys: ring, AccountRefs: refs})
+		srv, err := bridge.New(bcfg, bridge.Deps{Logger: slog.Default(), Version: version, Reporter: reg, Keys: ring, AccountRefs: refs, ResponseKeys: resp})
 		if err != nil {
 			return fmt.Errorf("bridge: %w", err)
 		}
@@ -417,6 +429,15 @@ func cmdRun(args []string) error {
 			}
 			reportBridgeKeys(reg, bridgeKeys)
 			p.BridgeKeys = heartbeatKeys(bridgeKeys.Keys())
+		}
+		if responseKeys != nil {
+			// Re-read first, so a rotation is signed with and published
+			// within one interval.
+			if err := responseKeys.Refresh(); err != nil {
+				slog.Error("bridge response key refresh failed", "event", "agentd_bridge_response_key_refresh_failed", "error_kind", "key_file")
+			}
+			reportResponseKeys(reg, responseKeys)
+			p.BridgeResponseKeys = heartbeatResponseKeys(responseKeys.Keys())
 		}
 		return p
 	})

@@ -17,6 +17,7 @@ import (
 
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/bridge"
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/bridge/credkey"
+	"github.com/Tanver-Hasan/verifyx-agentd/internal/bridge/respkey"
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/heartbeat"
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/status"
 )
@@ -52,6 +53,37 @@ func heartbeatKeys(keys []credkey.PublicKey) []heartbeat.BridgeKey {
 	return out
 }
 
+// reportResponseKeys records the response-signing key's public facts in
+// the registry.
+func reportResponseKeys(reg *status.Registry, ring *respkey.Ring) {
+	keys := ring.Keys()
+	prevKID := ""
+	var prevNotAfter *time.Time
+	if len(keys) > 1 {
+		prevKID, prevNotAfter = keys[1].KID, keys[1].NotAfter
+	}
+	reg.BridgeResponseKey(keys[0].KID, keys[0].CreatedAt, prevKID, prevNotAfter)
+}
+
+// heartbeatResponseKeys converts the response-signing keys to the
+// heartbeat's bridge_response_keys entries.
+func heartbeatResponseKeys(keys []respkey.PublicKey) []heartbeat.BridgeResponseKey {
+	out := make([]heartbeat.BridgeResponseKey, 0, len(keys))
+	for _, k := range keys {
+		e := heartbeat.BridgeResponseKey{
+			KID: k.KID, Alg: respkey.Algorithm, Crv: respkey.Curve,
+			X: base64.RawURLEncoding.EncodeToString(k.X), Y: base64.RawURLEncoding.EncodeToString(k.Y),
+			CreatedAt: k.CreatedAt.Unix(),
+		}
+		if k.NotAfter != nil {
+			na := k.NotAfter.Unix()
+			e.NotAfter = &na
+		}
+		out = append(out, e)
+	}
+	return out
+}
+
 // cmdBridge: "bridge key show" and "bridge key rotate".
 func cmdBridge(args []string, out io.Writer) error {
 	if len(args) < 2 || args[0] != "key" || (args[1] != "show" && args[1] != "rotate") {
@@ -59,8 +91,8 @@ func cmdBridge(args []string, out io.Writer) error {
 	}
 	sub := args[1]
 	fs := flag.NewFlagSet("bridge key "+sub, flag.ContinueOnError)
-	statePath := fs.String("state", "", "state file path (the key lives beside it)")
-	bridgeConfig := fs.String("bridge-config", os.Getenv("VERIFYX_BRIDGE_CONFIG"), "bridge config (for hpke.previous_key_grace; the bind password is not read)")
+	statePath := fs.String("state", "", "state file path (the keys live beside it)")
+	bridgeConfig := fs.String("bridge-config", os.Getenv("VERIFYX_BRIDGE_CONFIG"), "bridge config (for hpke.previous_key_grace, which applies to both keys; the bind password is not read)")
 	asJSON := fs.Bool("json", false, "show: emit JSON")
 	if err := fs.Parse(args[2:]); err != nil {
 		return err
@@ -78,23 +110,44 @@ func cmdBridge(args []string, out io.Writer) error {
 		opts.Grace = time.Duration(cfg.HPKE.PreviousKeyGrace)
 	}
 	keyPath := filepath.Join(filepath.Dir(path), credkey.FileName)
+	respPath := filepath.Join(filepath.Dir(path), respkey.FileName)
+	respOpts := respkey.Options{Grace: opts.Grace}
 	var ring *credkey.Ring
+	var resp *respkey.Ring
 	if sub == "rotate" {
-		ring, err = credkey.Rotate(keyPath, opts)
+		// Both keys rotate together, with the same grace period.
+		if ring, err = credkey.Rotate(keyPath, opts); err != nil {
+			return err
+		}
+		if resp, err = respkey.Rotate(respPath, respOpts); err != nil {
+			return fmt.Errorf("the password-encryption key was rotated, the response-signing key was not: %w", err)
+		}
 	} else {
-		ring, err = credkey.Load(keyPath, opts)
-	}
-	if err != nil {
-		return err
+		if ring, err = credkey.Load(keyPath, opts); err != nil {
+			return err
+		}
+		// An agent that last ran before response signing has no response
+		// key yet; show says so instead of failing.
+		if resp, err = respkey.Load(respPath, respOpts); err != nil && !errors.Is(err, respkey.ErrNoKey) {
+			return err
+		}
 	}
 	keys := ring.Keys()
+	var respKeys []respkey.PublicKey
+	if resp != nil {
+		respKeys = resp.Keys()
+	}
 	if *asJSON && sub == "show" {
 		enc := json.NewEncoder(out)
 		enc.SetIndent("", "  ")
-		return enc.Encode(map[string]any{"bridge_keys": heartbeatKeys(keys)})
+		doc := map[string]any{"bridge_keys": heartbeatKeys(keys)}
+		if len(respKeys) > 0 {
+			doc["bridge_response_keys"] = heartbeatResponseKeys(respKeys)
+		}
+		return enc.Encode(doc)
 	}
 	if sub == "rotate" {
-		fmt.Fprintln(out, "rotated the bridge's password-encryption key")
+		fmt.Fprintln(out, "rotated the bridge's password-encryption key and response-signing key")
 	}
 	for i, k := range keys {
 		label := "current key"
@@ -110,8 +163,26 @@ func cmdBridge(args []string, out io.Writer) error {
 			fmt.Fprintf(out, "  valid until: %s (then deleted)\n", k.NotAfter.UTC().Format(time.RFC3339))
 		}
 	}
+	if len(respKeys) == 0 {
+		fmt.Fprintln(out, "response-signing key: none yet (created when the agent starts with the bridge, or by \"bridge key rotate\")")
+	}
+	for i, k := range respKeys {
+		label := "response-signing key, current"
+		if i > 0 {
+			label = "response-signing key, previous (published, no longer signs)"
+		}
+		fmt.Fprintf(out, "%s:\n", label)
+		fmt.Fprintf(out, "  kid:         %s\n", k.KID)
+		fmt.Fprintf(out, "  algorithm:   %s (%s)\n", respkey.Algorithm, respkey.Curve)
+		fmt.Fprintf(out, "  x:           %s\n", base64.RawURLEncoding.EncodeToString(k.X))
+		fmt.Fprintf(out, "  y:           %s\n", base64.RawURLEncoding.EncodeToString(k.Y))
+		fmt.Fprintf(out, "  created:     %s\n", k.CreatedAt.UTC().Format(time.RFC3339))
+		if k.NotAfter != nil {
+			fmt.Fprintf(out, "  valid until: %s (then deleted)\n", k.NotAfter.UTC().Format(time.RFC3339))
+		}
+	}
 	if sub == "rotate" {
-		fmt.Fprintln(out, "\nA running agent picks the new key up and publishes it to the control plane on its next heartbeat (within 30 s).")
+		fmt.Fprintln(out, "\nA running agent picks the new keys up and publishes them to the control plane on its next heartbeat (within 30 s).")
 	}
 	return nil
 }

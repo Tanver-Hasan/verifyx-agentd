@@ -471,6 +471,7 @@ func (s *Server) handleActivityPage(w http.ResponseWriter, r *http.Request, sess
 
 type keysView struct {
 	Password card
+	Response card
 	Signing  card
 	KeyIDs   []string
 	KeyFile  string
@@ -505,6 +506,26 @@ func (s *Server) handleKeysPage(w http.ResponseWriter, r *http.Request, sess *se
 	}
 	pw.Rows = append(pw.Rows, row{"Grace period after a rotation", vs.PreviousKeyGrace.String() + " (hpke.previous_key_grace)"})
 	v.Password = pw
+
+	rk := b.ResponseKey
+	rc := card{ID: "resp-h", Name: "Response-signing key", Note: "The bridge signs every answer to an authenticated request with this key, so VerifyX can tell this agent's answers from forged or altered ones. The public key reaches VerifyX in the heartbeat, never through the tunnel."}
+	if rk.KID == "" {
+		rc.State, rc.Word = "off", "None yet"
+		rc.Rows = []row{{"Key id", "none yet (created when the bridge starts)"}}
+	} else {
+		rc.State, rc.Word = "ok", "Signing"
+		created, age := when(rk.CreatedAt), "unknown"
+		if rk.CreatedAt != nil {
+			age = humanAge(s.now().Sub(*rk.CreatedAt))
+		}
+		rc.Rows = []row{{"Key id (kid)", rk.KID}, {"Algorithm", "ES256 (P-256)"}, {"Created", created}, {"Age", age}}
+		if rk.PreviousKID != "" {
+			rc.Rows = append(rc.Rows, row{"Previous key id (published, no longer signs)", rk.PreviousKID}, row{"Previous key published until", when(rk.PreviousNotAfter)})
+		} else {
+			rc.Rows = append(rc.Rows, row{"Previous key", "none in its grace period"})
+		}
+	}
+	v.Response = rc
 
 	sign := card{ID: "jwks-h", Name: "Request-signing keys from VerifyX", Note: "Every request from VerifyX carries a token signed with one of these keys; the bridge refuses a request it cannot verify."}
 	switch {

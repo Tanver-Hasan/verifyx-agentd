@@ -11,6 +11,7 @@ import (
 
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/bridge/credkey"
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/bridge/ldaptest"
+	"github.com/Tanver-Hasan/verifyx-agentd/internal/bridge/respkey"
 )
 
 // directoryFixture starts a fake LDAPS directory and writes a bridge config
@@ -187,5 +188,49 @@ func TestBridgeKeyShowAndRotate(t *testing.T) {
 	_ = json.Unmarshal(raw, &file)
 	if file.Current.PrivateKey == "" || strings.Contains(out.String(), file.Current.PrivateKey) {
 		t.Fatal("show printed the private key")
+	}
+	// The response-signing key rotated with it: two published keys, the
+	// previous one with not_after, and its private key never printed.
+	var rdoc struct {
+		Keys []struct {
+			KID      string `json:"kid"`
+			Alg      string `json:"alg"`
+			Crv      string `json:"crv"`
+			X        string `json:"x"`
+			Y        string `json:"y"`
+			NotAfter *int64 `json:"not_after"`
+		} `json:"bridge_response_keys"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &rdoc); err != nil || len(rdoc.Keys) != 2 || rdoc.Keys[0].Alg != "ES256" || rdoc.Keys[0].Crv != "P-256" ||
+		rdoc.Keys[0].X == "" || rdoc.Keys[0].NotAfter != nil || rdoc.Keys[1].NotAfter == nil || rdoc.Keys[0].KID == rdoc.Keys[1].KID {
+		t.Fatalf("response keys json = %s (%v)", out.String(), err)
+	}
+	raw, _ = os.ReadFile(filepath.Join(filepath.Dir(state), respkey.FileName))
+	file.Current.PrivateKey = ""
+	_ = json.Unmarshal(raw, &file)
+	if file.Current.PrivateKey == "" || strings.Contains(out.String(), file.Current.PrivateKey) {
+		t.Fatal("show printed the response key's private key")
+	}
+	out.Reset()
+	if err := cmdBridge([]string{"key", "show", "--state", state}, &out); err != nil || !strings.Contains(out.String(), "response-signing key, current:") ||
+		!strings.Contains(out.String(), rdoc.Keys[0].KID) || !strings.Contains(out.String(), "response-signing key, previous") {
+		t.Fatalf("show text = %s (%v)", out.String(), err)
+	}
+}
+
+// "bridge key show" on a state directory from before response signing
+// (an HPKE key but no response key) says so instead of failing.
+func TestBridgeKeyShowWithoutResponseKey(t *testing.T) {
+	state := filepath.Join(t.TempDir(), "state.json")
+	if _, err := credkey.LoadOrCreate(filepath.Join(filepath.Dir(state), credkey.FileName), credkey.Options{}); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if err := cmdBridge([]string{"key", "show", "--state", state}, &out); err != nil || !strings.Contains(out.String(), "response-signing key: none yet") {
+		t.Fatalf("show = %s (%v)", out.String(), err)
+	}
+	out.Reset()
+	if err := cmdBridge([]string{"key", "show", "--state", state, "--json"}, &out); err != nil || strings.Contains(out.String(), "bridge_response_keys") {
+		t.Fatalf("show --json = %s (%v)", out.String(), err)
 	}
 }

@@ -24,6 +24,7 @@ import (
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/bridge/credkey"
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/bridge/ldapconn"
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/bridge/ldaptest"
+	"github.com/Tanver-Hasan/verifyx-agentd/internal/bridge/respkey"
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/bridge/testclient"
 )
 
@@ -32,6 +33,7 @@ type verifyHarness struct {
 	srv    *Server
 	ldap   *ldaptest.Server
 	ring   *credkey.Ring
+	resp   *respkey.Ring
 	refs   *accountref.Key
 	client *testclient.Client
 	logs   *bytes.Buffer
@@ -52,6 +54,9 @@ type vhOptions struct {
 	// harness's directory); noRefs runs without an account reference key.
 	refsPath string
 	noRefs   bool
+	// signer replaces the response-signing key in the server (the client
+	// still verifies against the harness key).
+	signer ResponseSigner
 }
 
 func newVerifyHarness(t *testing.T, o vhOptions) *verifyHarness {
@@ -122,11 +127,21 @@ func newVerifyHarness(t *testing.T, o vhOptions) *verifyHarness {
 		}
 		accountRefs = refs
 	}
+	// Every response is signed and the client verifies every response, so
+	// each test here also checks the response signature.
+	resp, err := respkey.LoadOrCreate(filepath.Join(dir, respkey.FileName), respkey.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
 	logs := &bytes.Buffer{}
 	rep := &fakeReporter{}
+	var signer ResponseSigner = resp
+	if o.signer != nil {
+		signer = o.signer
+	}
 	srv, err := New(cfg, Deps{
 		Logger: slog.New(slog.NewJSONHandler(&lockedWriter{w: logs}, nil)), Version: "1.2.3",
-		JWKSClient: jwks.Client(), Reporter: rep, Keys: keys, AccountRefs: accountRefs,
+		JWKSClient: jwks.Client(), Reporter: rep, Keys: keys, AccountRefs: accountRefs, ResponseKeys: signer,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -134,8 +149,8 @@ func newVerifyHarness(t *testing.T, o vhOptions) *verifyHarness {
 	t.Cleanup(func() { _ = srv.Close() })
 	hs := httptest.NewServer(srv.Handler())
 	t.Cleanup(hs.Close)
-	return &verifyHarness{t: t, srv: srv, ldap: ls, ring: ring, refs: refs, logs: logs, rep: rep, cfg: cfg,
-		client: &testclient.Client{BaseURL: hs.URL, Issuer: jwks.URL, ConnectorID: "conn_abc", SigningKey: signKey, KeyID: "k1"}}
+	return &verifyHarness{t: t, srv: srv, ldap: ls, ring: ring, resp: resp, refs: refs, logs: logs, rep: rep, cfg: cfg,
+		client: &testclient.Client{BaseURL: hs.URL, Issuer: jwks.URL, ConnectorID: "conn_abc", SigningKey: signKey, KeyID: "k1", ResponseKeys: resp.Keys()}}
 }
 
 type verifyResp struct {

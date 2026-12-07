@@ -4,7 +4,8 @@
 // Wire contract (POST {controlPlane}/connectors/{id}/heartbeat, bearer agent
 // token; every field optional, unknown keys ignored by the control plane):
 //
-//	{"version": "<= 64 chars", "health": Health, "bridge_keys": [BridgeKey, ...]}
+//	{"version": "<= 64 chars", "health": Health, "bridge_keys": [BridgeKey, ...],
+//	 "bridge_response_keys": [BridgeResponseKey, ...]}
 //
 // bridge_keys (at most two entries, omitted when the bridge has no key) is
 // the directory bridge's HPKE public key for password encryption, and
@@ -18,6 +19,19 @@
 // and never through the tunnel: the tunnel path is what the encryption
 // protects against, so a key fetched over it could be substituted. A
 // control plane that does not know the member ignores it.
+//
+// bridge_response_keys (at most two entries, omitted when the bridge has no
+// key) is the directory bridge's ES256 (P-256) public key that signs its
+// responses (header VerifyX-Bridge-Signature; contract in package bridge),
+// and during its grace period the rotated-out key, which no longer signs:
+//
+//	{"kid": "<RFC 7638 JWK thumbprint, SHA-256, base64url>", "alg": "ES256", "crv": "P-256",
+//	 "x": "<base64url 32-byte X>", "y": "<base64url 32-byte Y>", "created_at": <unix seconds>,
+//	 "not_after": <unix seconds> | null}
+//
+// It travels on the same channel as bridge_keys for the same reason: a key
+// fetched over the tunnel could be substituted by whoever forges the
+// responses. A control plane that does not know the member ignores it.
 //
 // health.tunnel carries {"ready", "connections", "cloudflared_version"}.
 // The last is the connector transport's x.y.z version under the name the
@@ -56,6 +70,8 @@ type Payload struct {
 	Version    string      `json:"version,omitempty"`
 	Health     *Health     `json:"health,omitempty"`
 	BridgeKeys []BridgeKey `json:"bridge_keys,omitempty"`
+	// BridgeResponseKeys are the bridge's response-signing public keys.
+	BridgeResponseKeys []BridgeResponseKey `json:"bridge_response_keys,omitempty"`
 }
 
 // MaxBridgeKeys bounds Payload.BridgeKeys.
@@ -68,6 +84,21 @@ type BridgeKey struct {
 	KDF       uint16 `json:"kdf"`
 	AEAD      uint16 `json:"aead"`
 	PublicKey string `json:"public_key"`
+	CreatedAt int64  `json:"created_at"`
+	NotAfter  *int64 `json:"not_after"`
+}
+
+// MaxBridgeResponseKeys bounds Payload.BridgeResponseKeys.
+const MaxBridgeResponseKeys = 2
+
+// BridgeResponseKey is one published bridge response-signing public key
+// (ES256; kid is the RFC 7638 thumbprint).
+type BridgeResponseKey struct {
+	KID       string `json:"kid"`
+	Alg       string `json:"alg"`
+	Crv       string `json:"crv"`
+	X         string `json:"x"`
+	Y         string `json:"y"`
 	CreatedAt int64  `json:"created_at"`
 	NotAfter  *int64 `json:"not_after"`
 }
@@ -280,6 +311,9 @@ func (s *Sender) send(ctx context.Context, payload Payload) {
 	payload.Version = s.version
 	if len(payload.BridgeKeys) > MaxBridgeKeys {
 		payload.BridgeKeys = payload.BridgeKeys[:MaxBridgeKeys]
+	}
+	if len(payload.BridgeResponseKeys) > MaxBridgeResponseKeys {
+		payload.BridgeResponseKeys = payload.BridgeResponseKeys[:MaxBridgeResponseKeys]
 	}
 	status, errKind, result, version, skew, rtt := s.post(ctx, payload)
 	if s.reporter == nil || ctx.Err() != nil {

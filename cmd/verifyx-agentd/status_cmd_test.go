@@ -190,6 +190,7 @@ func TestStatusTextShowsEveryDependency(t *testing.T) {
 		"last 1: median 30ms, p95 30ms, max 30ms; 0 in progress, 0 user(s) paused, last ok 0s ago",
 		"failing hop: " + status.HopServiceAccount,
 		"bridge key    attention   none yet",
+		"response key  attention   none yet",
 		"sign-ins      ok          1 check(s)",
 		"lockout       unknown     not read yet",
 	} {
@@ -201,7 +202,7 @@ func TestStatusTextShowsEveryDependency(t *testing.T) {
 	if !found {
 		t.Fatalf("no next steps:\n%s", text)
 	}
-	if n := strings.Count(deps, "\n"); n != 11 {
+	if n := strings.Count(deps, "\n"); n != 12 {
 		t.Fatalf("%d dependency lines:\n%s", n, text)
 	}
 	for _, code := range []string{status.ReasonHeartbeatFailing, status.ReasonLDAPUnreachable} {

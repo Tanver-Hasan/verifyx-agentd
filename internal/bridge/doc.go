@@ -8,7 +8,87 @@
 // POST /v1/resolve-groups.
 // Everything else is 404. Every route requires the request token described
 // in package reqauth (it binds the method, the path and the SHA-256 of the
-// exact body).
+// exact body). Every response to an authenticated request is signed (see
+// "Response signatures").
+//
+// # Response signatures (contract shared with the VerifyX service)
+//
+// Every response the bridge sends after the request token verified (so its
+// jti is known) carries the header
+//
+//	VerifyX-Bridge-Signature: <compact JWS>
+//
+// on every route (/v1/health, /v1/search, /v1/verify-credentials,
+// /v1/resolve-groups) and for every status, including error bodies written
+// after authentication (400, 429, 502, 503, ...). A response refused before
+// the token verified (401 unauthorized, 404 for an unknown route, a body
+// over the size limit, which reqauth refuses as 401) is not signed. The
+// signature is added in one place (Server.serveSigned) around the
+// authenticated handlers, which buffers the complete response; the bridge
+// never streams. A response that cannot be signed is replaced by an
+// unsigned 500 internal_error.
+//
+// JWS protected header (exactly these members):
+//
+//	{"alg":"ES256","kid":"<kid>","typ":"verifyx-bridge-response+jws"}
+//
+// Payload (JSON):
+//
+//	{"jti":"<request token jti>","status":<HTTP status code, integer>,
+//	 "body_sha256":"<base64url, no padding, SHA-256 of the exact response body bytes>",
+//	 "iat":<unix seconds>}
+//
+// Key: ES256 (ECDSA P-256, SHA-256; RFC 7518 section 3.4), in
+// bridge-response.key beside the state file (owner-only; package respkey),
+// created on the bridge's first start. kid is the RFC 7638 JWK thumbprint
+// (SHA-256, base64url without padding) of {"crv","kty","x","y"}. The
+// public key reaches VerifyX only in the heartbeat's bridge_response_keys
+// (package heartbeat), never through the tunnel. "bridge key rotate"
+// rotates it together with the HPKE key; the previous key stays published
+// with not_after for the same grace period (hpke.previous_key_grace,
+// default 24 h) and never signs again. A running agent re-reads the key
+// file on each heartbeat, so it signs with a rotated key and publishes it
+// in the same interval; a verifier that sees an unknown kid treats the
+// response as unverified.
+//
+// Verification (testclient.VerifyResponse is the reference): the header is
+// present; the JWS parses with alg ES256 only, one signature, typ
+// "verifyx-bridge-response+jws" and a kid; kid names a published key not
+// past its not_after; the signature verifies; jti equals the request
+// token's jti, status the HTTP status received, body_sha256 the SHA-256 of
+// the body bytes received; iat is within the verifier's window of its
+// clock (the reference client allows 120 s either way). Unknown payload
+// members are ignored. Anything else: the response is not trusted.
+//
+// Worked vector (TestWorkedVector in package respkey). Private key d (hex;
+// the P-256 key of RFC 6979 appendix A.2.5):
+//
+//	c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721
+//
+// gives
+//
+//	x   = YP7UuiVanTHJYet0xjVtaMBJuJI7Yfps5mliLmDyn7Y
+//	y   = eQP-EAi4vJmkGunpVii8ZPLxsgwtfp9Rd6PClNRGIpk
+//	kid = DOvxvJiAdIqVWIkFt5hDtCunXLF0BV4-JGv4f-ALSm0
+//
+// (kid = base64url(SHA-256(`{"crv":"P-256","kty":"EC","x":"<x>","y":"<y>"}`))).
+// For a request with jti "8f14e45f-ceea-467f-a8a5-5e1d2c3b4a59" answered
+// with status 200 and the body {"status":"ok"} (15 bytes, body_sha256
+// op7isVxJQxHFJSF2bkSvVqOtIkjnqKtGXlIGRjwT0og) at iat 1796083200, the
+// payload is
+//
+//	{"jti":"8f14e45f-ceea-467f-a8a5-5e1d2c3b4a59","status":200,"body_sha256":"op7isVxJQxHFJSF2bkSvVqOtIkjnqKtGXlIGRjwT0og","iat":1796083200}
+//
+// and this JWS (one of many: ECDSA signatures are randomised, so check that
+// it verifies, not its bytes) verifies with the key above and fails with
+// any other jti, status or body:
+//
+//	eyJhbGciOiJFUzI1NiIsImtpZCI6IkRPdnh2SmlBZElxVldJa0Z0NWhEdEN1blhMRjBCVjQtSkd2NGYtQUxTbTAiLCJ0eXAiOiJ2ZXJpZnl4LWJyaWRnZS1yZXNwb25zZStqd3MifQ
+//	.eyJqdGkiOiI4ZjE0ZTQ1Zi1jZWVhLTQ2N2YtYThhNS01ZTFkMmMzYjRhNTkiLCJzdGF0dXMiOjIwMCwiYm9keV9zaGEyNTYiOiJvcDdpc1Z4SlF4SEZKU0YyYmtTdlZxT3RJa2pucUt0R1hsSUdSandUMG9nIiwiaWF0IjoxNzk2MDgzMjAwfQ
+//	.vSOgT6v_M_gXJisc7Hzb2QUTMGxmFgbfu7f1JRqcJzkv8J1GvPvUKmffLFRWUkMWWgc7IspncAYUEDEajulK0Q
+//
+// (shown on three lines; the header value is the one line with no white
+// space).
 //
 // # POST /v1/search: scope
 //

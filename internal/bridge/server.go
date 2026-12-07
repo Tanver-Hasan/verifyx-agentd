@@ -1,6 +1,7 @@
 package bridge
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/bridge/ldapconn"
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/bridge/reqauth"
+	"github.com/Tanver-Hasan/verifyx-agentd/internal/bridge/respkey"
 )
 
 const (
@@ -52,6 +54,10 @@ type Deps struct {
 	// AccountRefs derives account_ref for POST /v1/verify-credentials
 	// (*accountref.Key). Nil omits account_ref from every reply.
 	AccountRefs AccountRefs
+	// ResponseKeys signs every response written after the request token
+	// was verified (*respkey.Ring; doc.go, "Response signatures"). Nil
+	// sends responses unsigned (the local tools do not need it).
+	ResponseKeys ResponseSigner
 }
 
 // Reporter receives the bridge's health signals. reason is the reqauth
@@ -87,6 +93,12 @@ type AccountRefs interface {
 	Ref(id string) string
 }
 
+// ResponseSigner signs one response: the request token's jti, the HTTP
+// status and the exact body bytes (*respkey.Ring).
+type ResponseSigner interface {
+	Sign(jti string, status int, body []byte) (string, error)
+}
+
 // PasswordKeys opens an HPKE-encrypted password (*credkey.Ring).
 type PasswordKeys interface {
 	Open(kid string, enc, ct, info, aad []byte) ([]byte, error)
@@ -114,6 +126,7 @@ type Server struct {
 
 	keys     PasswordKeys
 	refs     AccountRefs
+	signer   ResponseSigner
 	cred     ldapconn.CredentialDirectory
 	gate     *rateGate
 	throttle *failureThrottle
@@ -174,7 +187,7 @@ func New(cfg *Config, deps Deps) (*Server, error) {
 	if version == "" {
 		version = "dev"
 	}
-	s := &Server{cfg: cfg, log: log, version: version, dir: dir, auth: auth, allow: allow, now: now, report: report, keys: deps.Keys, refs: deps.AccountRefs}
+	s := &Server{cfg: cfg, log: log, version: version, dir: dir, auth: auth, allow: allow, now: now, report: report, keys: deps.Keys, refs: deps.AccountRefs, signer: deps.ResponseKeys}
 	if cd, ok := dir.(ldapconn.CredentialDirectory); ok {
 		s.cred = cd
 	}
@@ -306,7 +319,7 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	} else {
 		s.report.BridgeAuth(true, "")
 		log = log.With("jti", verified.JTI, "kid", verified.KeyID)
-		handler(r.Context(), rec, log, reqID, verified)
+		s.serveSigned(rec, log, reqID, verified, func(w http.ResponseWriter) { handler(r.Context(), w, log, reqID, verified) })
 	}
 	log.Info("bridge_request",
 		"method", r.Method,
@@ -404,4 +417,57 @@ func errorKind(err error) string {
 	default:
 		return "other"
 	}
+}
+
+// bufferedResponse holds an authenticated handler's response so it can be
+// signed over the exact status and body before anything is sent. Headers go
+// straight to the real writer's header map (nothing is sent until flush).
+// The bridge never streams: every handler writes one complete JSON body.
+type bufferedResponse struct {
+	header http.Header
+	status int
+	body   bytes.Buffer
+}
+
+func (b *bufferedResponse) Header() http.Header { return b.header }
+
+func (b *bufferedResponse) WriteHeader(code int) {
+	if b.status == 0 {
+		b.status = code
+	}
+}
+
+func (b *bufferedResponse) Write(p []byte) (int, error) {
+	if b.status == 0 {
+		b.status = http.StatusOK
+	}
+	return b.body.Write(p)
+}
+
+// serveSigned runs an authenticated handler. With a signer, the response
+// is buffered, signed (respkey.Header) and then sent; this is the one place
+// responses are signed, so no handler can forget it. A response that
+// cannot be signed is replaced by an unsigned 500, which the Worker
+// refuses like any unsigned answer.
+func (s *Server) serveSigned(w http.ResponseWriter, log *slog.Logger, reqID string, verified *reqauth.Verified, h func(http.ResponseWriter)) {
+	if s.signer == nil {
+		h(w)
+		return
+	}
+	buf := &bufferedResponse{header: w.Header()}
+	h(buf)
+	if buf.status == 0 {
+		buf.status = http.StatusOK
+	}
+	body := buf.body.Bytes()
+	sig, err := s.signer.Sign(verified.JTI, buf.status, body)
+	if err != nil {
+		log.Error("bridge_response_sign_failed", "error_kind", "sign")
+		w.Header().Del(respkey.Header)
+		writeError(w, http.StatusInternalServerError, "internal_error", reqID)
+		return
+	}
+	w.Header().Set(respkey.Header, sig)
+	w.WriteHeader(buf.status)
+	_, _ = w.Write(body)
 }

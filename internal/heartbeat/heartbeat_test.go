@@ -378,6 +378,31 @@ func TestBridgeKeysShapeAndBound(t *testing.T) {
 	}
 }
 
+func TestBridgeResponseKeysShapeAndBound(t *testing.T) {
+	cp := newControlPlane(t)
+	s, _ := newSender(cp.srv.URL)
+	na := int64(1_800_086_400)
+	keys := []BridgeResponseKey{
+		{KID: "rk-new", Alg: "ES256", Crv: "P-256", X: "x-new", Y: "y-new", CreatedAt: 1_800_000_000},
+		{KID: "rk-old", Alg: "ES256", Crv: "P-256", X: "x-old", Y: "y-old", CreatedAt: 1_700_000_000, NotAfter: &na},
+		{KID: "rk-extra", Alg: "ES256", Crv: "P-256", X: "x", Y: "y", CreatedAt: 1},
+	}
+	s.send(context.Background(), Payload{BridgeKeys: []BridgeKey{{KID: "kid", KEM: 32, KDF: 1, AEAD: 3, PublicKey: "pub", CreatedAt: 1}}, BridgeResponseKeys: keys})
+	s.send(context.Background(), Payload{})
+	cp.mu.Lock()
+	defer cp.mu.Unlock()
+	want := `{"version":"1.4.0","bridge_keys":[{"kid":"kid","kem":32,"kdf":1,"aead":3,"public_key":"pub","created_at":1,"not_after":null}],` +
+		`"bridge_response_keys":[` +
+		`{"kid":"rk-new","alg":"ES256","crv":"P-256","x":"x-new","y":"y-new","created_at":1800000000,"not_after":null},` +
+		`{"kid":"rk-old","alg":"ES256","crv":"P-256","x":"x-old","y":"y-old","created_at":1700000000,"not_after":1800086400}]}`
+	if string(cp.bodies[0]) != want {
+		t.Fatalf("body = %s", cp.bodies[0])
+	}
+	if strings.Contains(string(cp.bodies[1]), "bridge_response_keys") {
+		t.Fatalf("bridge_response_keys sent without keys: %s", cp.bodies[1])
+	}
+}
+
 func TestRunTicksEveryIteration(t *testing.T) {
 	cp := newControlPlane(t)
 	s := New(cp.srv.URL, "con_1", "agt_test", "1.4.0", 10*time.Millisecond)
