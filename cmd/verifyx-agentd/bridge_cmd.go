@@ -142,13 +142,11 @@ func cmdBridge(args []string, out io.Writer) error {
 	respOpts := respkey.Options{Grace: opts.Grace}
 	var ring *credkey.Ring
 	var resp *respkey.Ring
+	hpkePending := false
 	if sub == "rotate" {
 		// Both keys rotate together, with the same grace period.
-		if ring, err = credkey.Rotate(keyPath, opts); err != nil {
+		if ring, resp, hpkePending, err = rotateBridgeKeys(keyPath, respPath, opts, respOpts); err != nil {
 			return err
-		}
-		if resp, err = respkey.Rotate(respPath, respOpts); err != nil {
-			return fmt.Errorf("the password-encryption key was rotated, the response-signing key was not: %w", err)
 		}
 	} else {
 		if ring, err = credkey.Load(keyPath, opts); err != nil {
@@ -175,7 +173,11 @@ func cmdBridge(args []string, out io.Writer) error {
 		return enc.Encode(doc)
 	}
 	if sub == "rotate" {
-		fmt.Fprintln(out, "rotated the bridge's password-encryption key and response-signing key")
+		if hpkePending {
+			fmt.Fprintln(out, "the password-encryption key was already rotated by an earlier \"bridge key rotate\" that stopped before the response-signing key; rotated only the response-signing key")
+		} else {
+			fmt.Fprintln(out, "rotated the bridge's password-encryption key and response-signing key")
+		}
 	}
 	for i, k := range keys {
 		label := "current key"
@@ -215,11 +217,54 @@ func cmdBridge(args []string, out io.Writer) error {
 	return nil
 }
 
+// rotateBridgeKeys rotates both bridge keys with the same creation time.
+//
+// Both key files are loaded and validated (owner-only, parseable) before
+// either is written, so a key file the command refuses leaves both keys as
+// they were. The password-encryption key is written first. If writing the
+// response-signing key then fails, the error says so, and the next run
+// rotates only the response-signing key: a run that finds the
+// password-encryption key rotated (it has a previous key, still in its
+// grace period) and the response-signing key missing or created before it
+// treats the earlier rotation as unfinished and completes it, instead of
+// rotating the password-encryption key again and dropping its previous key
+// before the grace period ends. A complete rotation gives both current keys
+// the same creation time, so the run after it rotates both again.
+//
+// hpkePending reports that only the response-signing key was rotated.
+func rotateBridgeKeys(keyPath, respPath string, opts credkey.Options, respOpts respkey.Options) (ring *credkey.Ring, resp *respkey.Ring, hpkePending bool, err error) {
+	oldRing, err := credkey.Load(keyPath, opts)
+	if err != nil && !errors.Is(err, credkey.ErrNoKey) {
+		return nil, nil, false, fmt.Errorf("nothing was rotated: %w", err)
+	}
+	oldResp, err := respkey.Load(respPath, respOpts)
+	if err != nil && !errors.Is(err, respkey.ErrNoKey) {
+		return nil, nil, false, fmt.Errorf("nothing was rotated: %w", err)
+	}
+	if oldRing != nil && len(oldRing.Keys()) > 1 {
+		hpkePending = oldResp == nil || oldResp.Keys()[0].CreatedAt.Before(oldRing.Current().CreatedAt)
+	}
+	at := time.Now().UTC()
+	fixed := func() time.Time { return at }
+	opts.Now, respOpts.Now = fixed, fixed
+	if hpkePending {
+		ring = oldRing
+	} else if ring, err = credkey.Rotate(keyPath, opts); err != nil {
+		return nil, nil, false, fmt.Errorf("nothing was rotated: %w", err)
+	}
+	if resp, err = rotateResponseKeyFn(respPath, respOpts); err != nil {
+		return nil, nil, false, fmt.Errorf("the password-encryption key was rotated (current kid %s), the response-signing key was not: %w; "+
+			"fix the cause and run \"bridge key rotate\" again: it rotates only the response-signing key", ring.Current().KID, err)
+	}
+	return ring, resp, hpkePending, nil
+}
+
 // Overridable for tests.
 var (
-	stdinIsTerminalFn           = stdinIsTerminal
-	promptPasswordFn            = readPasswordNoEcho
-	stdinReader       io.Reader = os.Stdin
+	rotateResponseKeyFn           = respkey.Rotate
+	stdinIsTerminalFn             = stdinIsTerminal
+	promptPasswordFn              = readPasswordNoEcho
+	stdinReader         io.Reader = os.Stdin
 )
 
 const verifyWarning = "This performs a real bind against the directory as this user. A wrong password counts toward the account's lockout policy."

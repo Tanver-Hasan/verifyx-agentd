@@ -557,6 +557,8 @@ Shows or replaces the bridge's password-encryption key (`bridge-hpke.key`) and i
 
 `rotate` creates a new current key; the old current key becomes the previous key until `hpke.previous_key_grace` (24 h by default) has passed, replacing any older previous key. The response-signing key rotates with it: the old key stays published for the same grace period and keeps signing until VerifyX confirms the new key in a heartbeat answer (normally within 30 s); from then on only the new key signs. A running agent picks the new key up and publishes it with its next heartbeat (within 30 s). Pass the same `--bridge-config` the agent uses: these commands remove a previous key whose grace period has passed, measured with the grace they are given (24 h without a config).
 
+`rotate` reads and checks both key files (owner-only, valid) before it writes either, so a key file it refuses leaves both keys unchanged (`nothing was rotated: ...`). Both new keys get the same creation time. If the response-signing key cannot be written after the password-encryption key was, the command says so and exits non-zero; fix the cause and run `rotate` again: a run that finds the password-encryption key rotated within its grace period and the response-signing key older than it (or missing) rotates only the response-signing key, so the previous password-encryption key is kept for its grace period.
+
 ### config show
 
 Prints the state file's path and the bridge configuration in force, with defaults filled in. The bind DN is shown only as `set` or `not set`; the bind password only as where it comes from (`file` or `environment variable <NAME>`), and it is never read.
