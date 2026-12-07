@@ -294,6 +294,7 @@ func cmdConfig(args []string, out io.Writer) error {
 		{"bind password", e.LDAP.BindPasswordSource},
 		{"ldap.base_dn", e.LDAP.BaseDN},
 		{"ldap.allowed_attributes", strings.Join(e.LDAP.AllowedAttributes, ", ")},
+		{"dropped attributes", droppedNote(e.LDAP.DroppedSecretAttributes)},
 		{"AD account state codes", trustNote(v.TrustAccountStateCodes)},
 		{"login_attributes", orNotSet(strings.Join(v.LoginAttributes, ", "))},
 		{"user_filter", v.UserFilter},
@@ -316,6 +317,15 @@ func cooldownNote(set bool) string {
 		return ""
 	}
 	return " (default; shortened to the directory's lockout duration)"
+}
+
+// droppedNote marks the secret-bearing names dropped from
+// ldap.allowed_attributes (names only; they are not secret).
+func droppedNote(names []string) string {
+	if len(names) == 0 {
+		return "none"
+	}
+	return strings.Join(names, ", ") + " (secret-bearing; listed in ldap.allowed_attributes but never returned: remove them)"
 }
 
 func orNotSet(v string) string {

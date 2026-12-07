@@ -431,3 +431,26 @@ func TestOverallFilterAndCap(t *testing.T) {
 		t.Fatalf("unknown state with a reason = %s", state)
 	}
 }
+
+// The route proxy is not in the control plane's schema yet: neither its state
+// nor its reason code may be sent.
+func TestRouteProxyNotSent(t *testing.T) {
+	s := readySnapshot()
+	s.RouteProxy = status.RouteProxy{Enabled: true, Listen: "127.0.0.1:7395", Enforcing: true, Allowing: false, RefusingReason: "stale"}
+	if ev := status.Evaluate(s); !slices.Contains(ev.Reasons, status.ReasonRouteProxyNotForwarding) {
+		t.Fatalf("snapshot does not carry the reason: %+v", ev)
+	}
+	raw, h := body(t, s)
+	if h["overall"] != "ok" || h["reasons"] != nil {
+		t.Fatalf("overall %v reasons %v", h["overall"], h["reasons"])
+	}
+	for _, leak := range []string{"route_proxy", "enforcing", "7395", "stale"} {
+		if strings.Contains(string(raw), leak) {
+			t.Fatalf("body carries %q: %s", leak, raw)
+		}
+	}
+	s.Routes.FailClosed = true
+	if _, h := body(t, s); !slices.Equal(toStrings(h["reasons"]), []string{"routes_fail_closed"}) {
+		t.Fatalf("other reasons must be kept: %v", h["reasons"])
+	}
+}

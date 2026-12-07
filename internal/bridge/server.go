@@ -23,6 +23,7 @@ const (
 	routeHealth      = "/v1/health"
 	routeSearch      = "/v1/search"
 	routeVerify      = "/v1/verify-credentials"
+	routeResolve     = "/v1/resolve-groups"
 	maxResponseBytes = 4 << 20
 	shutdownTimeout  = 10 * time.Second
 )
@@ -48,6 +49,9 @@ type Deps struct {
 	// Keys opens passwords for POST /v1/verify-credentials. Nil leaves that
 	// route answering 503 not_configured (the local tools do not need it).
 	Keys PasswordKeys
+	// AccountRefs derives account_ref for POST /v1/verify-credentials
+	// (*accountref.Key). Nil omits account_ref from every reply.
+	AccountRefs AccountRefs
 }
 
 // Reporter receives the bridge's health signals. reason is the reqauth
@@ -77,6 +81,12 @@ type Reporter interface {
 	BridgeLockoutPolicy(policy string, threshold, durationSeconds, configuredMax, effectiveMax, cooldownSeconds int)
 }
 
+// AccountRefs derives the opaque account reference from a canonical
+// immutable id (*accountref.Key).
+type AccountRefs interface {
+	Ref(id string) string
+}
+
 // PasswordKeys opens an HPKE-encrypted password (*credkey.Ring).
 type PasswordKeys interface {
 	Open(kid string, enc, ct, info, aad []byte) ([]byte, error)
@@ -103,6 +113,7 @@ type Server struct {
 	report  Reporter
 
 	keys     PasswordKeys
+	refs     AccountRefs
 	cred     ldapconn.CredentialDirectory
 	gate     *rateGate
 	throttle *failureThrottle
@@ -155,11 +166,15 @@ func New(cfg *Config, deps Deps) (*Server, error) {
 	for _, a := range cfg.LDAP.AllowedAttributes {
 		allow[strings.ToLower(a)] = a
 	}
+	if dropped := cfg.DroppedSecretAttributes(); len(dropped) > 0 {
+		// Attribute names only (they are not secret); never values.
+		log.Warn("bridge_config_secret_attribute_dropped", "count", len(dropped), "names", dropped)
+	}
 	version := deps.Version
 	if version == "" {
 		version = "dev"
 	}
-	s := &Server{cfg: cfg, log: log, version: version, dir: dir, auth: auth, allow: allow, now: now, report: report, keys: deps.Keys}
+	s := &Server{cfg: cfg, log: log, version: version, dir: dir, auth: auth, allow: allow, now: now, report: report, keys: deps.Keys, refs: deps.AccountRefs}
 	if cd, ok := dir.(ldapconn.CredentialDirectory); ok {
 		s.cred = cd
 	}
@@ -274,6 +289,8 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		handler = s.handleSearch
 	case r.Method == http.MethodPost && r.URL.Path == routeVerify:
 		handler = s.handleVerify
+	case r.Method == http.MethodPost && r.URL.Path == routeResolve:
+		handler = s.handleResolveGroups
 	}
 	if handler == nil {
 		writeError(rec, http.StatusNotFound, "not_found", reqID)

@@ -752,3 +752,23 @@ func TestCloseReleasesCursorsWithoutLeaks(t *testing.T) {
 	}
 	waitFor(t, "goroutines back to baseline", func() bool { return runtime.NumGoroutine() <= baseline })
 }
+
+func TestUUIDToGUIDInvertsGUIDToUUID(t *testing.T) {
+	want := []byte{0x33, 0x22, 0x11, 0x00, 0x55, 0x44, 0x77, 0x66, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff}
+	got, err := UUIDToGUID("00112233-4455-6677-8899-aabbccddeeff")
+	if err != nil || !bytes.Equal(got, want) {
+		t.Fatalf("UUIDToGUID = %x, %v", got, err)
+	}
+	if u, _ := GUIDToUUID(got); u != "00112233-4455-6677-8899-aabbccddeeff" {
+		t.Fatalf("round trip = %s", u)
+	}
+	for _, bad := range []string{
+		"", "00112233-4455-6677-8899-AABBCCDDEEFF", "00112233445566778899aabbccddeeff",
+		"{00112233-4455-6677-8899-aabbccddeeff}", "00112233-4455-6677-8899-aabbccddeef", "00112233-4455-6677-8899-aabbccddeeffa",
+		"0011223g-4455-6677-8899-aabbccddeeff", "00112233_4455-6677-8899-aabbccddeeff", "00112233-4455-6677-8899-aabbccddee\x00f",
+	} {
+		if _, err := UUIDToGUID(bad); err == nil {
+			t.Fatalf("UUIDToGUID(%q) accepted", bad)
+		}
+	}
+}

@@ -292,3 +292,37 @@ func inspect(path string) (Access, error) {
 	acc.Fix = fix
 	return acc, nil
 }
+
+// placeNoReplace moves tmp to path with MoveFileW, which fails with
+// ERROR_ALREADY_EXISTS (fs.ErrExist) when path exists. The security
+// descriptor moves with the file, as for the rename in WriteOwnerOnly.
+func placeNoReplace(tmp, path string) error {
+	from, err := syscall.UTF16PtrFromString(tmp)
+	if err != nil {
+		return err
+	}
+	to, err := syscall.UTF16PtrFromString(path)
+	if err != nil {
+		return err
+	}
+	if err := syscall.MoveFile(from, to); err != nil {
+		return &os.LinkError{Op: "move", Old: tmp, New: path, Err: err}
+	}
+	return nil
+}
+
+// openRead opens path read-only with every share mode, so a rename that
+// still holds the file's DELETE handle does not make it fail.
+func openRead(path string) (*os.File, error) {
+	name, err := syscall.UTF16PtrFromString(path)
+	if err != nil {
+		return nil, &os.PathError{Op: "open", Path: path, Err: err}
+	}
+	h, err := syscall.CreateFile(name, syscall.GENERIC_READ,
+		syscall.FILE_SHARE_READ|syscall.FILE_SHARE_WRITE|syscall.FILE_SHARE_DELETE,
+		nil, syscall.OPEN_EXISTING, syscall.FILE_ATTRIBUTE_NORMAL, 0)
+	if err != nil {
+		return nil, &os.PathError{Op: "open", Path: path, Err: err}
+	}
+	return os.NewFile(uintptr(h), path), nil
+}

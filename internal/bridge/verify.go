@@ -17,6 +17,7 @@ import (
 
 	"github.com/go-ldap/ldap/v3"
 
+	"github.com/Tanver-Hasan/verifyx-agentd/internal/bridge/accountref"
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/bridge/ldapconn"
 )
 
@@ -137,7 +138,52 @@ type VerifyResult struct {
 	GroupsFallback    string // "direct" when nested was asked of a non-AD directory
 	GroupsMechanism   string // one of the Mechanism constants when groups were returned
 	RetryAfterSeconds int
+	// Cause refines logon_not_permitted on Active Directory with one of the
+	// Cause constants ("" when there is nothing to add). It is for the
+	// local operator (the credential-check log event's "reason" and
+	// "directory verify"); it is not part of the HTTP response.
+	Cause string
+	// AccountRef is the opaque account reference (package accountref) on
+	// the results in accountRefResults, when the bridge has an account
+	// reference key and the account's immutable id was readable; ""
+	// otherwise. Never logged.
+	AccountRef string
 }
+
+// accountRefResults are the results that carry account_ref: the account
+// was found (resolved to exactly one entry) and the check did not succeed.
+// throttled is among them because the throttle answers after the lookup.
+// Never ok (the Worker has the user's object_guid then), not_found
+// (including AD sub-code 525 after the lookup), ambiguous or
+// directory_unavailable.
+var accountRefResults = map[string]bool{
+	ResultInvalidCredentials: true, ResultAccountDisabled: true, ResultAccountLocked: true,
+	ResultPasswordExpired: true, ResultMustChangePassword: true, ResultAccountExpired: true,
+	ResultLogonNotPermitted: true, ResultThrottled: true,
+}
+
+// Causes of logon_not_permitted on Active Directory (VerifyResult.Cause).
+// They name a class of account, never an identity.
+const (
+	// CauseAccountRestriction: bind sub-code 52f (ERROR_ACCOUNT_RESTRICTION),
+	// reported for members of Protected Users, who cannot use the NTLM path
+	// a simple bind takes.
+	CauseAccountRestriction = "account_restriction"
+	// CauseSmartcardRequired: userAccountControl has SMARTCARD_REQUIRED
+	// (0x40000); the account's password is random, so no bind was tried.
+	CauseSmartcardRequired = "smartcard_required"
+	// CauseTooManySIDs: bind sub-code 568 (ERROR_TOO_MANY_CONTEXT_IDS), the
+	// user's token would hold too many security ids (group memberships).
+	CauseTooManySIDs = "too_many_sids"
+	// CauseLogonTypeNotGranted: bind sub-code 569
+	// (ERROR_LOGON_TYPE_NOT_GRANTED), the account lacks the logon right
+	// (for example "Deny access to this computer from the network").
+	CauseLogonTypeNotGranted = "logon_type_not_granted"
+)
+
+// uacSmartcardRequired is userAccountControl's SMARTCARD_REQUIRED bit
+// ([MS-ADTS] 2.2.16, ADS_UF_SMARTCARD_REQUIRED).
+const uacSmartcardRequired = 0x40000
 
 // LoginAttributesConfigured is the configured login attribute list.
 func (s *Server) LoginAttributesConfigured() []string {
@@ -236,6 +282,9 @@ func (s *Server) normalizeVerify(req VerifyRequest) (normalizedVerify, error) {
 	}
 	n.requested = map[string]bool{}
 	for _, a := range names {
+		if isNeverReturned(a) {
+			return n, reject("attribute_not_allowed")
+		}
 		canonical, ok := s.allow[strings.ToLower(a)]
 		if !ok {
 			return n, reject("attribute_not_allowed")
@@ -291,12 +340,18 @@ func (s *Server) verifyCredentials(ctx context.Context, log *slog.Logger, req Ve
 	// The one event per completed check: result code, duration, whether a
 	// user was found, directory kind. Never the login, DN, password,
 	// ciphertext or attributes.
-	log.Info("bridge_verify_credentials",
+	// "reason" (a Cause constant: a class of account, never an identity)
+	// is added only when there is one.
+	fields := []any{
 		"result", res.Result,
 		"duration_ms", s.now().Sub(start).Milliseconds(),
 		"user_found", res.UserFound,
 		"directory_kind", res.DirectoryKind,
-	)
+	}
+	if res.Cause != "" {
+		fields = append(fields, "reason", res.Cause)
+	}
+	log.Info("bridge_verify_credentials", fields...)
 	return res, nil
 }
 
@@ -314,7 +369,8 @@ func (s *Server) verify(ctx context.Context, n normalizedVerify, password []byte
 		ri = nil
 	}
 
-	dn, psoDN, err := s.findUser(ctx, sess, n, res.DirectoryKind)
+	found, err := s.findUser(ctx, sess, n, res.DirectoryKind)
+	dn, psoDN, acctID := found.dn, found.psoDN, found.acctID
 	switch {
 	case errors.Is(err, errUserNotFound):
 		s.equalise(ctx)
@@ -327,6 +383,24 @@ func (s *Server) verify(ctx context.Context, n normalizedVerify, password []byte
 		return res
 	}
 	res.UserFound = true
+	defer func() {
+		if s.refs != nil && acctID != "" && accountRefResults[res.Result] {
+			res.AccountRef = s.refs.Ref(acctID)
+		}
+	}()
+
+	// A smart-card-only Active Directory account has a random password, so
+	// a password can never sign it in: answer without binding as the user
+	// and without touching the failure budget. The equalising bind (a
+	// non-existent DN, a random password, so no account's counter moves)
+	// keeps the cost of this answer like a real bind's (doc.go, "Smart
+	// card").
+	if found.smartcard {
+		s.equalise(ctx)
+		res.Result = ResultLogonNotPermitted
+		res.Cause = CauseSmartcardRequired
+		return res
+	}
 
 	// The failure budget follows the directory's lockout policy (the
 	// user's fine-grained policy when readable), so the bridge stops before
@@ -340,7 +414,9 @@ func (s *Server) verify(ctx context.Context, n normalizedVerify, password []byte
 	}
 	bindErr := s.cred.BindUser(ctx, dn, password)
 	var verified bool
-	res.Result, verified = mapBindResult(bindErr, res.DirectoryKind, s.cfg.LDAP.TrustsAccountStateCodes())
+	res.Result, verified, res.Cause = mapBindResult(bindErr, res.DirectoryKind, s.cfg.LDAP.TrustsAccountStateCodes())
+	// Only invalid_credentials counts as a failure: logon_not_permitted
+	// (including 52f, 568, 569) did not judge the password wrong.
 	// A proven password clears the user's failure count like a success.
 	s.throttle.end(key, res.Result == ResultInvalidCredentials, verified, budget)
 	if res.Result != ResultOK {
@@ -348,7 +424,7 @@ func (s *Server) verify(ctx context.Context, n normalizedVerify, password []byte
 		return res
 	}
 
-	user, raw, err := s.readUser(ctx, sess, dn, n)
+	user, raw, err := s.readUser(ctx, sess, dn, n, res.DirectoryKind)
 	if err != nil {
 		res.Result = ResultDirectoryDown
 		return res
@@ -391,20 +467,30 @@ func (s *Server) userSearchFilter(n normalizedVerify) (string, error) {
 	return b.String(), nil
 }
 
-// findUser returns the DN of the one user whose login attributes match
-// and, on Active Directory, the DN of the fine-grained password policy that
+// findUser returns the DN of the one user whose login attributes match,
+// on Active Directory the DN of the fine-grained password policy that
 // applies to the user (msDS-ResultantPSO, "" when none applies or the
-// service account cannot read it). Any of the login attributes may match;
+// service account cannot read it), and the user's canonical immutable id
+// for account_ref ("" when unreadable; see accountID). Any of the login attributes may match;
 // two or more distinct entries are ambiguous and the bridge never binds to
 // the first of several.
-func (s *Server) findUser(ctx context.Context, sess ldapconn.Session, n normalizedVerify, kind string) (string, string, error) {
+//
+// On Active Directory it also reads userAccountControl, for the bridge's
+// own use only (never returned from here, and not required on the
+// allow-list): smartcard is true only when the value is readable, a valid
+// integer, and has SMARTCARD_REQUIRED. Unreadable or malformed leaves it
+// false, so the check proceeds exactly as without it.
+func (s *Server) findUser(ctx context.Context, sess ldapconn.Session, n normalizedVerify, kind string) (foundUser, error) {
 	filter, err := s.userSearchFilter(n)
 	if err != nil {
-		return "", "", errUserNotFound
+		return foundUser{}, errUserNotFound
 	}
 	attrs := []string{"1.1"}
-	if kind == KindActiveDirectory {
-		attrs = []string{"msDS-ResultantPSO"}
+	switch kind {
+	case KindActiveDirectory:
+		attrs = []string{"msDS-ResultantPSO", "userAccountControl", "objectGUID"}
+	case KindLDAP:
+		attrs = []string{"entryUUID"}
 	}
 	entries, truncated, err := sess.SearchAll(ctx, ldapconn.SearchRequest{
 		BaseDN: s.cfg.LDAP.BaseDN, Scope: ldapconn.ScopeSub, Filter: filter,
@@ -412,14 +498,72 @@ func (s *Server) findUser(ctx context.Context, sess ldapconn.Session, n normaliz
 	}, 1)
 	switch {
 	case err != nil:
-		return "", "", err
+		return foundUser{}, err
 	case truncated:
-		return "", "", errUserAmbiguous
+		return foundUser{}, errUserAmbiguous
 	case len(entries) == 0 || entries[0].DN == "":
-		return "", "", errUserNotFound
+		return foundUser{}, errUserNotFound
 	}
-	pso, _ := firstValue(&entries[0], "msDS-ResultantPSO")
-	return entries[0].DN, pso, nil
+	f := foundUser{dn: entries[0].DN}
+	f.psoDN, _ = firstValue(&entries[0], "msDS-ResultantPSO")
+	if kind == KindActiveDirectory {
+		f.smartcard = smartcardRequired(&entries[0])
+	}
+	f.acctID = accountID(&entries[0], kind)
+	return f, nil
+}
+
+// foundUser is the one entry findUser matched.
+type foundUser struct {
+	dn    string
+	psoDN string // "" when none applies or it cannot be read
+	// smartcard: Active Directory userAccountControl has SMARTCARD_REQUIRED.
+	smartcard bool
+	// acctID: the user's canonical immutable id for account_ref (""
+	// when unreadable; see accountID).
+	acctID string
+}
+
+// smartcardRequired reports whether e's userAccountControl (a signed
+// 32-bit decimal, as Active Directory writes it) has SMARTCARD_REQUIRED.
+// Absent, multi-valued or malformed is false.
+func smartcardRequired(e *ldapconn.Entry) bool {
+	var vals [][]byte
+	for _, a := range e.Attributes {
+		if strings.EqualFold(a.Name, "userAccountControl") {
+			vals = append(vals, a.Values...)
+		}
+	}
+	if len(vals) != 1 {
+		return false
+	}
+	v, err := strconv.ParseInt(string(vals[0]), 10, 32)
+	if err != nil {
+		return false
+	}
+	return uint32(v)&uacSmartcardRequired != 0
+}
+
+// accountID is the canonical immutable id account_ref is derived from
+// (package accountref): on Active Directory objectGUID as a lower-case
+// UUID, on another directory entryUUID lower-cased. It is "" when the
+// directory kind is unknown (the rootDSE was unreadable), so that one
+// account never gets references from two different ids, and when the
+// attribute is missing, multi-valued or not a UUID.
+func accountID(e *ldapconn.Entry, kind string) string {
+	switch kind {
+	case KindActiveDirectory:
+		if v := values(e, "objectGUID"); len(v) == 1 {
+			if u, err := ldapconn.GUIDToUUID(v[0]); err == nil {
+				return accountref.Canonical(u)
+			}
+		}
+	case KindLDAP:
+		if v := values(e, "entryUUID"); len(v) == 1 {
+			return accountref.Canonical(string(v[0]))
+		}
+	}
+	return ""
 }
 
 // equalise performs a bind with a non-existent DN and a random password on
@@ -481,58 +625,75 @@ var adSubCode = regexp.MustCompile(`(?i)\bdata ([0-9a-f]{3,8})\b`)
 // changeAfterReset (8.1.2.2) is sent with a successful bind after the
 // password validated: true, result must_change_password. accountLocked
 // (8.1.1, 8.1.3.2) is sent before or instead of validation: false.
-func mapBindResult(err error, kind string, trust bool) (string, bool) {
+//
+// Not measured, false whatever trust says (Active Directory only): 52f
+// (ERROR_ACCOUNT_RESTRICTION 1327 = 0x52f), reported for members of
+// Protected Users, whose credentials cannot take the NTLM path a simple
+// bind uses; 568 (ERROR_TOO_MANY_CONTEXT_IDS 1384 = 0x568); 569
+// (ERROR_LOGON_TYPE_NOT_GRANTED 1385 = 0x569). They map to
+// logon_not_permitted with a Cause, so they do not count as a wrong
+// password in the failure throttle; whether the directory checked the
+// password first is not known, so password_verified stays false.
+//
+// The third value is a Cause constant for logon_not_permitted, or "".
+func mapBindResult(err error, kind string, trust bool) (string, bool, string) {
 	if err == nil {
-		return ResultOK, true
+		return ResultOK, true, ""
 	}
 	var be *ldapconn.BindError
 	if !errors.As(err, &be) {
-		return ResultDirectoryDown, false
+		return ResultDirectoryDown, false, ""
 	}
 	if kind == KindActiveDirectory {
 		if m := adSubCode.FindStringSubmatch(be.Diagnostic); m != nil {
 			switch strings.ToLower(m[1]) {
 			case "525":
-				return ResultNotFound, false
+				return ResultNotFound, false, ""
 			case "52e":
-				return ResultInvalidCredentials, false
+				return ResultInvalidCredentials, false, ""
+			case "52f":
+				return ResultLogonNotPermitted, false, CauseAccountRestriction
 			case "530", "531":
-				return ResultLogonNotPermitted, trust
+				return ResultLogonNotPermitted, trust, ""
 			case "532":
-				return ResultPasswordExpired, trust
+				return ResultPasswordExpired, trust, ""
 			case "533":
-				return ResultAccountDisabled, trust
+				return ResultAccountDisabled, trust, ""
+			case "568":
+				return ResultLogonNotPermitted, false, CauseTooManySIDs
+			case "569":
+				return ResultLogonNotPermitted, false, CauseLogonTypeNotGranted
 			case "701":
-				return ResultAccountExpired, trust
+				return ResultAccountExpired, trust, ""
 			case "773":
-				return ResultMustChangePassword, trust
+				return ResultMustChangePassword, trust, ""
 			case "775":
-				return ResultAccountLocked, false
+				return ResultAccountLocked, false, ""
 			}
 		}
 	} else {
 		switch be.PasswordPolicy {
 		case ldapconn.PPolicyChangeAfterReset:
-			return ResultMustChangePassword, true
+			return ResultMustChangePassword, true, ""
 		case ldapconn.PPolicyPasswordExpired:
 			if be.Code != 0 {
-				return ResultPasswordExpired, true
+				return ResultPasswordExpired, true, ""
 			}
 		case ldapconn.PPolicyAccountLocked:
 			if be.Code != 0 {
-				return ResultAccountLocked, false
+				return ResultAccountLocked, false, ""
 			}
 		}
 	}
 	switch be.Code {
 	case ldap.LDAPResultInvalidCredentials, ldap.LDAPResultInappropriateAuthentication:
-		return ResultInvalidCredentials, false
+		return ResultInvalidCredentials, false, ""
 	case ldap.LDAPResultUnwillingToPerform, ldap.LDAPResultInsufficientAccessRights, ldap.LDAPResultConstraintViolation:
-		return ResultLogonNotPermitted, false
+		return ResultLogonNotPermitted, false, ""
 	case ldap.LDAPResultNoSuchObject:
-		return ResultNotFound, false
+		return ResultNotFound, false, ""
 	default:
-		return ResultDirectoryDown, false
+		return ResultDirectoryDown, false, ""
 	}
 }
 
@@ -541,7 +702,7 @@ func mapBindResult(err error, kind string, trust bool) (string, bool) {
 // allow-listed.
 var internalUserAttributes = []string{"objectGUID", "entryUUID", "memberOf", "primaryGroupID", "objectSid"}
 
-func (s *Server) readUser(ctx context.Context, sess ldapconn.Session, dn string, n normalizedVerify) (*VerifyUser, *ldapconn.Entry, error) {
+func (s *Server) readUser(ctx context.Context, sess ldapconn.Session, dn string, n normalizedVerify, kind string) (*VerifyUser, *ldapconn.Entry, error) {
 	attrs := append(append([]string(nil), n.attrs...), internalUserAttributes...)
 	entries, _, err := sess.SearchAll(ctx, ldapconn.SearchRequest{
 		BaseDN: dn, Scope: ldapconn.ScopeBase, Filter: "(objectClass=*)", Attributes: attrs, PageSize: 1, MaxBytes: verifyEntryMaxSize,
@@ -554,22 +715,28 @@ func (s *Server) readUser(ctx context.Context, sess ldapconn.Session, dn string,
 	}
 	e := entries[0]
 	f := s.formatEntry(e, n.requested)
-	return &VerifyUser{DN: e.DN, ObjectGUID: entryUUID(e), Attributes: f.Attributes}, &e, nil
+	return &VerifyUser{DN: e.DN, ObjectGUID: entryUUID(e, kind), Attributes: f.Attributes}, &e, nil
 }
 
-// entryUUID is objectGUID (AD) as a UUID, or entryUUID (RFC 4530).
-func entryUUID(e ldapconn.Entry) string {
-	for _, a := range e.Attributes {
-		if len(a.Values) == 0 {
-			continue
+// entryUUID is the entry's immutable id as a lower-case canonical UUID,
+// chosen the same way whatever order the directory returns attributes in:
+// objectGUID (16 bytes) when it is present; otherwise, except on Active
+// Directory, entryUUID (RFC 4530), lower-cased. Active Directory has no
+// entryUUID, so there only objectGUID counts. A value of neither form gives
+// "" (no id is ever made up). POST /v1/resolve-groups looks up exactly
+// these ids (resolveIDFilter).
+func entryUUID(e ldapconn.Entry, kind string) string {
+	if v := values(&e, "objectGUID"); len(v) > 0 {
+		if u, err := ldapconn.GUIDToUUID(v[0]); err == nil {
+			return u
 		}
-		switch strings.ToLower(a.Name) {
-		case "objectguid":
-			if u, err := ldapconn.GUIDToUUID(a.Values[0]); err == nil {
-				return u
-			}
-		case "entryuuid":
-			return string(a.Values[0])
+	}
+	if kind == KindActiveDirectory {
+		return ""
+	}
+	if v := values(&e, "entryUUID"); len(v) > 0 {
+		if u, ok := ldapconn.CanonicalUUID(string(v[0])); ok {
+			return u
 		}
 	}
 	return ""
@@ -617,8 +784,8 @@ func (s *Server) groupRequest(filter string) ldapconn.SearchRequest {
 	}
 }
 
-func (s *Server) toGroup(e ldapconn.Entry) VerifyGroup {
-	g := VerifyGroup{DN: e.DN, ObjectGUID: entryUUID(e)}
+func (s *Server) toGroup(e ldapconn.Entry, kind string) VerifyGroup {
+	g := VerifyGroup{DN: e.DN, ObjectGUID: entryUUID(e, kind)}
 	if v := values(&e, s.cfg.GroupNameAttribute); len(v) > 0 && utf8.Valid(v[0]) {
 		g.Name = string(v[0])
 	}
@@ -679,7 +846,7 @@ func (s *Server) readGroups(ctx context.Context, sess ldapconn.Session, dn strin
 		out = append(out, g)
 	}
 	for _, e := range found {
-		add(s.toGroup(e))
+		add(s.toGroup(e, kind))
 	}
 	memberOf, moreMemberOf, err := s.allValues(ctx, sess, dn, user, "memberOf", limit)
 	if err != nil {
@@ -704,7 +871,7 @@ func (s *Server) readGroups(ctx context.Context, sess ldapconn.Session, dn strin
 					req := s.groupRequest("(objectSid=" + escapeBytes(gsid) + ")")
 					req.PageSize = 2
 					if g, _, err := sess.SearchAll(ctx, req, 1); err == nil && len(g) == 1 {
-						pgroup := s.toGroup(g[0])
+						pgroup := s.toGroup(g[0], kind)
 						pgroup.Primary = true
 						add(pgroup)
 					} else if err != nil {

@@ -20,6 +20,7 @@ import (
 
 	jose "github.com/go-jose/go-jose/v4"
 
+	"github.com/Tanver-Hasan/verifyx-agentd/internal/bridge/accountref"
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/bridge/credkey"
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/bridge/ldapconn"
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/bridge/ldaptest"
@@ -31,6 +32,7 @@ type verifyHarness struct {
 	srv    *Server
 	ldap   *ldaptest.Server
 	ring   *credkey.Ring
+	refs   *accountref.Key
 	client *testclient.Client
 	logs   *bytes.Buffer
 	rep    *fakeReporter
@@ -43,6 +45,13 @@ type vhOptions struct {
 	mutate     func(m map[string]any)
 	noKeys     bool
 	farGroups  int
+	// sendAll makes the fake directory send every attribute regardless
+	// of the request.
+	sendAll bool
+	// refsPath is the account reference key file ("" : a new one in the
+	// harness's directory); noRefs runs without an account reference key.
+	refsPath string
+	noRefs   bool
 }
 
 func newVerifyHarness(t *testing.T, o vhOptions) *verifyHarness {
@@ -56,6 +65,7 @@ func newVerifyHarness(t *testing.T, o vhOptions) *verifyHarness {
 		ls.AddFarUser(o.farGroups)
 	}
 	ls.AD = !o.nonAD
+	ls.SendAllAttributes = o.sendAll
 	if err := ls.Start("127.0.0.1:0"); err != nil {
 		t.Fatal(err)
 	}
@@ -100,11 +110,23 @@ func newVerifyHarness(t *testing.T, o vhOptions) *verifyHarness {
 		}
 		keys = ring
 	}
+	var refs *accountref.Key
+	var accountRefs AccountRefs
+	if !o.noRefs {
+		p := o.refsPath
+		if p == "" {
+			p = filepath.Join(dir, accountref.FileName)
+		}
+		if refs, err = accountref.LoadOrCreate(p); err != nil {
+			t.Fatal(err)
+		}
+		accountRefs = refs
+	}
 	logs := &bytes.Buffer{}
 	rep := &fakeReporter{}
 	srv, err := New(cfg, Deps{
 		Logger: slog.New(slog.NewJSONHandler(&lockedWriter{w: logs}, nil)), Version: "1.2.3",
-		JWKSClient: jwks.Client(), Reporter: rep, Keys: keys,
+		JWKSClient: jwks.Client(), Reporter: rep, Keys: keys, AccountRefs: accountRefs,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -112,7 +134,7 @@ func newVerifyHarness(t *testing.T, o vhOptions) *verifyHarness {
 	t.Cleanup(func() { _ = srv.Close() })
 	hs := httptest.NewServer(srv.Handler())
 	t.Cleanup(hs.Close)
-	return &verifyHarness{t: t, srv: srv, ldap: ls, ring: ring, logs: logs, rep: rep, cfg: cfg,
+	return &verifyHarness{t: t, srv: srv, ldap: ls, ring: ring, refs: refs, logs: logs, rep: rep, cfg: cfg,
 		client: &testclient.Client{BaseURL: hs.URL, Issuer: jwks.URL, ConnectorID: "conn_abc", SigningKey: signKey, KeyID: "k1"}}
 }
 
@@ -128,6 +150,7 @@ type verifyResp struct {
 	GroupsTruncated   bool                  `json:"groups_truncated"`
 	GroupsFallback    string                `json:"groups_fallback"`
 	RetryAfterSeconds int                   `json:"retry_after_seconds"`
+	AccountRef        *string               `json:"account_ref"`
 	Directory         struct{ Kind string } `json:"directory"`
 	Error             string                `json:"error"`
 }
@@ -245,6 +268,7 @@ func TestVerifyFailureCodes(t *testing.T) {
 		"locked": ResultAccountLocked, "disabled": ResultAccountDisabled, "pwexpired": ResultPasswordExpired,
 		"mustchange": ResultMustChangePassword, "acctexpired": ResultAccountExpired, "logonhours": ResultLogonNotPermitted,
 		"workstation": ResultLogonNotPermitted, "nosuchuser": ResultNotFound,
+		"protected": ResultLogonNotPermitted, "toomanysids": ResultLogonNotPermitted, "nologonright": ResultLogonNotPermitted,
 	}
 	for _, st := range ldaptest.StateUsers {
 		r := h.ok(testclient.Input{Login: st.Login, Password: ldaptest.StatePass})
@@ -527,47 +551,60 @@ func TestMapBindResult(t *testing.T) {
 		kind     string
 		want     string
 		verified bool
+		cause    string
 	}{
-		{nil, KindActiveDirectory, ResultOK, true},
-		{nil, KindLDAP, ResultOK, true},
+		{nil, KindActiveDirectory, ResultOK, true, ""},
+		{nil, KindLDAP, ResultOK, true, ""},
 		// Active Directory: 530, 531, 532, 533, 701 and 773 are returned only
 		// for the right password (measured, doc.go); 525, 52e and 775 never
 		// prove it.
-		{ad("525"), KindActiveDirectory, ResultNotFound, false},
-		{ad("52e"), KindActiveDirectory, ResultInvalidCredentials, false},
-		{ad("530"), KindActiveDirectory, ResultLogonNotPermitted, true},
-		{ad("531"), KindActiveDirectory, ResultLogonNotPermitted, true},
-		{ad("532"), KindActiveDirectory, ResultPasswordExpired, true},
-		{ad("533"), KindActiveDirectory, ResultAccountDisabled, true},
-		{ad("701"), KindActiveDirectory, ResultAccountExpired, true},
-		{ad("773"), KindActiveDirectory, ResultMustChangePassword, true},
-		{ad("775"), KindActiveDirectory, ResultAccountLocked, false},
-		{ad("775"), KindLDAP, ResultInvalidCredentials, false},
-		{ad("zzz"), KindActiveDirectory, ResultInvalidCredentials, false},
+		{ad("525"), KindActiveDirectory, ResultNotFound, false, ""},
+		{ad("52e"), KindActiveDirectory, ResultInvalidCredentials, false, ""},
+		{ad("530"), KindActiveDirectory, ResultLogonNotPermitted, true, ""},
+		{ad("531"), KindActiveDirectory, ResultLogonNotPermitted, true, ""},
+		{ad("532"), KindActiveDirectory, ResultPasswordExpired, true, ""},
+		{ad("533"), KindActiveDirectory, ResultAccountDisabled, true, ""},
+		{ad("701"), KindActiveDirectory, ResultAccountExpired, true, ""},
+		{ad("773"), KindActiveDirectory, ResultMustChangePassword, true, ""},
+		{ad("775"), KindActiveDirectory, ResultAccountLocked, false, ""},
+		// 52f (Protected Users, reported), 568 and 569: not measured, never
+		// proof of the password, but not a wrong password either.
+		{ad("52f"), KindActiveDirectory, ResultLogonNotPermitted, false, CauseAccountRestriction},
+		{ad("52F"), KindActiveDirectory, ResultLogonNotPermitted, false, CauseAccountRestriction},
+		{ad("568"), KindActiveDirectory, ResultLogonNotPermitted, false, CauseTooManySIDs},
+		{ad("569"), KindActiveDirectory, ResultLogonNotPermitted, false, CauseLogonTypeNotGranted},
+		// Off Active Directory the sub-code means nothing: result 49 is a
+		// wrong password.
+		{ad("775"), KindLDAP, ResultInvalidCredentials, false, ""},
+		{ad("52f"), KindLDAP, ResultInvalidCredentials, false, ""},
+		{ad("52f"), KindUnknown, ResultInvalidCredentials, false, ""},
+		{ad("568"), KindLDAP, ResultInvalidCredentials, false, ""},
+		{ad("zzz"), KindActiveDirectory, ResultInvalidCredentials, false, ""},
+		{ad("52d"), KindActiveDirectory, ResultInvalidCredentials, false, ""},
 		// A password-policy control is not trusted from AD.
-		{pp(49, ldapconn.PPolicyPasswordExpired), KindActiveDirectory, ResultInvalidCredentials, false},
+		{pp(49, ldapconn.PPolicyPasswordExpired), KindActiveDirectory, ResultInvalidCredentials, false, ""},
 		// draft-behera: passwordExpired and changeAfterReset only after validation.
-		{pp(49, ldapconn.PPolicyPasswordExpired), KindLDAP, ResultPasswordExpired, true},
-		{pp(0, ldapconn.PPolicyChangeAfterReset), KindLDAP, ResultMustChangePassword, true},
-		{pp(49, ldapconn.PPolicyChangeAfterReset), KindLDAP, ResultMustChangePassword, true},
-		{pp(49, ldapconn.PPolicyAccountLocked), KindLDAP, ResultAccountLocked, false},
-		{pp(49, ""), KindLDAP, ResultInvalidCredentials, false},
-		{&ldapconn.BindError{Code: 53}, KindLDAP, ResultLogonNotPermitted, false},
-		{&ldapconn.BindError{Code: 32}, KindLDAP, ResultNotFound, false},
-		{&ldapconn.BindError{Code: 51}, KindLDAP, ResultDirectoryDown, false},
-		{errors.New("network"), KindLDAP, ResultDirectoryDown, false},
+		{pp(49, ldapconn.PPolicyPasswordExpired), KindLDAP, ResultPasswordExpired, true, ""},
+		{pp(0, ldapconn.PPolicyChangeAfterReset), KindLDAP, ResultMustChangePassword, true, ""},
+		{pp(49, ldapconn.PPolicyChangeAfterReset), KindLDAP, ResultMustChangePassword, true, ""},
+		{pp(49, ldapconn.PPolicyAccountLocked), KindLDAP, ResultAccountLocked, false, ""},
+		{pp(49, ""), KindLDAP, ResultInvalidCredentials, false, ""},
+		{&ldapconn.BindError{Code: 53}, KindLDAP, ResultLogonNotPermitted, false, ""},
+		{&ldapconn.BindError{Code: 32}, KindLDAP, ResultNotFound, false, ""},
+		{&ldapconn.BindError{Code: 51}, KindLDAP, ResultDirectoryDown, false, ""},
+		{errors.New("network"), KindLDAP, ResultDirectoryDown, false, ""},
 	}
 	for _, c := range cases {
-		got, verified := mapBindResult(c.err, c.kind, true)
-		if got != c.want || verified != c.verified {
-			t.Fatalf("%v/%s = %s %v, want %s %v", c.err, c.kind, got, verified, c.want, c.verified)
+		got, verified, cause := mapBindResult(c.err, c.kind, true)
+		if got != c.want || verified != c.verified || cause != c.cause {
+			t.Fatalf("%v/%s = %s %v %q, want %s %v %q", c.err, c.kind, got, verified, cause, c.want, c.verified, c.cause)
 		}
 		// ldap.trust_account_state_codes=false: no AD sub-code proves the
-		// password; the result code is unchanged and nothing else moves.
-		got, verifiedOff := mapBindResult(c.err, c.kind, false)
+		// password; the result code and cause are unchanged.
+		got, verifiedOff, causeOff := mapBindResult(c.err, c.kind, false)
 		wantOff := c.verified && (c.kind != KindActiveDirectory || c.err == nil)
-		if got != c.want || verifiedOff != wantOff {
-			t.Fatalf("trust off: %v/%s = %s %v, want %s %v", c.err, c.kind, got, verifiedOff, c.want, wantOff)
+		if got != c.want || verifiedOff != wantOff || causeOff != c.cause {
+			t.Fatalf("trust off: %v/%s = %s %v %q, want %s %v %q", c.err, c.kind, got, verifiedOff, causeOff, c.want, wantOff, c.cause)
 		}
 	}
 }

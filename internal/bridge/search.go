@@ -201,6 +201,12 @@ func (s *Server) validateSearch(in searchRequestBody) (ldapconn.SearchRequest, m
 	}
 	seen := make(map[string]bool)
 	for _, a := range names {
+		// A never-returned name is refused like a name off the allow-list,
+		// whatever option it carries ("unicodePwd;binary"), even if the
+		// allow-list were to contain it (neverreturn.go).
+		if isNeverReturned(a) {
+			return zero, nil, reject("attribute_not_allowed")
+		}
 		base, rangeOpt, err := splitAttribute(a)
 		if err != nil {
 			return zero, nil, err
@@ -310,6 +316,9 @@ func (s *Server) walkFilter(p *ber.Packet, nodes *int) error {
 }
 
 func (s *Server) checkAttr(name string) error {
+	if isNeverReturned(name) {
+		return reject("filter_attribute_not_allowed")
+	}
 	if _, ok := s.allow[strings.ToLower(name)]; !ok {
 		return reject("filter_attribute_not_allowed")
 	}
@@ -323,6 +332,13 @@ func (s *Server) formatEntry(e ldapconn.Entry, requested map[string]bool) search
 		// empty "member" plus "member;range=0-1499". The empty one would read
 		// as "no members"; an attribute without values carries nothing.
 		if len(a.Values) == 0 {
+			continue
+		}
+		// A never-returned attribute is dropped whatever the allow-list
+		// and the request say: the load-time drop and the request checks
+		// already keep it out, and this keeps it out of every response
+		// (search, Query, Lookup, verify) even if the directory sends it.
+		if isNeverReturned(a.Name) {
 			continue
 		}
 		// The allow-list check always uses the base name. A ranged value

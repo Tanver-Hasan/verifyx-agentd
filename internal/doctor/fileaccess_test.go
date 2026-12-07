@@ -16,13 +16,13 @@ import (
 func TestFileAccessReports(t *testing.T) {
 	dir := t.TempDir()
 	state := filepath.Join(dir, "agent-state.json")
-	for _, p := range []string{state, filepath.Join(dir, "status.token")} {
+	for _, p := range []string{state, filepath.Join(dir, "status.token"), filepath.Join(dir, "bridge-account-ref.key")} {
 		if err := localfile.WriteOwnerOnly(p, []byte("FAKE-SECRET-CONTENT")); err != nil {
 			t.Fatal(err)
 		}
 	}
 	m := byName(Run(context.Background(), Options{SkipEgress: true, StateDir: dir, StatePath: state}))
-	for _, name := range []string{"file_access:agent-state.json", "file_access:status.token"} {
+	for _, name := range []string{"file_access:agent-state.json", "file_access:status.token", "file_access:bridge-account-ref.key"} {
 		if m[name].Status != StatusOK || m[name].Detail == "" {
 			t.Fatalf("%s = %+v", name, m[name])
 		}

@@ -21,6 +21,7 @@ const (
 	HopServiceAccount = "Service account"
 	HopSigningKeys    = "Signing keys"
 	HopClock          = "This host's clock"
+	HopRouteProxy     = "Route proxy"
 	HopUnknown        = "Agent"
 )
 
@@ -64,6 +65,11 @@ var explanations = map[string]Explanation{
 		Hop:     HopClock,
 		Summary: "This host's clock differs from the VerifyX control plane's by more than two minutes, which makes signed tokens fail.",
 		Action:  "Synchronise the clock with NTP (on Windows: w32tm /resync), then wait for the next heartbeat.",
+	},
+	ReasonRouteProxyNotForwarding: {
+		Hop:     HopRouteProxy,
+		Summary: "The local route proxy refuses every request: it is not serving, or the route allow-list is missing, emptied, or not confirmed by VerifyX within its maximum age.",
+		Action:  "Run status to see route_proxy.refusing_reason; check route sync to the control plane (doctor) and that nothing else uses the proxy's port.",
 	},
 	ReasonJWKSUnavailable: {
 		Hop:     HopSigningKeys,

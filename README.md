@@ -27,6 +27,7 @@ The source is public so that you can read exactly what runs in your network.
   - [Bridge endpoints](#bridge-endpoints)
   - [Sign-in result codes](#sign-in-result-codes)
 - [Status and health reference](#status-and-health-reference)
+- [Diagnostics](#diagnostics)
 - [Troubleshooting](#troubleshooting)
 - [Operations](#operations)
 - [Not supported yet](#not-supported-yet)
@@ -393,6 +394,7 @@ Exit codes:
 | [`status`](#status-1) | Shows the running agent's health. `--live` is the liveness probe. |
 | [`doctor`](#doctor) | Runs the preflight checks. |
 | [`bundle`](#bundle) | Writes a redacted support bundle. |
+| [`diag`](#diag) | Tests every hop, explains the likely cause and writes one archive for support. Start here when something does not work. |
 | [`console url`](#console-url) | Prints the local console's address and one-time sign-in code. |
 | [`routes`](#routes) | Lists the route allow-list as last synced. |
 | [`events`](#events) | Prints the running agent's recent events. |
@@ -426,6 +428,8 @@ Starts the connector transport, the heartbeat (every 30 s), route sync (at start
 | `--status-listen <addr>` | `127.0.0.1:7393` | Loopback address of the status listener. `""` turns it off (then `status`, `events`, `doctor`'s running-agent skew and the bundle's live sections cannot reach the agent). |
 | `--tunnel-metrics <addr\|auto>` | `auto` | Loopback address the transport's metrics listener uses. `auto` picks a free `127.0.0.1` port at every start. |
 | `--console-listen <addr>` | `VERIFYX_CONSOLE_LISTEN`, else off | Loopback address of the [local admin console](#local-admin-console), for example `127.0.0.1:7394`. |
+| `--route-proxy-listen <addr>` | `VERIFYX_ROUTE_PROXY_LISTEN`, else off | Loopback address of the [route proxy](#route-proxy), for example `127.0.0.1:7395`, which checks every forwarded request against the route allow-list. |
+| `--route-proxy-max-age <duration>` | `VERIFYX_ROUTE_PROXY_MAX_AGE`, else `10m` | How long the route proxy keeps forwarding on a route list that VerifyX has not confirmed (`1m` to `24h`). |
 | `--log-level <level>` | `VERIFYX_LOG_LEVEL`, else `info` | `debug`, `info`, `warn` (or `warning`) or `error`. `debug` also logs the transport's raw output and keeps the last 300 lines for the support bundle's `debug/` section. |
 
 The transport binary is looked for in this order: `--transport`; `VERIFYX_TRANSPORT`; `verifyx-transport` (`verifyx-transport.exe` on Windows) in the same folder as `verifyx-agentd`; `verifyx-transport` on `PATH`. `doctor` shows which one was used. The transport is started with its credential in its environment only (never on its command line), receives only an allow-listed set of environment variables, and is restarted when it exits, waiting 1 second after the first exit and doubling up to 5 minutes. On Linux and Windows the operating system stops the transport if the agent dies.
@@ -442,7 +446,7 @@ Reads the running agent's status listener, using `status.token` beside the state
 | `--json` | off | Prints the full snapshot as JSON (see [The status snapshot](#the-status-snapshot)). |
 | `--live` | off | Liveness only: prints `alive`, or `not alive: a loop is stuck (<loops>)`. |
 
-The text output has one line each for `overall`, `agent`, `tunnel`, `heartbeat`, `routes`, and, with the bridge, `bridge`, `bridge key`, `sign-ins` and `lockout`, followed by a "next steps" block that explains every reason code (see [Reason codes](#reason-codes)).
+The text output has one line each for `overall`, `agent`, `tunnel`, `heartbeat`, `routes`, and, with the bridge, `bridge`, `bridge key`, `sign-ins` and `lockout` (and `attributes` when never-returned names were dropped from the allow-list), followed by a "next steps" block that explains every reason code (see [Reason codes](#reason-codes)).
 
 | Exit | Without `--live` | With `--live` |
 | --- | --- | --- |
@@ -478,6 +482,22 @@ Writes a support bundle zip (mode 0600) and prints its path. See [Support bundle
 | `--state <path>` | see above | Only the connector id and control plane URL are read. |
 | `--bridge-config <path>` | `VERIFYX_BRIDGE_CONFIG` | Includes the redacted bridge config and the bridge checks that need no password. |
 | `--transport <path>` | as `run` finds it | Transport whose version is recorded. |
+
+### diag
+
+Tests every hop the agent depends on, prints a checklist as each step finishes, and writes one archive for support. See [Diagnostics](#diagnostics). It needs no running agent (it uses one when it finds it), takes about 30 to 60 seconds, and exits 0 when no check failed, 1 when one failed, 2 on a usage or file error.
+
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `--output <file.zip>` | `verifyx-agentd-diag-<UTC time>.zip` in the current folder | Where to write the archive (owner-only). |
+| `--force` | off | Overwrite an existing file. Without it an existing file is an error (exit 2). |
+| `--state <path>` | see above | Only the connector id and control plane URL are read. Without a state file, diag reports "not enrolled" and still runs. |
+| `--bridge-config <path>` | `VERIFYX_BRIDGE_CONFIG` | Adds the issuer and directory tests, including a bind as the service account (as `doctor` does), and the redacted config. |
+| `--transport <path>` | as `run` finds it | Transport to check and fingerprint. |
+| `--json` | off | Prints a machine-readable summary (with the archive's path, size and file list) instead of the checklist. |
+| `--quick` | off | Skips the path test (repeated connections to each destination). |
+| `--no-directory` | off | Skips every directory test, including the bind. |
+| `--duration <d>` | `15s` | Live capture window when an agent runs (1 to 60 seconds). |
 
 ### console url
 
@@ -517,7 +537,7 @@ These run in their own process from the bridge config, with the same rules and t
 | `directory lookup` | `--attribute <name>`, `--value <login>` | Looks up one user by a sign-in attribute (`sAMAccountName`, `userPrincipalName`, `mail`, `uid` or `cn`, if on `ldap.allowed_attributes`; value at most 256 bytes) and prints the attributes the bridge would return. Says so when more than one entry matches. |
 | `directory verify` | `--login <value>` (required), `--password-file <path\|->`, `--groups none\|direct\|nested` (default `direct`), `--attributes a,b` (default `default_attributes`), `--json` | Checks a password the way a VerifyX sign-in would: finds the user, binds as them, and prints the [result code](#sign-in-result-codes), whether the password was verified, the directory kind, and for `ok` the user's DN, GUID, attributes and groups. `--json` prints the bridge's wire format. |
 
-**`directory verify` performs a real bind, so a wrong password counts toward the account's lockout policy.** It runs outside the running agent, so the agent's failure throttle does not see it. Without `--password-file` it prompts for the password without echo; when standard input is not a terminal, pass `--password-file -`. A password file is read up to its first line break.
+**`directory verify` performs a real bind, so a wrong password counts toward the account's lockout policy** (a smart-card-only Active Directory account is the exception: it is never bound). It runs outside the running agent, so the agent's failure throttle does not see it. Without `--password-file` it prompts for the password without echo; when standard input is not a terminal, pass `--password-file -`. A password file is read up to its first line break.
 
 Exit codes: 0 for a result (`test`, `lookup`) or for `ok` (`verify`); 1 for a directory error, or any `verify` result other than `ok`; 2 for a usage error or a request the bridge's rules refuse (printed as `refused: <reason>`, for example `filter_attribute_not_allowed` or `lookup_attribute_not_allowed`).
 
@@ -589,6 +609,8 @@ The console needs no JavaScript and loads nothing from the network: its pages, c
 | `VERIFYX_TRANSPORT` | Path of the connector transport binary (same as `--transport`). | `verifyx-transport` beside the agent; `/usr/local/libexec/verifyx-transport` in the image | `run`, `doctor`, `bundle` |
 | `VERIFYX_BRIDGE_CONFIG` | Path of the directory bridge config (same as `--bridge-config`). | none (bridge off) | `run`, `doctor`, `bundle`, `directory`, `bridge key`, `config show` |
 | `VERIFYX_CONSOLE_LISTEN` | Loopback address of the local admin console (same as `--console-listen`). | none (console off) | `run` |
+| `VERIFYX_ROUTE_PROXY_LISTEN` | Loopback address of the route proxy (same as `--route-proxy-listen`). | none (proxy off) | `run` |
+| `VERIFYX_ROUTE_PROXY_MAX_AGE` | Maximum age of an unconfirmed route list (same as `--route-proxy-max-age`). | `10m` | `run` |
 | `VERIFYX_LOG_LEVEL` | `debug`, `info`, `warn` or `error` (same as `--log-level`). | `info` | `run` |
 | The name in `ldap.bind_password_env` | The service account's password, when the bridge config names a variable instead of a file. The agent removes it from its own environment as soon as it is read, and it never reaches the transport. | none | `run`, `doctor --bridge-config`, `directory` (not `bundle`, `config show` or `bridge key`, which never read the password) |
 | `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY` (and lower case) | Proxy for the agent's HTTPS clients: enrollment, heartbeat, route sync, the bridge's key fetch and `doctor`'s HTTPS checks. Never used for LDAP. Also passed to the transport. | direct | `enroll`, `run`, `doctor` |
@@ -609,7 +631,9 @@ The transport receives only an allow-list of the agent's environment: the variab
 | --- | --- | --- | --- | --- | --- |
 | State file (`state.json`) | `--state`, `VERIFYX_AGENTD_STATE`, or `~/.verifyx-agentd/state.json` | `enroll` | Connector id, control plane URL, the transport credential and the agent credential | Owner-only, written atomically; the folder is created with mode 0700 | `run` refuses to start and names the command that fixes it. Restrict the file, and re-enroll if someone may have read it. |
 | `routes.json` | Beside the state file | `run`, at every successful route sync | The route allow-list (no secrets) | Mode 0600 on Linux | Unreadable or invalid: the agent denies all routes until the next sync; `routes` exits 1. |
+| `routes.json.fail-closed` | Beside the state file | `run`, when the control plane revokes the connector (401, 403, 404) or sends an invalid route list; removed at the next successful sync | The fail-closed reason (no secrets) | Mode 0600 on Linux | Present: the agent keeps denying all routes after a restart until the next successful sync. |
 | `bridge-hpke.key` | Beside the state file | `run` with a bridge config (first start), or `bridge key rotate` | The bridge's password-encryption private keys (current and previous) | Owner-only | `run` and `bridge key` refuse it. Restrict it, then run `bridge key rotate`. |
+| `bridge-account-ref.key` | Beside the state file | `run` with a bridge config (first start) | A random key that turns an account's immutable id into the opaque `account_ref` VerifyX uses to count failed sign-ins per account | Owner-only | `run` refuses it. Restrict it; if others may have read it, delete it (a new key is made at the next start, and failure counts start over). |
 | `status.token` | Beside the state file | `run`, at every start, while the status listener is on; removed on a clean stop | The status listener's address and a random token | Owner-only | Only accounts that can read it can use `status`, `events`, `doctor`'s skew reading and `bundle`'s live sections. A file left behind after a crash is reported and replaced at the next start. |
 | `console.token` | Beside the state file | `run` with `--console-listen`; removed on a clean stop | The console's address and its current one-time sign-in code | Owner-only | Only accounts that can read it can sign in to the console. |
 | Bridge config | `--bridge-config` or `VERIFYX_BRIDGE_CONFIG` | You | The [bridge configuration](#bridge-configuration-reference) (JSON, at most 1 MiB) | Not checked by the agent; keep it writable by administrators only | An invalid file stops `run`. |
@@ -631,6 +655,15 @@ Every listener is checked at start to be on a loopback address (`127.0.0.0/8`, `
 | Status listener | `127.0.0.1:7393` | always (default) | `--status-listen`; `""` turns it off |
 | Local admin console | off; `127.0.0.1:7394` in the examples | `--console-listen` or `VERIFYX_CONSOLE_LISTEN` is set | the same flag or variable |
 | Transport metrics | a free `127.0.0.1` port, new at each start | always | `--tunnel-metrics 127.0.0.1:<port>` |
+| Route proxy | off; `127.0.0.1:7395` in the examples | `--route-proxy-listen` or `VERIFYX_ROUTE_PROXY_LISTEN` is set | the same flag or variable |
+
+### Route proxy
+
+`run --route-proxy-listen 127.0.0.1:7395` puts the agent in the data path. The connector transport forwards each route to this loopback address, with the Host header set to the route's upstream `host:port`. The proxy forwards a request only when a route in the allow-list has that scheme, host and port, and only to that upstream. Anything else gets `403`. The directory bridge's route is checked like any other.
+
+It refuses every request (`403`) when there is no route list yet, when the list was emptied (revoked, invalid or unreadable), or when VerifyX has not confirmed the list for longer than `--route-proxy-max-age` (10 minutes by default; route syncs run every 30 seconds). Redirects are passed back and never followed. Hop-by-hop and `Proxy-*` headers are removed in both directions. WebSocket and other upgrades are refused. TLS to an `https` upstream is always verified against the system's trusted roots. `status` shows a `route proxy` line, and the overview of the console shows it under *Route enforcement*.
+
+The proxy is off by default, and nothing changes until VerifyX registers the proxy's address as each route's target.
 
 ### Outbound connections
 
@@ -645,7 +678,7 @@ Every listener is checked at start to be on a loopback address (`127.0.0.0/8`, `
 
 ## Protecting the agent's files
 
-The agent's secret files (the state file with the transport credential and agent credential, `bridge-hpke.key`, `status.token` and `console.token`) are written owner-only and atomically. On Linux that is mode 0600. On Windows the agent creates each file with a protected access list (nothing inherited from the folder) that gives full control only to SYSTEM, the Administrators group and the account the agent runs as, which also becomes the owner, so the files stay private even in a folder that `Users` can read. The agent refuses to load the state file or the key when anyone else can read or change it; `doctor` reports each file and the bind password file you provide, with the exact command to fix it, for example:
+The agent's secret files (the state file with the transport credential and agent credential, `bridge-hpke.key`, `bridge-account-ref.key`, `status.token` and `console.token`) are written owner-only and atomically. On Linux that is mode 0600. On Windows the agent creates each file with a protected access list (nothing inherited from the folder) that gives full control only to SYSTEM, the Administrators group and the account the agent runs as, which also becomes the owner, so the files stay private even in a folder that `Users` can read. The agent refuses to load the state file or the key when anyone else can read or change it; `doctor` reports each file and the bind password file you provide, with the exact command to fix it, for example:
 
 ```powershell
 icacls "C:\ProgramData\verifyx-agentd\state.json" /inheritance:r /grant:r *S-1-5-18:F *S-1-5-32-544:F *<agent account SID>:F /remove *S-1-5-32-545
@@ -700,6 +733,7 @@ Off unless you pass a bridge config. When on, it:
 - accepts only requests carrying a short-lived token signed by your VerifyX tenant, verified against the tenant's published keys, bound to this connector and to the exact request;
 - connects to your directory with LDAPS, or with LDAP followed immediately by StartTLS. There is no cleartext mode and no option to skip certificate checks;
 - searches only under the base DN you configure, and only in the naming context that holds it (on Active Directory a base such as `CN=Configuration,<your base>` or `DC=DomainDnsZones,<your base>` is refused even though it is spelled under it), and returns only attributes on your allow-list;
+- never returns, or lets a filter test, a password or other secret-bearing attribute, even one on your allow-list (see [Never returned](#never-returned));
 - checks sign-in passwords (`POST /v1/verify-credentials`): VerifyX encrypts each password to a key that only this agent holds (HPKE, RFC 9180), so the tunnel and the connector transport never see it. The agent finds the user with the service account, binds as that user over TLS, and returns a result code, the user's allowed attributes and groups.
 - stops forwarding wrong passwords before your directory locks the account: after the failure budget is used up within `auth.failure_window` it pauses that user without contacting the directory, and refuses even the right password until the cool-down ends. The budget is `auth.max_failures`; on Active Directory the agent also reads the lockout threshold (the domain policy, or the user's fine-grained password policy when the service account can read it) and caps the budget at the threshold minus 2 (at least 1). When `auth.cooldown` is not set, the cool-down is the directory's lockout duration if that is shorter than 15 minutes (at least 1 minute). `status` and `doctor` show the budget in force and warn when the policy cannot be read; on other directories set `auth.max_failures` below the lockout threshold yourself.
 
@@ -762,7 +796,7 @@ Example for OpenLDAP or another LDAP directory, with StartTLS and the password i
     "bind_dn": "cn=verifyx,ou=services,dc=corp,dc=example",
     "bind_password_env": "VERIFYX_BIND_PASSWORD",
     "base_dn": "dc=corp,dc=example",
-    "allowed_attributes": ["uid", "mail", "cn", "givenName", "sn", "displayName", "memberOf", "objectClass"]
+    "allowed_attributes": ["uid", "mail", "cn", "givenName", "sn", "displayName", "memberOf", "objectClass", "entryUUID"]
   },
   "login_attributes": ["uid", "mail"],
   "user_filter": "(|(objectClass=inetOrgPerson)(objectClass=posixAccount))",
@@ -802,7 +836,7 @@ A connection that fails at the network level is tried up to 3 times. A certifica
 | `ldap.bind_password_file` | path | one of the two | | file of at most 4096 bytes; trailing line breaks are removed; must not be empty | The service account's password. |
 | `ldap.bind_password_env` | string | one of the two | | an environment variable name (`[A-Za-z_][A-Za-z0-9_]*`, at most 128 characters); the value must not be empty | The variable that holds the password. It is removed from the agent's environment once read. |
 | `ldap.base_dn` | string | yes | | a valid, non-empty DN | Every search, and every user lookup, stays under it and in its naming context. |
-| `ldap.allowed_attributes` | array of strings | no | `objectGUID`, `sAMAccountName`, `userPrincipalName`, `mail`, `givenName`, `sn`, `displayName`, `memberOf`, `userAccountControl`, `distinguishedName`, `cn`, `objectClass`, `objectCategory`, `whenChanged`, `uSNChanged`, `member`, `primaryGroupID` | attribute names (a letter, then letters, digits or `-`, at most 128) | The only attributes a search may filter on or return, and the only user attributes a sign-in returns. Names are matched without regard to case. |
+| `ldap.allowed_attributes` | array of strings | no | `objectGUID`, `sAMAccountName`, `userPrincipalName`, `mail`, `givenName`, `sn`, `displayName`, `memberOf`, `userAccountControl`, `distinguishedName`, `cn`, `objectClass`, `objectCategory`, `whenChanged`, `uSNChanged`, `member`, `primaryGroupID` | attribute names (a letter, then letters, digits or `-`, at most 128) | The only attributes a search may filter on or return, and the only user attributes a sign-in returns. Names are matched without regard to case. A [never-returned](#never-returned) name is dropped from the list, with a warning, rather than refused. |
 | `ldap.trust_account_state_codes` | boolean | no | `true` | | Active Directory only: report `password_verified: true` for the account-state codes that AD returns only after checking the password (see [Sign-in result codes](#sign-in-result-codes)). |
 
 #### Sign-in
@@ -848,10 +882,33 @@ The failure count is kept in memory, per agent, for up to 10,000 users at a time
 - `ldap.ca_file` cannot be read or holds no PEM certificate;
 - `ldap.bind_dn` or `ldap.base_dn` is missing or not a valid DN;
 - an attribute name is invalid, or `login_attributes`, `default_attributes` or `group_name_attribute` names an attribute that is not on `ldap.allowed_attributes`;
+- `login_attributes`, `default_attributes`, `group_name_attribute` or `user_filter` names a [never-returned](#never-returned) attribute (in any case, with or without an option such as `;binary`);
 - `user_filter` is not a valid LDAP filter or is longer than 1024 characters;
 - a number or duration is outside the range in the tables above.
 
 There is no setting to skip certificate verification or to allow TLS below 1.2.
+
+#### Never returned
+
+These attributes hold passwords, password hashes or history, or other secrets. The bridge never returns them and never lets a filter name them, whatever `ldap.allowed_attributes` says. Names are matched without regard to case, and on the base name: `UNICODEPWD`, `unicodePwd;binary` and `msLAPS-Password;range=0-1499` all match.
+
+| Group | Attributes |
+| --- | --- |
+| Active Directory password data | `dBCSPwd`, `lmPwdHistory`, `msSFU30Password`, `ntPwdHistory`, `supplementalCredentials`, `unicodePwd`, `unixUserPassword`, `userPassword` |
+| Account and trust secrets | `currentValue`, `initialAuthIncoming`, `initialAuthOutgoing`, `msDS-ManagedPassword`, `priorValue`, `trustAuthIncoming`, `trustAuthOutgoing` |
+| LAPS | `ms-Mcs-AdmPwd`, `msLAPS-EncryptedDSRMPassword`, `msLAPS-EncryptedDSRMPasswordHistory`, `msLAPS-EncryptedPassword`, `msLAPS-EncryptedPasswordHistory`, `msLAPS-Password` |
+| BitLocker and TPM | `msFVE-KeyPackage`, `msFVE-RecoveryPassword`, `msTPM-OwnerInformation` |
+| Credential roaming | `msPKIAccountCredentials`, `msPKIDPAPIMasterKeys` |
+| Other directories | `authPassword`, `ipaNTHash`, `krbMKey`, `krbPrincipalKey`, `passwordHistory`, `pwdHistory`, `sambaLMPassword`, `sambaNTPassword`, `sambaPasswordHistory`, `userPKCS12` |
+
+| Where the name appears | What happens |
+| --- | --- |
+| `ldap.allowed_attributes` | Dropped when the config loads; the agent still starts. It logs one warning (`bridge_config_secret_attribute_dropped`, with the count and the names), `doctor` warns on `bridge_config` and names them, `status` shows a count (`bridge.secret_attributes_dropped`), `config show` lists them under `dropped attributes`, and the console shows the list without them. Remove them from the file. |
+| `login_attributes`, `default_attributes`, `group_name_attribute`, `user_filter` | The config is refused. |
+| `attributes` or `filter` of `POST /v1/search`, `attributes` or `login_attributes` of `POST /v1/verify-credentials`, `directory test` and `directory lookup` | Refused like any name off the allow-list: `400 invalid_request`. |
+| A directory answer | Removed before the answer leaves the agent, even if the directory sends it unasked. |
+
+This is a list of known secret-bearing names, not a classifier: an attribute not on it is governed only by your allow-list. Keep the allow-list to the attributes VerifyX needs.
 
 #### Active Directory and other LDAP directories
 
@@ -860,7 +917,7 @@ The bridge treats a directory as Active Directory when its rootDSE lists the Act
 | | Active Directory | Other LDAP directories |
 | --- | --- | --- |
 | Defaults | The default allow-list, login attributes and `user_filter` fit as they are. | Set `ldap.allowed_attributes`, `login_attributes` (for example `uid`, `mail`) and `user_filter`. |
-| User and group id (`object_guid`) | `objectGUID`, as a UUID | `entryUUID` |
+| User and group id (`object_guid`, a lower-case UUID) | `objectGUID` | `objectGUID` when the entry has one, otherwise `entryUUID` |
 | Direct groups | `memberOf` (read in full, past Active Directory's 1500-value limit, up to `nested_group_limit`), groups under the base DN whose `member` holds the user, and the primary group (marked `primary`) | `memberOf` and groups under the base DN whose `member` holds the user |
 | Nested groups (`groups: nested`) | All groups that contain the user through nesting (`groups_mechanism: in_chain`), under the base DN | Not supported: direct groups are returned with `groups_mechanism: direct_fallback` and `groups_fallback: direct` |
 | Lockout policy | Read at start, then again by the first sign-in check once 5 minutes have passed: the user's fine-grained password policy when the service account can read it, otherwise the domain's `lockoutThreshold` and `lockoutDuration`. `auth.max_failures` is capped below it. | Not read. Set `auth.max_failures` below your directory's lockout threshold. |
@@ -870,17 +927,18 @@ A group outside the base DN (for example in another domain) is returned with its
 
 ### Bridge endpoints
 
-The bridge is a small HTTP server on the host's loopback address (`listen` in the bridge config, default `127.0.0.1:7391`). Nothing outside the host can open it: the only caller is your VerifyX tenant, whose requests arrive through the connector's outbound connection. The bridge turns each request into LDAP operations against your directory and answers in JSON. It has three routes; anything else is `404 not_found`.
+The bridge is a small HTTP server on the host's loopback address (`listen` in the bridge config, default `127.0.0.1:7391`). Nothing outside the host can open it: the only caller is your VerifyX tenant, whose requests arrive through the connector's outbound connection. The bridge turns each request into LDAP operations against your directory and answers in JSON. It has four routes; anything else is `404 not_found`.
 
 | Method and path | What VerifyX uses it for | LDAP operations it performs |
 | --- | --- | --- |
 | `GET /v1/health` | The connection test and the health shown in the console | A bind as the service account |
 | `POST /v1/search` | Looking up people and groups | A paged search as the service account, under your base DN |
 | `POST /v1/verify-credentials` | Checking a user's password at sign-in | A search for the user as the service account, then a bind as that user on a separate connection, then a read of the user's attributes and groups |
+| `POST /v1/resolve-groups` | Refreshing a known user's groups and account state without a password | A search for the user by `objectGUID` (or `entryUUID`) as the service account under your base DN, then a read of the user's groups; never a bind as the user |
 
 There is no route that writes to the directory, and none that returns a password or a password hash.
 
-**Every request must carry a request token.** `Authorization: Bearer <token>`, on all three routes including health. The token is a JWT signed with your tenant's token-signing key (ES256, type `verifyx-bridge+jwt`), checked against the keys published at `<issuer>/.well-known/jwks.json`. The bridge accepts it only when:
+**Every request must carry a request token.** `Authorization: Bearer <token>`, on all four routes including health. The token is a JWT signed with your tenant's token-signing key (ES256, type `verifyx-bridge+jwt`), checked against the keys published at `<issuer>/.well-known/jwks.json`. The bridge accepts it only when:
 
 - `iss` equals the `issuer` in the bridge config, and `aud` holds `urn:verifyx:connector:<connector_id>` for this connector;
 - it is fresh: a lifetime of at most 120 seconds, with 30 seconds of clock skew allowed;
@@ -938,24 +996,43 @@ A completed check always answers `200`, whatever the outcome:
 
 Errors: `400 invalid_request`, `429 rate_limited` (`auth.rate_per_minute`), `503 busy` (`auth.max_concurrent`), `503 not_configured` (no key or no login attributes).
 
+**`POST /v1/resolve-groups`** returns the groups and account state of a user VerifyX already knows, by the `object_guid` that `verify-credentials` returned, without a password:
+
+```json
+{ "object_guid": "0f8fad5b-d9cb-469f-a165-70867728950e", "groups": "direct" }
+```
+
+- `object_guid` is the UUID that `/v1/verify-credentials` returned (either case is accepted); on other LDAP directories the bridge matches it against `objectGUID` or `entryUUID`. Any other form (braces, no hyphens) is `400 invalid_request`. `groups` is `direct` (the default) or `nested`; `none` is refused.
+- The agent searches for the user under your base DN with `user_filter`, as the service account, and reads the groups exactly as `verify-credentials` does. It never binds as the user.
+
+A completed lookup always answers `200`:
+
+```json
+{ "result": "ok", "account_enabled": true, "account_state_known": true, "groups": [ { "dn": "...", "object_guid": "...", "name": "Staff" } ], "groups_mechanism": "member_of", "directory": { "kind": "active_directory" } }
+```
+
+`result` is `ok`, `not_found`, `out_of_scope` (the id exists in your directory, but outside the base DN or not matching `user_filter`), `ambiguous`, `directory_unavailable` or `throttled` (reserved; this version does not return it). `account_enabled`, `account_state_known` and `groups` come only with `ok`. On Active Directory `account_enabled` is `false` for a disabled account (`userAccountControl`) or one whose `accountExpires` has passed; a locked-out account still counts as enabled. On other directories `account_state_known` is `false`. Lookups share the `auth.rate_per_minute` and `auth.max_concurrent` limits with password checks.
+
+Errors: `400 invalid_request`, `429 rate_limited`, `503 busy`, `503 not_configured`.
+
 Every error has the form `{"error": "<code>", "request_id": "..."}`. The reason behind a `400` or a `401` is written to the agent's log under the same `request_id`, not returned to the caller. These endpoints are separate from the agent's own [health endpoints](#health-endpoints) and [local admin console](#local-admin-console), which are for you on the host.
 
 #### Bridge error codes
 
 | HTTP | `error` | Route | Meaning | What to do |
 | --- | --- | --- | --- | --- |
-| 400 | `invalid_request` | search, verify | Bad JSON or a value outside the rules: an attribute not on the allow-list, a base DN out of scope or in another naming context, a filter too long or complex, a bad cursor, an unknown key id, a password that does not decrypt. | The reason is in the agent log (`events --event bridge`). |
+| 400 | `invalid_request` | search, verify, resolve | Bad JSON or a value outside the rules: an attribute not on the allow-list, a base DN out of scope or in another naming context, a filter too long or complex, a bad cursor, an unknown key id, a password that does not decrypt. | The reason is in the agent log (`events --event bridge`). |
 | 401 | `unauthorized` | all | The request token is missing or fails a check (issuer, audience, lifetime, replay, method, path, body hash, signature, or keys unavailable). | Check `status` for `jwks_unavailable` or `clock_skew`; the denial reason is counted in the `/status` snapshot's `bridge.requests.denied_by_reason`. |
 | 404 | `not_found` | other | Unknown method or path. | |
 | 409 | `cursor_busy` | search | Another request is reading the same paged search. | Retry after the first finishes. |
 | 410 | `cursor_expired` | search | The paged search was closed (idle for 60 s, finished, or the agent restarted). | Start the search again. |
 | 422 | `result_too_large` | search | The page would exceed 4 MiB. | Ask for a smaller page or fewer attributes. |
-| 429 | `rate_limited` | verify | More than `auth.rate_per_minute`. | Raise the limit if the load is expected. |
+| 429 | `rate_limited` | verify, resolve | More than `auth.rate_per_minute`. | Raise the limit if the load is expected. |
 | 502 | `directory_unavailable` | search | The directory could not be reached or answered with an error. | Run `doctor --bridge-config ...`. |
 | 503 | `too_many_cursors` | search | 32 paged searches are already open. | Retry later. |
-| 503 | `busy` | verify | `auth.max_concurrent` checks are already in progress. | Raise the limit if the load is expected. |
+| 503 | `busy` | verify, resolve | `auth.max_concurrent` checks are already in progress. | Raise the limit if the load is expected. |
 | 503 | `not_configured` | verify | No password-encryption key, or no login attribute is on the allow-list. | Check `bridge key show` and `login_attributes`. |
-| 500 | `internal_error` | search, verify | An unexpected failure. | Collect a support bundle. |
+| 500 | `internal_error` | search, verify, resolve | An unexpected failure. | Collect a support bundle. |
 
 ### Sign-in result codes
 
@@ -972,7 +1049,7 @@ The `result` of a completed check, as returned to VerifyX and printed by `direct
 | `password_expired` | AD: `true`*; LDAP: `true` with a password-policy control | The password has expired (AD `532`). | That the password must be changed, when verified. |
 | `must_change_password` | AD: `true`*; LDAP: `true` with a password-policy control | The password must be changed at next sign-in (AD `773`). | That the password must be changed, when verified. |
 | `account_expired` | AD: `true`* | The account has expired (AD `701`). | The account state when verified, else a general failure. |
-| `logon_not_permitted` | AD: `true`* | Outside allowed logon hours or workstations (AD `530`, `531`); on other directories LDAP result 50, 53 or 19. | The account state when verified, else a general failure. |
+| `logon_not_permitted` | AD `530`, `531`: `true`*; otherwise `false` | Outside allowed logon hours or workstations (AD `530`, `531`); on other directories LDAP result 50, 53 or 19. On AD also, with `password_verified: false` and without counting toward the failure budget: a member of Protected Users (AD `52f`), a user in too many groups for a logon token (AD `568`), an account without the network logon right (AD `569`), and a smart-card-only account (`userAccountControl` has "Smart card is required for interactive logon"; the bridge reads it with the service account and does not bind as the user). `directory verify` prints the cause; the answer to VerifyX does not carry it. | The account state when verified, else a general failure. |
 | `directory_unavailable` | `false` | The directory could not be reached or gave an unexpected answer. | A temporary error. |
 | `throttled` | `false` | The user used up the failure budget within `auth.failure_window`; the bridge did not contact the directory. `retry_after_seconds` says when the pause ends. A right password is refused too until then. | Asked to try again later. |
 
@@ -1019,7 +1096,7 @@ See [Health endpoints](#health-endpoints). In short: `/healthz` and `status --li
 | `control_plane` | `last_heartbeat_attempt_at`, `last_heartbeat_success_at`, `last_http_status`, `consecutive_failures`, `last_error_kind` (for example `timeout`, `dns`, `tls`, `connect_failed`, `proxy_failed`, `http_status`), `health_report` (`stored`, `rejected`, `absent` or `unknown`), `clock_skew_seconds` |
 | `routes` | `count`, `count_by_kind` (`agent`, `first_party`), `last_sync_attempt_at`, `last_sync_success_at`, `last_sync_error_kind`, `fail_closed`, `fail_closed_reason` |
 | `tunnel` | `state` (`starting`, `running`, `backing_off`, `stopped`), `restart_count`, `last_exit_reason`, `transport_version`, `metrics_address`, `ready`, `connections`, `last_metrics_read_at`, `last_metrics_error_kind` |
-| `bridge` | `enabled`, `listen`, `ldap_tls_mode`, `ldap_server_name`, `ldap_reachable`, `ldap_checked_at`, `open_cursors`, `jwks` (`last_fetch_at`, `last_fetch_ok`, `last_success_at`, `key_count`), `requests` (`authorized`, `denied`, `denied_by_reason`), `authentications` (`total`, `by_result`), `hpke_key` (`kid`, `created_at`, `previous_kid`, `previous_not_after`), `lockout` (`policy`: `domain`, `unreadable`, `not_active_directory` or `unknown`; `directory_threshold`, `directory_lockout_duration_seconds`, `configured_max_failures`, `effective_max_failures`, `effective_cooldown_seconds`, `reduced`, `read_at`) |
+| `bridge` | `enabled`, `listen`, `ldap_tls_mode`, `ldap_server_name`, `ldap_reachable`, `ldap_checked_at`, `open_cursors`, `secret_attributes_dropped` (never-returned names dropped from `ldap.allowed_attributes`; a count), `jwks` (`last_fetch_at`, `last_fetch_ok`, `last_success_at`, `key_count`), `requests` (`authorized`, `denied`, `denied_by_reason`), `authentications` (`total`, `by_result`), `hpke_key` (`kid`, `created_at`, `previous_kid`, `previous_not_after`), `lockout` (`policy`: `domain`, `unreadable`, `not_active_directory` or `unknown`; `directory_threshold`, `directory_lockout_duration_seconds`, `configured_max_failures`, `effective_max_failures`, `effective_cooldown_seconds`, `reduced`, `read_at`) |
 
 ### What the heartbeat reports to VerifyX
 
@@ -1049,8 +1126,8 @@ In the order they run. A check marked "skipped" did not run because one it depen
 | `control_plane_https` | An unauthenticated HTTPS request to the control plane (15 s); any HTTP status proves reachability and TLS. | Fails on a network, DNS, TLS or proxy error; warns when the answer came without TLS. |
 | `clock_skew` | This host's clock against the control plane's `Date` header, plus the skew the running agent measured. | Warns above 30 s; fails above 120 s. |
 | `proxy:control_plane` | Which proxy the agent would use for the control plane. | Warns when a proxy variable is not a valid URL. |
-| `file_access:<state file>`, `file_access:bridge-hpke.key`, `file_access:status.token`, `file_access:console.token` | Who can read or change each file that exists (metadata only; nothing is opened). | Warns when anyone but the owner can, with the `chmod` or `icacls` command that fixes it. |
-| `bridge_config` | The bridge config loads and names the enrolled connector. | Fails on any [rejecting rule](#rules-that-reject-a-config) or a different `connector_id`. |
+| `file_access:<state file>`, `file_access:bridge-hpke.key`, `file_access:bridge-account-ref.key`, `file_access:status.token`, `file_access:console.token` | Who can read or change each file that exists (metadata only; nothing is opened). | Warns when anyone but the owner can, with the `chmod` or `icacls` command that fixes it. |
+| `bridge_config` | The bridge config loads and names the enrolled connector. | Fails on any [rejecting rule](#rules-that-reject-a-config) or a different `connector_id`. Warns, naming them, when `ldap.allowed_attributes` lists [never-returned](#never-returned) attributes (they are dropped). |
 | `file_access:bind_password_file` | Who can read the bind password file. | Warns when it is not owner-only. |
 | `bridge_hpke_key` | The password-encryption key loads. | Warns when there is none yet; fails when it cannot be read or is not owner-only. |
 | `proxy:jwks` | Which proxy the agent would use for the issuer. | As `proxy:control_plane`. |
@@ -1063,10 +1140,60 @@ In the order they run. A check marked "skipped" did not run because one it depen
 
 The `ldap_*` checks after `ldap_tls`, and `ldap_bind` in particular, need the bind password; the support bundle skips them.
 
+## Diagnostics
+
+When something does not work, run `verifyx-agentd diag` on the agent host first. It is one command that tests every hop the agent depends on, explains the most likely cause in plain words, and writes one archive (`verifyx-agentd-diag-<UTC time>.zip`) to attach to a support request.
+
+```sh
+# Linux (as the account that runs the agent, so it can read the state folder)
+sudo -u verifyx-agentd /opt/verifyx-agentd/verifyx-agentd diag --state /var/lib/verifyx-agentd/state.json --bridge-config /etc/verifyx-agentd/bridge.json
+
+# Windows (PowerShell as an administrator; the Scheduled Task runs as SYSTEM)
+& "C:\Program Files\verifyx-agentd\verifyx-agentd.exe" diag --state "C:\ProgramData\verifyx-agentd\state.json"
+
+# Container: run it inside the running container, so it sees the same network and state
+docker exec verifyx-agentd /usr/local/bin/verifyx-agentd diag --output /state/diag.zip
+docker cp verifyx-agentd:/state/diag.zip .
+```
+
+Use the same `--state` (and `--bridge-config`) as `run`. A run takes about 30 to 60 seconds; `--quick` skips the path test.
+
+### What it tests and collects
+
+| Step or file | What it holds |
+| --- | --- |
+| Checklist (`summary.txt`, `summary.json`) | Every step with ok, warn, fail or skipped, its duration and finding, the next step for anything not ok, and the single most likely cause naming the failing hop (the running agent's own reason when it has one). |
+| `system.json` | Operating system and version, kernel or build, architecture, CPUs, memory, uptime, time zone, whether the command runs elevated, the account name, container detection, Go and agent versions, the path and SHA-256 of the agent and transport binaries, and free disk space for the state folder. |
+| `time.json` | This host's clock against the control plane's, and the limits (warn above 30 s, fail above 120 s, the longest a bridge token lives). |
+| `network.json` | **This host's network interfaces and addresses** (with private or public class), MTU, default route (Linux), DNS servers (Linux; on Windows run `ipconfig /all`), and which proxy variables are set, with the proxy as `scheme://host:port` and never its user name or password. |
+| `reachability.verbose.json` | For the connector network endpoints, the control plane, the issuer and the directory server: DNS answers, every connection attempt, the TLS version, cipher suite and certificate (subject, issuer, expiry, whether it verifies with this host's trust store), the HTTP status and time to first byte, the JWKS key count, and the path test (repeated connects with min/avg/max and failures). **It names host names and addresses, including the connector network's.** |
+| `doctor.json` | The `doctor` checks, including the service account bind, base DN read and lockout policy when a bridge config is given. |
+| `agent/` | With a running agent: the route list, the health report as the heartbeat builds it, and a live capture (one snapshot a second for `--duration`) that shows intermittent drops. |
+| `status.json`, `events.jsonl`, `environment.txt`, `bridge-config.redacted.json`, `version.txt`, `debug/` | The [support bundle](#support-bundle)'s files. |
+| `service.json` | On Linux, whether a `verifyx-agentd` systemd unit is installed and its state (from one fixed `systemctl show` call). Not collected on Windows. |
+| `manifest.json` | Every file with its size and SHA-256, the flags used, the start and end time, and what the archive never holds. |
+
+A TLS certificate that this host does not trust, or one whose chain ends at a CA that is not a well-known public CA, is reported as **TLS inspection**: a proxy or firewall replaces the certificate. The agent refuses such connections; exempt the control plane, the issuer and the connector network from inspection.
+
+`diag` sends no ICMP and measures no packet loss. If the path test shows failures or slow connections, run a traceroute separately; the summary prints the command (`tracert -d <host>` on Windows, `traceroute -T -p 443 <host>` as root or `tracepath <host>` on Linux).
+
+### What it never collects
+
+The archive never holds the transport or agent credential, the bind password (it is read in memory for the bind test only, as `doctor` does), the bind DN or base DN (shown as set), the bridge's private key, the status or console token or a one-time code, proxy user names or passwords, user passwords, or directory user data (no user DNs, login names or attribute values).
+
+It does hold host names and addresses of this host, the directory server and the network path, because support needs them. The archive is created owner-only. Share it only with VerifyX support.
+
+### Reading the summary
+
+Read the `most likely cause` line first: it names the hop (connector network, control plane, this host's clock, signing keys, directory server or service account) and the next step. Then look at the first `FAIL` line; a step that depends on a failed one is skipped. `WARN` lines do not fail the run.
+
 ## Troubleshooting
+
+Start with `verifyx-agentd diag` (see [Diagnostics](#diagnostics)): its `most likely cause` line usually names the row below that applies.
 
 | Symptom | Check | Fix |
 | --- | --- | --- |
+| Anything | `verifyx-agentd diag --state <path> --bridge-config <path>` | Follow the `most likely cause` and `next step` lines; attach the archive to a support request. |
 | `enroll` says the code was not accepted | The code in the console | Codes work once and expire. Reveal a new code (an owner opens a re-enrollment window for an enrolled connector first). |
 | `enroll` says the control plane URL must use https | `--control-plane` | Use the `https://` URL. |
 | `enroll` or `doctor` cannot reach the control plane | `doctor`: `control_plane_https`, `proxy:control_plane` | Allow outbound HTTPS 443, set `HTTPS_PROXY`/`NO_PROXY` if you need a proxy, and do not let the proxy inspect TLS. |
@@ -1089,6 +1216,7 @@ The `ldap_*` checks after `ldap_tls`, and `ldap_bind` in particular, need the bi
 | Sign-ins answer `503 busy` or `429 rate_limited` | `auth.max_concurrent`, `auth.rate_per_minute` | Raise them if the load is expected. |
 | Sign-ins answer `503 not_configured` | `bridge key show`; `config show` (`login_attributes`) | Start the agent with the bridge so it creates a key; make sure at least one login attribute is on `ldap.allowed_attributes`. |
 | A user always gets `not_found` or `ambiguous` | `directory lookup --attribute <attr> --value <login>` | Check `ldap.base_dn`, `user_filter` and `login_attributes`; make the sign-in attribute unique. |
+| A user with the right password gets `logon_not_permitted` | `directory verify --login <login>` on the agent host prints a `cause:` line | A Protected Users member (AD `52f`) or a smart-card-only account cannot sign in with a password through the bridge; sign in another way or take the account out of that group or setting. `568`: reduce the user's group memberships. `569`: grant the account network logon on the domain controllers. Hours and workstation limits (`530`, `531`) are set on the account. |
 | `doctor` shows a proxy you did not expect, or `WARN` on `proxy:*` | `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY` in the agent's environment (the service's, not your shell's) | Fix or unset them; add the control plane or issuer to `NO_PROXY` to bypass the proxy. |
 | `doctor` warns on `file_access:*` | The hint on that line | Run the `chmod` or `icacls` command it prints. For the state file or the key, also re-enroll or rotate the key. |
 | `run` or `bridge key` refuses `bridge-hpke.key` | `doctor`: `file_access:bridge-hpke.key`, `bridge_hpke_key` | Restrict the file, then `bridge key rotate`. |
@@ -1244,6 +1372,8 @@ sha256sum --check --ignore-missing SHA256SUMS
 ```
 
 On Windows, compare `Get-FileHash <file> -Algorithm SHA256` with the matching line in `SHA256SUMS`.
+
+The Windows executables are not Authenticode-signed yet, so Windows may show a SmartScreen or "unknown publisher" warning. Their integrity rests on the signed `SHA256SUMS` above: check the signature and the hash first, then run `Unblock-File` on the extracted `.exe` files.
 
 The image also carries an SPDX SBOM attestation and a build-provenance attestation, and the archives a build-provenance attestation, which `gh attestation verify <file> --repo Tanver-Hasan/verifyx-agentd` checks.
 

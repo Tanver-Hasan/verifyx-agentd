@@ -111,6 +111,7 @@ type Settings struct {
 	Transport        string
 	StatusListen     string
 	TunnelMetrics    string
+	RouteProxyListen string
 	// ControlPlaneURL is the enrolled control plane (no credentials); the
 	// connection screen shows which proxy, if any, reaches it.
 	ControlPlaneURL string

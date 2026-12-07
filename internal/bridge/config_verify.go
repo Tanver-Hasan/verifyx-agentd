@@ -65,6 +65,29 @@ func (c *Config) validateVerify() error {
 		}
 		return "", false
 	}
+	// A never-returned name is refused in these settings rather than
+	// dropped: a sign-in would return it (default_attributes,
+	// group_name_attribute) or match a typed value against it
+	// (login_attributes, user_filter), which probes the secret.
+	secret := func(setting, name string) error {
+		if canonical, ok := neverReturnedName(name); ok {
+			return fmt.Errorf("%s: %q is a secret-bearing attribute the bridge never returns or filters on", setting, canonical)
+		}
+		return nil
+	}
+	for _, a := range c.LoginAttributes {
+		if err := secret("login_attributes", a); err != nil {
+			return err
+		}
+	}
+	for _, a := range c.DefaultAttributes {
+		if err := secret("default_attributes", a); err != nil {
+			return err
+		}
+	}
+	if err := secret("group_name_attribute", c.GroupNameAttribute); err != nil {
+		return err
+	}
 	if c.LoginAttributes == nil {
 		for _, a := range defaultLoginAttributes {
 			if n, ok := canonical(a); ok {
@@ -94,8 +117,12 @@ func (c *Config) validateVerify() error {
 	if len(c.UserFilter) > maxUserFilterLength {
 		return errors.New("user_filter is too long")
 	}
-	if _, err := ldap.CompileFilter(c.UserFilter); err != nil {
+	packet, err := ldap.CompileFilter(c.UserFilter)
+	if err != nil {
 		return errors.New("user_filter is not a valid LDAP filter")
+	}
+	if name, ok := neverReturnedInFilter(packet); ok {
+		return fmt.Errorf("user_filter: %q is a secret-bearing attribute the bridge never returns or filters on", name)
 	}
 	if c.DefaultAttributes == nil {
 		for _, a := range defaultVerifyAttributes {

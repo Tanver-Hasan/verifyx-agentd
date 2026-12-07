@@ -25,6 +25,10 @@
 // has kept some, the separate debug section debug/transport-output.log: the
 // connector transport's raw output (credential masked), which is the
 // transport's own words rather than the agent's allow-listed fields.
+//
+// Collect and WriteZip are shared with the diagnostics archive (package
+// diag), which passes the doctor reports it already ran (Options.Reports;
+// doctor's reports never carry a secret) instead of running doctor again.
 package bundle
 
 import (
@@ -75,6 +79,10 @@ type Options struct {
 	// (the agent's own registry, for a bundle built by the console)
 	// instead of asking the status listener.
 	Source Source
+	// Reports, when not nil, are the doctor checks for doctor.json, already
+	// run by the caller (diag), instead of running doctor here. They must not
+	// hold a secret; doctor's reports never do.
+	Reports []doctor.Report
 	// Now overrides the clock (tests).
 	Now func() time.Time
 }
@@ -130,23 +138,45 @@ var Contents = []File{
 	{"debug/transport-output.log", "The connector transport's raw output, credential masked.", "only when the agent runs at the debug log level"},
 }
 
+// Entry is one file of the bundle: its path inside the zip and content.
+type Entry struct {
+	Name    string
+	Content []byte
+}
+
 // Write writes the bundle zip to w.
 func Write(ctx context.Context, w io.Writer, opts Options) error {
 	now := time.Now
 	if opts.Now != nil {
 		now = opts.Now
 	}
-	stamp := now().UTC()
-	zw := zip.NewWriter(w)
-	add := func(name string, content []byte) error {
-		fw, err := zw.CreateHeader(&zip.FileHeader{Name: name, Method: zip.Deflate, Modified: stamp})
-		if err != nil {
-			return err
-		}
-		_, err = fw.Write(content)
-		return err
-	}
+	return WriteZip(w, Collect(ctx, opts), now().UTC())
+}
 
+// WriteZip writes entries, in order, as a zip to w (Deflate, every file
+// stamped modified at stamp). The diagnostics archive uses it too.
+func WriteZip(w io.Writer, entries []Entry, stamp time.Time) error {
+	zw := zip.NewWriter(w)
+	for _, e := range entries {
+		fw, err := zw.CreateHeader(&zip.FileHeader{Name: e.Name, Method: zip.Deflate, Modified: stamp})
+		if err != nil {
+			return fmt.Errorf("bundle: %s: %w", e.Name, err)
+		}
+		if _, err := fw.Write(e.Content); err != nil {
+			return fmt.Errorf("bundle: %s: %w", e.Name, err)
+		}
+	}
+	return zw.Close()
+}
+
+// Collect builds the bundle's files (see Contents) without writing them.
+// Each is built from named fields; nothing is copied and then stripped.
+func Collect(ctx context.Context, opts Options) []Entry {
+	now := time.Now
+	if opts.Now != nil {
+		now = opts.Now
+	}
+	stamp := now().UTC()
 	pub, stateErr := loadPublic(opts.StatePath)
 
 	files := []struct {
@@ -178,19 +208,16 @@ func Write(ctx context.Context, w io.Writer, opts Options) error {
 			build func() []byte
 		}{"bridge-config.redacted.json", func() []byte { return redactedBridgeConfig(opts.BridgeConfig) }})
 	}
+	out := make([]Entry, 0, len(files)+1)
 	for _, f := range files {
-		if err := add(f.name, f.build()); err != nil {
-			return fmt.Errorf("bundle: %s: %w", f.name, err)
-		}
+		out = append(out, Entry{Name: f.name, Content: f.build()})
 	}
 	// The separate debug section, only when there is something in it.
 	if lines := transportDebug(ctx, opts); len(lines) > 0 {
 		content := DebugSectionHeader + strings.Join(lines, "\n") + "\n"
-		if err := add("debug/transport-output.log", []byte(content)); err != nil {
-			return fmt.Errorf("bundle: debug section: %w", err)
-		}
+		out = append(out, Entry{Name: "debug/transport-output.log", Content: []byte(content)})
 	}
-	return zw.Close()
+	return out
 }
 
 func loadPublic(path string) (*config.Public, error) {
@@ -292,6 +319,9 @@ func encodeEvents(events []status.Event) []byte {
 }
 
 func doctorJSON(ctx context.Context, opts Options, pub *config.Public) []byte {
+	if opts.Reports != nil {
+		return reportsJSON(opts.Reports)
+	}
 	d := opts.Doctor
 	d.Transport, d.TransportSource = opts.Transport, opts.TransportSource
 	d.BridgeConfig = opts.BridgeConfig
@@ -304,7 +334,10 @@ func doctorJSON(ctx context.Context, opts Options, pub *config.Public) []byte {
 		d.ControlPlane = pub.ControlPlane
 		d.ConnectorID = pub.ConnectorID
 	}
-	reports := doctor.Run(ctx, d)
+	return reportsJSON(doctor.Run(ctx, d))
+}
+
+func reportsJSON(reports []doctor.Report) []byte {
 	ok := true
 	for _, r := range reports {
 		if r.Failed() {

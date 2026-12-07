@@ -40,6 +40,7 @@ type verifyResponseBody struct {
 	GroupsFallback    string              `json:"groups_fallback,omitempty"`
 	GroupsMechanism   string              `json:"groups_mechanism,omitempty"`
 	RetryAfterSeconds int                 `json:"retry_after_seconds,omitempty"`
+	AccountRef        string              `json:"account_ref,omitempty"`
 	Directory         verifyDirectoryBody `json:"directory"`
 }
 
@@ -57,6 +58,9 @@ type verifyDirectoryBody struct {
 // CLI's --json output).
 func VerifyResponseJSON(r *VerifyResult) ([]byte, error) {
 	out := verifyResponseBody{Result: r.Result, PasswordVerified: r.PasswordVerified, RetryAfterSeconds: r.RetryAfterSeconds, Directory: verifyDirectoryBody{Kind: r.DirectoryKind}}
+	if accountRefResults[r.Result] {
+		out.AccountRef = r.AccountRef
+	}
 	if r.Result == ResultOK && r.User != nil {
 		out.User = &verifyUserBody{DN: r.User.DN, ObjectGUID: r.User.ObjectGUID, Attributes: r.User.Attributes}
 		if r.GroupsRequested {

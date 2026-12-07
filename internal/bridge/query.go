@@ -185,6 +185,10 @@ type EffectiveConfig struct {
 		BindPasswordSource string // "file" or "environment variable <NAME>"
 		BaseDN             string
 		AllowedAttributes  []string
+		// DroppedSecretAttributes are never-returned names that
+		// ldap.allowed_attributes listed and the bridge dropped; they are
+		// not in AllowedAttributes.
+		DroppedSecretAttributes []string
 	}
 }
 
@@ -217,6 +221,7 @@ func (c *Config) Effective() EffectiveConfig {
 	}
 	e.LDAP.BaseDN = c.LDAP.BaseDN
 	e.LDAP.AllowedAttributes = append([]string(nil), c.LDAP.AllowedAttributes...)
+	e.LDAP.DroppedSecretAttributes = c.DroppedSecretAttributes()
 	return e
 }
 

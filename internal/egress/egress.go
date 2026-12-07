@@ -100,3 +100,21 @@ func ErrorKind(err error) string {
 	}
 	return "network"
 }
+
+// DiagnosticClient returns a client for one diagnostic request ("diag"):
+// the same proxy rule as Client, certificate verification always on, but a
+// fresh transport without keep-alives, so every request makes its own
+// DNS lookup, connection and TLS handshake that the caller can time.
+// roots nil means the system roots (tests pass their own). It never
+// follows redirects.
+func DiagnosticClient(timeout time.Duration, roots *x509.CertPool) *http.Client {
+	t := newTransport()
+	t.DisableKeepAlives = true
+	t.ForceAttemptHTTP2 = false
+	t.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: roots}
+	return &http.Client{
+		Transport:     t,
+		Timeout:       timeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+}

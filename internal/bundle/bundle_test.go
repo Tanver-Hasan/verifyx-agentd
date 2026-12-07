@@ -13,8 +13,10 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/bridge"
+	"github.com/Tanver-Hasan/verifyx-agentd/internal/bridge/accountref"
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/bridge/credkey"
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/bridge/ldaptest"
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/config"
@@ -39,8 +41,12 @@ const (
 // bridge-hpke.key; the bundle must never read that file.
 var fakeHPKEKey = base64.RawURLEncoding.EncodeToString([]byte("FAKE-HPKE-PRIVATE-KEY-0000000000"))
 
+// fakeAccountRefKey is a recognisable key in the state directory's
+// bridge-account-ref.key; the bundle must never read that file either.
+var fakeAccountRefKey = base64.RawURLEncoding.EncodeToString([]byte("FAKE-ACCOUNT-REF-KEY-00000000000"))
+
 var allSecrets = []string{fakeTunnelToken, fakeAgentToken, fakeBindPWFile, fakeBindPWEnv, fakeBindDN, fakeBaseDN,
-	"FAKE-BIND-DN-SECRET", "FAKE-BASE-DN-SECRET", fakeProxyCred, fakeLogSecret, fakeHPKEKey}
+	"FAKE-BIND-DN-SECRET", "FAKE-BASE-DN-SECRET", fakeProxyCred, fakeLogSecret, fakeHPKEKey, fakeAccountRefKey}
 
 type fixture struct {
 	statePath  string
@@ -60,6 +66,10 @@ func newFixture(t *testing.T, passwordFromEnv bool) fixture {
 	}
 	keyDoc := `{"version":1,"suite":{"kem":32,"kdf":1,"aead":3},"current":{"private_key":"` + fakeHPKEKey + `","created_at":"2026-11-01T00:00:00Z"}}`
 	if err := os.WriteFile(filepath.Join(filepath.Dir(statePath), credkey.FileName), []byte(keyDoc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	refDoc := `{"version":1,"key":"` + fakeAccountRefKey + `","created_at":"2026-11-01T00:00:00Z"}`
+	if err := os.WriteFile(filepath.Join(filepath.Dir(statePath), accountref.FileName), []byte(refDoc), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	pwFile := filepath.Join(dir, "bind.pw")
@@ -186,6 +196,10 @@ func TestBundleWithRunningAgentHasNoSecrets(t *testing.T) {
 				}
 			}
 			assertNoSecrets(t, files, raw, statusToken)
+			// The account reference key is only stat-ed (file_access), never read.
+			if !bytes.Contains(files["doctor.json"], []byte("file_access:"+accountref.FileName)) {
+				t.Fatalf("doctor.json has no file_access report for %s", accountref.FileName)
+			}
 
 			var snap status.Snapshot
 			if err := json.Unmarshal(files["status.json"], &snap); err != nil || snap.Agent.ConnectorID != "conn_abc" || snap.Agent.Version != "9.9.9" {
@@ -446,5 +460,29 @@ func TestContentsDescribesEveryFileWritten(t *testing.T) {
 		if !described[name] {
 			t.Errorf("Write produced %s, which Contents does not describe", name)
 		}
+	}
+}
+
+// Collect with precomputed Reports (diag) uses them for doctor.json instead
+// of running doctor, and Write equals WriteZip over Collect.
+func TestCollectUsesGivenReports(t *testing.T) {
+	reports := []doctor.Report{{Name: "only_this", Status: doctor.StatusOK, OK: true, Detail: "given"}}
+	entries := Collect(context.Background(), Options{Version: "1.0.0", Reports: reports})
+	var doc []byte
+	for _, e := range entries {
+		if e.Name == "doctor.json" {
+			doc = e.Content
+		}
+	}
+	if !bytes.Contains(doc, []byte(`"only_this"`)) || bytes.Contains(doc, []byte("control_plane_https")) {
+		t.Fatalf("doctor.json = %s", doc)
+	}
+	var buf bytes.Buffer
+	if err := WriteZip(&buf, entries, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	zr, err := zip.NewReader(bytes.NewReader(buf.Bytes()), int64(buf.Len()))
+	if err != nil || len(zr.File) != len(entries) {
+		t.Fatalf("%v %d", err, len(zr.File))
 	}
 }

@@ -113,6 +113,7 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request, sess *se
 		{"Started", at(snap.Agent.StartedAt)},
 		{"Connector", snap.Agent.ConnectorID},
 		{"Control plane", snap.Agent.ControlPlaneHost},
+		{"Route enforcement", routeEnforcement(snap.RouteProxy)},
 	}}
 	if len(snap.Agent.StuckLoops) > 0 {
 		v.Facts.State, v.Facts.Word = "bad", "Loop stuck"
@@ -306,6 +307,7 @@ func (s *Server) handleConnectionPage(w http.ResponseWriter, _ *http.Request, se
 	}
 	v.Heartbeat = badge(card{ID: "heartbeat-h", Name: "Heartbeat to the VerifyX control plane", State: hbState, Rows: []row{
 		{"Control plane", snap.Agent.ControlPlaneHost},
+		{"Route enforcement", routeEnforcement(snap.RouteProxy)},
 		{"Last heartbeat sent", when(cp.LastAttemptAt)},
 		{"Last heartbeat accepted", when(cp.LastSuccessAt)},
 		{"Round-trip time of the last heartbeat", rtt},
@@ -392,7 +394,7 @@ var resultMeanings = map[string]string{
 	bridge.ResultPasswordExpired:    "Password expired",
 	bridge.ResultMustChangePassword: "Password must be changed first",
 	bridge.ResultAccountExpired:     "Account expired",
-	bridge.ResultLogonNotPermitted:  "Sign-in not permitted (hours or workstation)",
+	bridge.ResultLogonNotPermitted:  "Sign-in not permitted (hours, workstation or account restriction)",
 	bridge.ResultDirectoryDown:      "The directory could not be reached",
 	bridge.ResultThrottled:          "Paused by the failure limit; the directory was not contacted",
 	"other":                         "Other result codes",
@@ -524,4 +526,21 @@ func (s *Server) handleKeysPage(w http.ResponseWriter, r *http.Request, sess *se
 	p := s.basePage(sess, "Keys", "keys")
 	p.Body = v
 	s.render(w, http.StatusOK, "keys", p)
+}
+
+// routeEnforcement describes the route proxy in one line: whether forwarded
+// requests are checked against the route allow-list, and whether the list
+// in force lets anything through.
+func routeEnforcement(p status.RouteProxy) string {
+	counts := "; " + strconv.FormatUint(p.Requests.Forwarded, 10) + " forwarded, " +
+		strconv.FormatUint(p.Requests.Refused, 10) + " refused since start"
+	switch {
+	case !p.Enabled:
+		return "off: requests reach upstreams without a local allow-list check (run --route-proxy-listen)"
+	case !p.Enforcing:
+		return "configured on " + p.Listen + " but not serving: forwarded requests fail"
+	case !p.Allowing:
+		return "enforcing on " + p.Listen + ", refusing every request (" + orDash(p.RefusingReason) + ")" + counts
+	}
+	return "enforcing on " + p.Listen + "; list confirmed " + when(p.ListConfirmedAt) + counts
 }
