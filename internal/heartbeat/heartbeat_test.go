@@ -378,6 +378,31 @@ func TestBridgeKeysShapeAndBound(t *testing.T) {
 	}
 }
 
+func TestBridgeResponseKeysShapeAndBound(t *testing.T) {
+	cp := newControlPlane(t)
+	s, _ := newSender(cp.srv.URL)
+	na := int64(1_800_086_400)
+	keys := []BridgeResponseKey{
+		{KID: "rk-new", Alg: "ES256", Crv: "P-256", X: "x-new", Y: "y-new", CreatedAt: 1_800_000_000},
+		{KID: "rk-old", Alg: "ES256", Crv: "P-256", X: "x-old", Y: "y-old", CreatedAt: 1_700_000_000, NotAfter: &na},
+		{KID: "rk-extra", Alg: "ES256", Crv: "P-256", X: "x", Y: "y", CreatedAt: 1},
+	}
+	s.send(context.Background(), Payload{BridgeKeys: []BridgeKey{{KID: "kid", KEM: 32, KDF: 1, AEAD: 3, PublicKey: "pub", CreatedAt: 1}}, BridgeResponseKeys: keys})
+	s.send(context.Background(), Payload{})
+	cp.mu.Lock()
+	defer cp.mu.Unlock()
+	want := `{"version":"1.4.0","bridge_keys":[{"kid":"kid","kem":32,"kdf":1,"aead":3,"public_key":"pub","created_at":1,"not_after":null}],` +
+		`"bridge_response_keys":[` +
+		`{"kid":"rk-new","alg":"ES256","crv":"P-256","x":"x-new","y":"y-new","created_at":1800000000,"not_after":null},` +
+		`{"kid":"rk-old","alg":"ES256","crv":"P-256","x":"x-old","y":"y-old","created_at":1700000000,"not_after":1800086400}]}`
+	if string(cp.bodies[0]) != want {
+		t.Fatalf("body = %s", cp.bodies[0])
+	}
+	if strings.Contains(string(cp.bodies[1]), "bridge_response_keys") {
+		t.Fatalf("bridge_response_keys sent without keys: %s", cp.bodies[1])
+	}
+}
+
 func TestRunTicksEveryIteration(t *testing.T) {
 	cp := newControlPlane(t)
 	s := New(cp.srv.URL, "con_1", "agt_test", "1.4.0", 10*time.Millisecond)
@@ -491,5 +516,52 @@ func TestVersionChangeLoggedOnce(t *testing.T) {
 	}
 	if strings.Contains(logs.String(), "agt_test") {
 		t.Fatal("the agent token reached the log")
+	}
+}
+
+// The bridge_response_keys result reaches the hook with the kids sent, for
+// every known value; anything else, an older body, a failed heartbeat and a
+// heartbeat without response keys do not confirm.
+func TestResponseKeysResultHook(t *testing.T) {
+	cp := newControlPlane(t)
+	s, _ := newSender(cp.srv.URL)
+	type call struct {
+		kids   []string
+		result string
+	}
+	var calls []call
+	s.SetResponseKeysHook(func(kids []string, result string) { calls = append(calls, call{kids, result}) })
+	keys := []BridgeResponseKey{{KID: "rk-new"}, {KID: "rk-old"}}
+	for _, c := range []struct{ reply, want string }{
+		{`{"ok":true,"bridge_response_keys":"stored"}`, KeysResultStored},
+		{`{"ok":true,"bridge_response_keys":"unchanged"}`, KeysResultUnchanged},
+		{`{"ok":true,"bridge_response_keys":"rejected"}`, KeysResultRejected},
+		{`{"ok":true,"bridge_response_keys":"absent"}`, KeysResultAbsent},
+		{`{"ok":true,"bridge_response_keys":"cleared"}`, KeysResultCleared},
+		{`{"ok":true,"bridge_response_keys":"STORED"}`, KeysResultUnknown},
+		{`{"ok":true,"bridge_response_keys":true}`, KeysResultUnknown},
+		{`{"ok":true}`, KeysResultUnknown},
+		{``, KeysResultUnknown},
+	} {
+		calls = nil
+		cp.set(http.StatusOK, c.reply, "")
+		s.send(context.Background(), Payload{BridgeResponseKeys: keys})
+		if len(calls) != 1 || calls[0].result != c.want || strings.Join(calls[0].kids, ",") != "rk-new,rk-old" {
+			t.Fatalf("reply %s: calls = %+v", c.reply, calls)
+		}
+	}
+	calls = nil
+	cp.set(http.StatusOK, `{"ok":true,"bridge_response_keys":"stored"}`, "")
+	s.send(context.Background(), Payload{})
+	cp.set(http.StatusInternalServerError, `{"bridge_response_keys":"stored"}`, "")
+	s.send(context.Background(), Payload{BridgeResponseKeys: keys})
+	if len(calls) != 0 {
+		t.Fatalf("hook called without keys or for a failed heartbeat: %+v", calls)
+	}
+	for r, want := range map[string]bool{KeysResultStored: true, KeysResultUnchanged: true, KeysResultRejected: false,
+		KeysResultAbsent: false, KeysResultCleared: false, KeysResultUnknown: false} {
+		if KeysAccepted(r) != want {
+			t.Fatalf("KeysAccepted(%q) = %v", r, !want)
+		}
 	}
 }

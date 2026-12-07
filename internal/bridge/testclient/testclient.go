@@ -13,13 +13,15 @@
 //  4. Sign a verifyx-bridge+jwt (ES256) over method, path and the SHA-256 of
 //     that exact body, with the same jti (package reqauth's claim profile).
 //  5. POST the body with "Authorization: Bearer <token>".
+//  6. Verify the VerifyX-Bridge-Signature response header against the
+//     bridge_response_keys the control plane published (VerifyResponse)
+//     before trusting the status or the body.
 //
 // It is used by the bridge's tests and for local trials; the agent itself
 // never imports it.
 package testclient
 
 import (
-	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/rand"
@@ -27,8 +29,6 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
-	"fmt"
-	"io"
 	"net/http"
 	"time"
 
@@ -37,6 +37,7 @@ import (
 
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/bridge/credkey"
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/bridge/reqauth"
+	"github.com/Tanver-Hasan/verifyx-agentd/internal/bridge/respkey"
 )
 
 // Client calls a bridge as the tenant Worker would.
@@ -50,6 +51,16 @@ type Client struct {
 	SigningKey *ecdsa.PrivateKey
 	KeyID      string
 	HTTP       *http.Client
+	// ResponseKeys are the bridge's published response-signing keys
+	// (heartbeat bridge_response_keys, from the control plane, never from
+	// the tunnel). When set, Post, Get, VerifyCredentials and ResolveGroups
+	// verify every response with VerifyResponse and return an error
+	// wrapping ErrResponseSignature when it does not verify; a response
+	// refused before the request token was verified (401) is unsigned and
+	// fails too. Nil skips verification.
+	ResponseKeys []respkey.PublicKey
+	// Now overrides the clock for the iat check (tests).
+	Now func() time.Time
 }
 
 // Password is the request body's password object.
@@ -167,30 +178,7 @@ func (c *Client) ResolveGroups(ctx context.Context, in ResolveRequest) (int, []b
 // Post signs a request token for POST path over the exact body with jti
 // and sends it, returning the HTTP status and response body.
 func (c *Client) Post(ctx context.Context, path string, body []byte, jti string) (int, []byte, error) {
-	tok, err := c.Token(http.MethodPost, path, body, jti)
-	if err != nil {
-		return 0, nil, err
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.BaseURL+path, bytes.NewReader(body))
-	if err != nil {
-		return 0, nil, err
-	}
-	req.Header.Set("Authorization", "Bearer "+tok)
-	req.Header.Set("Content-Type", "application/json")
-	hc := c.HTTP
-	if hc == nil {
-		hc = &http.Client{Timeout: 30 * time.Second}
-	}
-	resp, err := hc.Do(req)
-	if err != nil {
-		return 0, nil, err
-	}
-	defer resp.Body.Close()
-	b, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-	if err != nil {
-		return 0, nil, fmt.Errorf("read response: %w", err)
-	}
-	return resp.StatusCode, b, nil
+	return c.do(ctx, http.MethodPost, path, body, jti)
 }
 
 // Result is the response body of a completed check (HTTP 200). A Worker

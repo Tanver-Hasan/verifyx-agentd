@@ -6,6 +6,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"errors"
 	"net/http"
 	"strconv"
 	"strings"
@@ -329,7 +330,9 @@ func TestResolveGroupsRejectsBadTokens(t *testing.T) {
 	}
 	bad := *h.client
 	bad.SigningKey = other
-	if status, _, err := bad.ResolveGroups(context.Background(), testclient.ResolveRequest{ObjectGUID: adaUUID}); err != nil || status != http.StatusUnauthorized {
+	// Refused before the token verified: 401 and unsigned, so a client that
+	// verifies responses refuses it too.
+	if status, _, err := bad.ResolveGroups(context.Background(), testclient.ResolveRequest{ObjectGUID: adaUUID}); !errors.Is(err, testclient.ErrResponseSignature) || status != http.StatusUnauthorized {
 		t.Fatalf("foreign key: %d %v", status, err)
 	}
 

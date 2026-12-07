@@ -14,6 +14,17 @@
 <pre>verifyx-agentd bridge key rotate</pre>
 <p class="muted">The running agent publishes the new public key with its next heartbeat (within 30 seconds) and keeps accepting the previous key for the grace period, so sign-ins in flight still work. The key file is <code>{{.KeyFile}}</code>; it never leaves this host.</p>
 </section>
+<section class="card" aria-labelledby="{{.Response.ID}}">
+<div class="card-head"><h2 id="{{.Response.ID}}">{{.Response.Name}}</h2><span class="badge {{stateClass .Response.State}}"><span aria-hidden="true">{{stateSymbol .Response.State}}</span> {{.Response.Word}}</span></div>
+<p class="muted">{{.Response.Note}}</p>
+<table class="kv">
+<caption class="visually-hidden">{{.Response.Name}}</caption>
+<tbody>
+{{range .Response.Rows}}<tr><th scope="row">{{.Key}}</th><td>{{.Value}}</td></tr>
+{{end}}</tbody>
+</table>
+<p class="muted">It rotates together with the password-encryption key (<code>verifyx-agentd bridge key rotate</code>); the previous key stays published for the same grace period and keeps signing until VerifyX confirms the new key in a heartbeat answer. The key file is <code>bridge-response.key</code> beside the state file; it never leaves this host.</p>
+</section>
 <section class="card" aria-labelledby="{{.Signing.ID}}">
 <div class="card-head"><h2 id="{{.Signing.ID}}">{{.Signing.Name}}</h2><span class="badge {{stateClass .Signing.State}}"><span aria-hidden="true">{{stateSymbol .Signing.State}}</span> {{.Signing.Word}}</span></div>
 <p class="muted">{{.Signing.Note}}</p>
@@ -28,5 +39,5 @@
 {{else}}<p class="empty">None yet. The bridge fetches the keys on the first request from VerifyX.</p>
 {{end}}</section>
 </div>
-<p class="cli">Command line: <code>verifyx-agentd bridge key show</code> for the password-encryption key, and <code>verifyx-agentd status --json</code> (<code>bridge.hpke_key</code>, <code>bridge.jwks</code>) for both.</p>
+<p class="cli">Command line: <code>verifyx-agentd bridge key show</code> for the password-encryption and response-signing keys, and <code>verifyx-agentd status --json</code> (<code>bridge.hpke_key</code>, <code>bridge.response_key</code>, <code>bridge.jwks</code>) for all of them.</p>
 {{end}}{{end}}

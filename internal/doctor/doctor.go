@@ -27,6 +27,7 @@ import (
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/bridge/credkey"
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/bridge/ldapconn"
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/bridge/reqauth"
+	"github.com/Tanver-Hasan/verifyx-agentd/internal/bridge/respkey"
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/egress"
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/localfile"
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/statusapi"
@@ -196,7 +197,7 @@ func Run(ctx context.Context, opts Options) []Report {
 		if statePath == "" {
 			statePath = filepath.Join(opts.StateDir, "state.json")
 		}
-		for _, p := range []string{statePath, filepath.Join(opts.StateDir, credkey.FileName), filepath.Join(opts.StateDir, accountref.FileName),
+		for _, p := range []string{statePath, filepath.Join(opts.StateDir, credkey.FileName), filepath.Join(opts.StateDir, accountref.FileName), filepath.Join(opts.StateDir, respkey.FileName),
 			filepath.Join(opts.StateDir, statusapi.TokenFileName), filepath.Join(opts.StateDir, consoleTokenFileName)} {
 			if r, ok := fileAccessReport(filepath.Base(p), p); ok {
 				add(r)

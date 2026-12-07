@@ -90,7 +90,7 @@ func TestSnapshotJSONNamesAreStable(t *testing.T) {
 		"control_plane": {"last_heartbeat_attempt_at", "last_heartbeat_success_at", "last_http_status", "consecutive_failures", "last_error_kind", "health_report", "agent_version", "clock_skew_seconds", "last_round_trip_ms", "round_trips"},
 		"routes":        {"count", "count_by_kind", "last_sync_attempt_at", "last_sync_success_at", "last_sync_error_kind", "fail_closed", "fail_closed_reason"},
 		"tunnel":        {"state", "restart_count", "last_exit_reason", "transport_version", "metrics_address", "ready", "connections", "last_metrics_read_at", "last_metrics_error_kind", "backoff_seconds", "next_start_at"},
-		"bridge":        {"enabled", "listen", "ldap_tls_mode", "ldap_server_name", "ldap_reachable", "ldap_checked_at", "ldap_error_kind", "directory_kind", "naming_contexts", "directory_info_read_at", "open_cursors", "secret_attributes_dropped", "jwks", "requests", "authentications", "hpke_key", "lockout"},
+		"bridge":        {"enabled", "listen", "ldap_tls_mode", "ldap_server_name", "ldap_reachable", "ldap_checked_at", "ldap_error_kind", "directory_kind", "naming_contexts", "directory_info_read_at", "open_cursors", "secret_attributes_dropped", "jwks", "requests", "authentications", "hpke_key", "response_key", "lockout"},
 		"route_proxy":   {"enabled", "listen", "max_age_seconds", "enforcing", "allowing", "refusing_reason", "list_confirmed_at", "requests"},
 	}
 	for section, keys := range want {
@@ -403,6 +403,24 @@ func TestBridgeAuthenticationsAndHPKEKey(t *testing.T) {
 	}
 }
 
+func TestBridgeResponseKey(t *testing.T) {
+	r := New(Config{Version: "1"})
+	if k := r.Snapshot().Bridge.ResponseKey; k.KID != "" || k.CreatedAt != nil {
+		t.Fatalf("response key before any = %+v", k)
+	}
+	created := time.Date(2026, 12, 7, 0, 0, 0, 0, time.UTC)
+	na := created.Add(24 * time.Hour)
+	r.BridgeResponseKey("rk-new", created, "rk-old", &na)
+	k := r.Snapshot().Bridge.ResponseKey
+	if k.KID != "rk-new" || !k.CreatedAt.Equal(created) || k.PreviousKID != "rk-old" || !k.PreviousNotAfter.Equal(na) {
+		t.Fatalf("response key = %+v", k)
+	}
+	na = na.Add(time.Hour)
+	if !r.Snapshot().Bridge.ResponseKey.PreviousNotAfter.Equal(created.Add(24 * time.Hour)) {
+		t.Fatal("snapshot aliases the caller's time")
+	}
+}
+
 func TestLoopLiveness(t *testing.T) {
 	now := time.Unix(1000, 0)
 	r := New(Config{Version: "1", Now: func() time.Time { return now }})
@@ -532,5 +550,18 @@ func TestRouteProxyState(t *testing.T) {
 	r.RouteProxyServing(false)
 	if s := r.Snapshot(); s.RouteProxy.Enforcing {
 		t.Fatal("still enforcing after stop")
+	}
+}
+
+func TestBridgeResponseSigningKey(t *testing.T) {
+	r := New(Config{Version: "1"})
+	r.BridgeResponseSigningKey("rk-old")
+	r.BridgeResponseKey("rk-new", time.Now(), "rk-old", nil)
+	if k := r.Snapshot().Bridge.ResponseKey; k.SigningKID != "rk-old" || k.KID != "rk-new" {
+		t.Fatalf("response key = %+v", k)
+	}
+	r.BridgeResponseSigningKey("rk-new")
+	if k := r.Snapshot().Bridge.ResponseKey; k.SigningKID != "rk-new" {
+		t.Fatalf("response key = %+v", k)
 	}
 }

@@ -19,6 +19,7 @@ import (
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/bridge/accountref"
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/bridge/credkey"
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/bridge/ldaptest"
+	"github.com/Tanver-Hasan/verifyx-agentd/internal/bridge/respkey"
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/config"
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/doctor"
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/status"
@@ -45,8 +46,12 @@ var fakeHPKEKey = base64.RawURLEncoding.EncodeToString([]byte("FAKE-HPKE-PRIVATE
 // bridge-account-ref.key; the bundle must never read that file either.
 var fakeAccountRefKey = base64.RawURLEncoding.EncodeToString([]byte("FAKE-ACCOUNT-REF-KEY-00000000000"))
 
+// fakeResponseKey is a recognisable private key in the state directory's
+// bridge-response.key; the bundle must never read that file either.
+var fakeResponseKey = base64.RawURLEncoding.EncodeToString([]byte("FAKE-RESPONSE-SIGNING-KEY-000000"))
+
 var allSecrets = []string{fakeTunnelToken, fakeAgentToken, fakeBindPWFile, fakeBindPWEnv, fakeBindDN, fakeBaseDN,
-	"FAKE-BIND-DN-SECRET", "FAKE-BASE-DN-SECRET", fakeProxyCred, fakeLogSecret, fakeHPKEKey, fakeAccountRefKey}
+	"FAKE-BIND-DN-SECRET", "FAKE-BASE-DN-SECRET", fakeProxyCred, fakeLogSecret, fakeHPKEKey, fakeAccountRefKey, fakeResponseKey}
 
 type fixture struct {
 	statePath  string
@@ -70,6 +75,10 @@ func newFixture(t *testing.T, passwordFromEnv bool) fixture {
 	}
 	refDoc := `{"version":1,"key":"` + fakeAccountRefKey + `","created_at":"2026-11-01T00:00:00Z"}`
 	if err := os.WriteFile(filepath.Join(filepath.Dir(statePath), accountref.FileName), []byte(refDoc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	respDoc := `{"version":1,"alg":"ES256","current":{"private_key":"` + fakeResponseKey + `","created_at":"2026-12-01T00:00:00Z"}}`
+	if err := os.WriteFile(filepath.Join(filepath.Dir(statePath), respkey.FileName), []byte(respDoc), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	pwFile := filepath.Join(dir, "bind.pw")
@@ -199,6 +208,9 @@ func TestBundleWithRunningAgentHasNoSecrets(t *testing.T) {
 			// The account reference key is only stat-ed (file_access), never read.
 			if !bytes.Contains(files["doctor.json"], []byte("file_access:"+accountref.FileName)) {
 				t.Fatalf("doctor.json has no file_access report for %s", accountref.FileName)
+			}
+			if !bytes.Contains(files["doctor.json"], []byte("file_access:"+respkey.FileName)) {
+				t.Fatalf("doctor.json has no file_access report for %s", respkey.FileName)
 			}
 
 			var snap status.Snapshot
