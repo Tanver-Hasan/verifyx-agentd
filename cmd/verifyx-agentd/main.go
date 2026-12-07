@@ -109,9 +109,9 @@ func usage() {
 	fmt.Fprintln(os.Stderr, usageText)
 }
 
-// usageText is the top-level help. The deprecated aliases (--token,
-// --token-file, the old transport flag and variable) still work but are not
-// listed here or in any command's -help.
+// usageText is the top-level help. The deprecated aliases (the old transport
+// flag and variable) still work but are not listed here or in any command's
+// -help.
 const usageText = `verifyx-agentd — VerifyX customer-network connector
 
 Usage:
@@ -146,32 +146,12 @@ func cmdEnroll(args []string) error {
 	fs := flag.NewFlagSet("enroll", flag.ContinueOnError)
 	codeFlag := fs.String("code", "", "enrollment code shown in the VerifyX console (prefer --code-file: a flag value is visible in the process list)")
 	codeFile := fs.String("code-file", "", "read the enrollment code from this file; - reads standard input")
-	legacyFlag := fs.String("token", "", "deprecated alias of --code")
-	legacyFile := fs.String("token-file", "", "deprecated alias of --code-file")
 	controlPlane := fs.String("control-plane", os.Getenv("VERIFYX_CONTROL_PLANE"), "control plane base URL")
 	statePath := fs.String("state", "", "state file path (default ~/.verifyx-agentd/state.json)")
-	hideFlags(fs, "token", "token-file")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	value, file := *codeFlag, *codeFile
-	if *legacyFlag != "" {
-		deprecated("--token is deprecated; use --code-file (or --code)")
-		if value == "" {
-			value = *legacyFlag
-		} else {
-			return errors.New("use either --code or --token, not both")
-		}
-	}
-	if *legacyFile != "" {
-		deprecated("--token-file is deprecated; use --code-file")
-		if file == "" {
-			file = *legacyFile
-		} else {
-			return errors.New("use either --code-file or --token-file, not both")
-		}
-	}
-	code, err := resolveToken(value, file, os.Stdin)
+	code, err := resolveToken(*codeFlag, *codeFile, os.Stdin)
 	if err != nil {
 		return err
 	}
@@ -188,9 +168,10 @@ func cmdEnroll(args []string) error {
 }
 
 // enrollAndSave exchanges the enrollment code and writes the state file. The
-// transport credential stored is the control plane's transport_token when
-// it sent one, else the entered value (enroll.Response.TransportCredential).
-// Nothing secret is written to out or to any log.
+// transport credential stored is the control plane's transport_token, never
+// the entered code; enroll.Exchange refuses a value that is not a vxe_ code
+// before any request, and an answer without a transport_token, so nothing
+// is written then. Nothing secret is written to out or to any log.
 func enrollAndSave(ctx context.Context, controlPlane, code, path string, out io.Writer) error {
 	resp, err := enroll.Exchange(ctx, controlPlane, code)
 	if err != nil {
@@ -198,7 +179,7 @@ func enrollAndSave(ctx context.Context, controlPlane, code, path string, out io.
 	}
 	state := &config.State{
 		ConnectorID:  resp.ConnectorID,
-		TunnelToken:  resp.TransportCredential(code),
+		TunnelToken:  resp.TransportToken,
 		AgentToken:   resp.AgentToken,
 		ControlPlane: controlPlane,
 	}
@@ -738,7 +719,7 @@ func writeDoctorReport(w io.Writer, reports []doctor.Report, asJSON, verbose boo
 	return outcome
 }
 
-// maxTokenFileBytes caps what --token-file reads.
+// maxTokenFileBytes caps what --code-file reads.
 const maxTokenFileBytes = 64 << 10
 
 // resolveToken returns the enrollment code from --code or --code-file

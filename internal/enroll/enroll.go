@@ -7,26 +7,29 @@
 // the entered value nor any credential is ever echoed, logged or put in an
 // error.
 //
+// Only an enrollment code (it starts with "vxe_") is accepted. Any other
+// value, such as a raw transport token copied from an older console, is
+// refused with ErrNotEnrollmentCode before any request: nothing is sent and
+// nothing is written. A state file an older agent wrote from such a value
+// keeps working for run; only new enrollment changed.
+//
 // Wire contract (POST {controlPlane}/connectors/enroll, no auth header). The
 // request carries exactly one field:
 //
-//	{"enrollment_code": "vxe_<32 hex>"}   when the entered value starts with "vxe_"
-//	{"tunnel_token": "<value>"}           otherwise (legacy; kept for one release)
+//	{"enrollment_code": "vxe_<32 hex>"}
 //
 // Response 200:
 //
 //	{"connector_id": "...", "agent_token": "...", "routes_url": "...",
 //	 "heartbeat_url": "...", "transport_token": "..."}
 //
-// transport_token is sent only for an enrollment_code request. Rules:
+// Rules:
 //
 //   - transport_token present and a non-empty string: it is the transport
-//     credential; the entered value is never stored.
+//     credential; the entered code is never stored.
 //   - transport_token present but not a non-empty string: refused.
-//   - enrollment_code sent and no transport_token: refused (fail closed; the
-//     transport would otherwise run with the code).
-//   - tunnel_token sent and no transport_token: the entered value is the
-//     transport credential (legacy behaviour).
+//   - no transport_token: refused (fail closed; the transport would
+//     otherwise run with the code).
 //
 // An enrollment code is sent only to an https control plane URL (http only
 // to a loopback host, for local development), checked before any request:
@@ -34,8 +37,7 @@
 //
 // Errors the control plane answers with ({"error": "<key>"}) are mapped to
 // fixed messages; the key itself is never shown: 400 https_required, 400
-// enrollment_code_field_required / invalid_request, 401 (tunnel_token_invalid),
-// 409, 429.
+// enrollment_code_field_required / invalid_request, 401, 409, 429.
 package enroll
 
 import (
@@ -58,8 +60,8 @@ import (
 // CodePrefix starts every VerifyX enrollment code.
 const CodePrefix = "vxe_"
 
-// IsEnrollmentCode reports whether v is a VerifyX enrollment code (sent as
-// enrollment_code) rather than a legacy value (sent as tunnel_token).
+// IsEnrollmentCode reports whether v is a VerifyX enrollment code, the only
+// value Exchange accepts.
 func IsEnrollmentCode(v string) bool { return strings.HasPrefix(v, CodePrefix) }
 
 // Response is the control plane's enroll answer.
@@ -68,24 +70,15 @@ type Response struct {
 	AgentToken   string `json:"agent_token"`
 	RoutesURL    string `json:"routes_url"`
 	HeartbeatURL string `json:"heartbeat_url"`
-	// TransportToken is the transport credential the control plane issued;
-	// "" when it sent none (legacy requests only).
+	// TransportToken is the transport credential the control plane issued.
+	// Exchange returns a Response only when it is a non-empty string.
 	TransportToken string `json:"-"`
-}
-
-// TransportCredential returns the credential to store for the transport:
-// the control plane's transport_token when it sent one, else (legacy
-// requests only; Exchange refuses the other case) the entered value.
-func (r *Response) TransportCredential(entered string) string {
-	if r.TransportToken != "" {
-		return r.TransportToken
-	}
-	return entered
 }
 
 // Errors. Their text is shown to the administrator; none quotes the entered
 // value, a credential, or the control plane's error key.
 var (
+	ErrNotEnrollmentCode     = errors.New("Enrollment needs the one-time code from the console (vxe_…). Raw transport tokens are no longer accepted.")
 	ErrInsecureControlPlane  = errors.New("the control plane URL must use https (http is allowed only for a loopback address); the enrollment code was not sent")
 	ErrHTTPSRequired         = errors.New("the control plane requires https: use an https:// control plane URL")
 	ErrMalformedRequest      = errors.New("the control plane refused the enrollment request as malformed: check that the whole enrollment code was entered, and that this agent version matches the control plane")
@@ -106,15 +99,13 @@ func Exchange(ctx context.Context, controlPlane, entered string) (*Response, err
 	if entered == "" {
 		return nil, fmt.Errorf("enrollment code is required")
 	}
-	isCode := IsEnrollmentCode(entered)
-	if isCode && !secureURL(controlPlane) {
+	if !IsEnrollmentCode(entered) {
+		return nil, ErrNotEnrollmentCode
+	}
+	if !secureURL(controlPlane) {
 		return nil, ErrInsecureControlPlane
 	}
-	field := "tunnel_token"
-	if isCode {
-		field = "enrollment_code"
-	}
-	body, err := json.Marshal(map[string]string{field: entered})
+	body, err := json.Marshal(map[string]string{"enrollment_code": entered})
 	if err != nil {
 		return nil, err
 	}
@@ -144,7 +135,7 @@ func Exchange(ctx context.Context, controlPlane, entered string) (*Response, err
 	if err != nil {
 		return nil, err
 	}
-	if isCode && out.TransportToken == "" {
+	if out.TransportToken == "" {
 		return nil, ErrNoTransportToken
 	}
 	return out, nil
