@@ -258,3 +258,95 @@ func TestLoadOrCreateConcurrentFirstStarts(t *testing.T) {
 		}
 	}
 }
+
+// signedBy reports which of keys verifies a fresh signature of r.
+func signedBy(t *testing.T, r *respkey.Ring, at time.Time, keys ...respkey.PublicKey) string {
+	t.Helper()
+	sig, err := r.Sign("j", 200, []byte("{}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range keys {
+		if testclient.VerifyResponse(sig, []respkey.PublicKey{k}, "j", 200, []byte("{}"), at) == nil {
+			if r.SigningKID() != k.KID {
+				t.Fatalf("SigningKID %s, signed with %s", r.SigningKID(), k.KID)
+			}
+			return k.KID
+		}
+	}
+	t.Fatal("signed with no known key")
+	return ""
+}
+
+// The ring signs only with a key the control plane confirmed: the current
+// key on a first start (nothing confirmed), the previous key after a
+// rotation until the new kid is confirmed, the new key from then on, and the
+// current key again once the previous key's grace has passed.
+func TestSigningKeyFollowsConfirmation(t *testing.T) {
+	c := &clock{t: time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)}
+	path := filepath.Join(t.TempDir(), respkey.FileName)
+	running, err := respkey.LoadOrCreate(path, respkey.Options{Now: c.now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := running.Current()
+	// First start, no heartbeat answer yet: the current key signs.
+	if got := signedBy(t, running, c.t, old); got != old.KID {
+		t.Fatalf("first start signed with %s", got)
+	}
+	running.Confirm([]string{old.KID})
+
+	c.t = c.t.Add(time.Hour)
+	if _, err := respkey.Rotate(path, respkey.Options{Now: c.now}); err != nil {
+		t.Fatal(err)
+	}
+	if err := running.Refresh(); err != nil {
+		t.Fatal(err)
+	}
+	keys := running.Keys()
+	newKey := keys[0]
+	// Before confirmation the previous (confirmed) key keeps signing.
+	if got := signedBy(t, running, c.t, keys...); got != old.KID {
+		t.Fatalf("before confirmation signed with %s, want the previous key", got)
+	}
+	// A heartbeat whose answer did not accept the keys ("rejected") confirms
+	// nothing (the caller does not call Confirm), so the old key still signs.
+	if got := signedBy(t, running, c.t, keys...); got != old.KID {
+		t.Fatalf("after a rejected answer signed with %s", got)
+	}
+	// "stored": both kids sent are confirmed; the new key signs.
+	running.Confirm([]string{newKey.KID, old.KID})
+	if got := signedBy(t, running, c.t, keys...); got != newKey.KID {
+		t.Fatalf("after confirmation signed with %s, want the new key", got)
+	}
+
+	// A rotation whose new kid is never confirmed: once the previous key's
+	// grace has passed, the current key signs (there is nothing better).
+	c.t = c.t.Add(time.Hour)
+	if _, err := respkey.Rotate(path, respkey.Options{Now: c.now}); err != nil {
+		t.Fatal(err)
+	}
+	if err := running.Refresh(); err != nil {
+		t.Fatal(err)
+	}
+	third := running.Keys()
+	if got := signedBy(t, running, c.t, third...); got != newKey.KID {
+		t.Fatalf("second rotation, before confirmation, signed with %s", got)
+	}
+	c.t = c.t.Add(respkey.DefaultPreviousKeyGrace)
+	if err := running.Refresh(); err != nil {
+		t.Fatal(err)
+	}
+	if got := signedBy(t, running, c.t, third[0]); got != third[0].KID {
+		t.Fatalf("after the grace signed with %s", got)
+	}
+	// A restart forgets confirmations: the current key signs until the first
+	// heartbeat answer confirms again.
+	restarted, err := respkey.Load(path, respkey.Options{Now: c.now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if restarted.SigningKID() != third[0].KID {
+		t.Fatalf("restart signs with %s", restarted.SigningKID())
+	}
+}

@@ -249,6 +249,9 @@ func writeDependencyLines(w io.Writer, s *status.Snapshot, now time.Time) {
 		if b.ResponseKey.PreviousKID != "" {
 			rkey += "; previous kid " + b.ResponseKey.PreviousKID + " published until " + b.ResponseKey.PreviousNotAfter.UTC().Format(time.RFC3339)
 		}
+		if s := b.ResponseKey.SigningKID; s != "" && s != b.ResponseKey.KID {
+			rkey += "; signing with " + s + " until the control plane confirms the current key"
+		}
 	}
 	line("response key", word(b.ResponseKey.KID != ""), rkey)
 	auth := fmt.Sprintf("%d check(s)", b.Authentications.Total)

@@ -518,3 +518,50 @@ func TestVersionChangeLoggedOnce(t *testing.T) {
 		t.Fatal("the agent token reached the log")
 	}
 }
+
+// The bridge_response_keys result reaches the hook with the kids sent, for
+// every known value; anything else, an older body, a failed heartbeat and a
+// heartbeat without response keys do not confirm.
+func TestResponseKeysResultHook(t *testing.T) {
+	cp := newControlPlane(t)
+	s, _ := newSender(cp.srv.URL)
+	type call struct {
+		kids   []string
+		result string
+	}
+	var calls []call
+	s.SetResponseKeysHook(func(kids []string, result string) { calls = append(calls, call{kids, result}) })
+	keys := []BridgeResponseKey{{KID: "rk-new"}, {KID: "rk-old"}}
+	for _, c := range []struct{ reply, want string }{
+		{`{"ok":true,"bridge_response_keys":"stored"}`, KeysResultStored},
+		{`{"ok":true,"bridge_response_keys":"unchanged"}`, KeysResultUnchanged},
+		{`{"ok":true,"bridge_response_keys":"rejected"}`, KeysResultRejected},
+		{`{"ok":true,"bridge_response_keys":"absent"}`, KeysResultAbsent},
+		{`{"ok":true,"bridge_response_keys":"cleared"}`, KeysResultCleared},
+		{`{"ok":true,"bridge_response_keys":"STORED"}`, KeysResultUnknown},
+		{`{"ok":true,"bridge_response_keys":true}`, KeysResultUnknown},
+		{`{"ok":true}`, KeysResultUnknown},
+		{``, KeysResultUnknown},
+	} {
+		calls = nil
+		cp.set(http.StatusOK, c.reply, "")
+		s.send(context.Background(), Payload{BridgeResponseKeys: keys})
+		if len(calls) != 1 || calls[0].result != c.want || strings.Join(calls[0].kids, ",") != "rk-new,rk-old" {
+			t.Fatalf("reply %s: calls = %+v", c.reply, calls)
+		}
+	}
+	calls = nil
+	cp.set(http.StatusOK, `{"ok":true,"bridge_response_keys":"stored"}`, "")
+	s.send(context.Background(), Payload{})
+	cp.set(http.StatusInternalServerError, `{"bridge_response_keys":"stored"}`, "")
+	s.send(context.Background(), Payload{BridgeResponseKeys: keys})
+	if len(calls) != 0 {
+		t.Fatalf("hook called without keys or for a failed heartbeat: %+v", calls)
+	}
+	for r, want := range map[string]bool{KeysResultStored: true, KeysResultUnchanged: true, KeysResultRejected: false,
+		KeysResultAbsent: false, KeysResultCleared: false, KeysResultUnknown: false} {
+		if KeysAccepted(r) != want {
+			t.Fatalf("KeysAccepted(%q) = %v", r, !want)
+		}
+	}
+}

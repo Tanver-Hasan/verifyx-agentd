@@ -46,10 +46,29 @@
 // (package heartbeat), never through the tunnel. "bridge key rotate"
 // rotates it together with the HPKE key; the previous key stays published
 // with not_after for the same grace period (hpke.previous_key_grace,
-// default 24 h) and never signs again. A running agent re-reads the key
-// file on each heartbeat, so it signs with a rotated key and publishes it
-// in the same interval; a verifier that sees an unknown kid treats the
-// response as unverified.
+// default 24 h). A running agent re-reads the key file on each heartbeat
+// and publishes what it holds.
+//
+// Which key signs: the bridge signs only with a key the control plane has
+// confirmed, so the Worker does not meet a kid it cannot know yet. A kid is
+// confirmed when a heartbeat that carried it in bridge_response_keys got
+// the answer "bridge_response_keys": "stored" or "unchanged"; "rejected",
+// "absent", "cleared", a missing member or any other value confirms
+// nothing and leaves the signing key as it was. Confirmation is held in
+// memory only. The signing key is:
+//
+//  1. the current key, once it is confirmed;
+//  2. otherwise the previous key, while it is within its grace period
+//     (before not_after) and confirmed: after "bridge key rotate" the old
+//     key keeps signing until a heartbeat answer confirms the new kid
+//     (normally within one heartbeat interval, 30 s);
+//  3. otherwise the current key, unconfirmed: on a first start (no key was
+//     ever confirmed), after a restart until the first heartbeat answer,
+//     or when the previous key's grace ran out before the new kid was
+//     confirmed. A Worker that meets an unknown kid then re-fetches the
+//     connector's keys before deciding.
+//
+// The status snapshot shows the signing key as bridge.response_key.signing_kid.
 //
 // Verification (testclient.VerifyResponse is the reference): the header is
 // present; the JWS parses with alg ES256 only, one signature, typ

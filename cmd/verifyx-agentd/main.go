@@ -417,6 +417,9 @@ func cmdRun(args []string) error {
 	sender := heartbeat.New(state.ControlPlane, state.ConnectorID, state.AgentToken, version, 30*time.Second)
 	sender.SetReporter(reg)
 	sender.SetTick(func() { reg.LoopTick(status.LoopHeartbeat) })
+	if responseKeys != nil {
+		sender.SetResponseKeysHook(responseKeysHook(reg, responseKeys))
+	}
 	go sender.Run(hbCtx, func() heartbeat.Payload {
 		// The full health report, clamped to the control plane's contract,
 		// and the bridge's HPKE public keys (re-read first, so a rotation by

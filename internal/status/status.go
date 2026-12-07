@@ -99,7 +99,9 @@
 //	bridge.hpke_key.previous_kid, bridge.hpke_key.previous_not_after   the rotated-out key during its grace period
 //	bridge.response_key.kid, bridge.response_key.created_at   the current response-signing key ("" / null when none)
 //	bridge.response_key.previous_kid, bridge.response_key.previous_not_after   the rotated-out key, still published
-//	                                  (never signing) during its grace period
+//	                                  (signing only until the control plane confirms the new key) during its grace period
+//	bridge.response_key.signing_kid   the key that signs responses now: the newest key the control plane
+//	                                  confirmed, else the current key ("" when none)
 //	bridge.lockout.policy             directory lockout policy the bridge read: "domain" | "unreadable" |
 //	                                  "not_active_directory" | "unknown" (not read yet)
 //	bridge.lockout.directory_threshold            the domain's lockoutThreshold (0: never locks); null when unknown
@@ -358,6 +360,7 @@ type ResponseKey struct {
 	CreatedAt        *time.Time `json:"created_at"`
 	PreviousKID      string     `json:"previous_kid"`
 	PreviousNotAfter *time.Time `json:"previous_not_after"`
+	SigningKID       string     `json:"signing_kid"`
 }
 
 // JWKS is the bridge's issuer key cache state.
@@ -739,7 +742,15 @@ func (r *Registry) BridgeResponseKey(kid string, createdAt time.Time, previousKI
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	c := createdAt.UTC()
-	r.bridge.ResponseKey = ResponseKey{KID: kid, CreatedAt: &c, PreviousKID: previousKID, PreviousNotAfter: copyTime(previousNotAfter)}
+	r.bridge.ResponseKey = ResponseKey{KID: kid, CreatedAt: &c, PreviousKID: previousKID, PreviousNotAfter: copyTime(previousNotAfter),
+		SigningKID: r.bridge.ResponseKey.SigningKID}
+}
+
+// BridgeResponseSigningKey records which response-signing key signs now.
+func (r *Registry) BridgeResponseSigningKey(kid string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.bridge.ResponseKey.SigningKID = kid
 }
 
 // BridgeLDAPHealth records the result of a directory health check: errKind

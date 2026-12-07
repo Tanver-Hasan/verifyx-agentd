@@ -552,3 +552,16 @@ func TestRouteProxyState(t *testing.T) {
 		t.Fatal("still enforcing after stop")
 	}
 }
+
+func TestBridgeResponseSigningKey(t *testing.T) {
+	r := New(Config{Version: "1"})
+	r.BridgeResponseSigningKey("rk-old")
+	r.BridgeResponseKey("rk-new", time.Now(), "rk-old", nil)
+	if k := r.Snapshot().Bridge.ResponseKey; k.SigningKID != "rk-old" || k.KID != "rk-new" {
+		t.Fatalf("response key = %+v", k)
+	}
+	r.BridgeResponseSigningKey("rk-new")
+	if k := r.Snapshot().Bridge.ResponseKey; k.SigningKID != "rk-new" {
+		t.Fatalf("response key = %+v", k)
+	}
+}

@@ -28,7 +28,9 @@
 // # Rotation
 //
 // Rotate makes a new current key; the old one stays published (Keys) with
-// NotAfter = retirement + grace and is never used to sign. Past NotAfter it
+// NotAfter = retirement + grace. A running agent keeps signing with the old
+// key until the control plane confirms the new kid (Confirm, from the
+// heartbeat answer), then signs with the new key only. Past NotAfter it
 // is dropped from the file. A running agent picks a rotation up on Refresh
 // (every heartbeat).
 package respkey
@@ -176,6 +178,10 @@ type Ring struct {
 	cur       *entry
 	prev      *entry
 	fileStamp string
+	// confirmed holds the kids the control plane accepted in a heartbeat
+	// (Confirm); in memory only, so a restart confirms again with its first
+	// heartbeat.
+	confirmed map[string]bool
 }
 
 // LoadOrCreate loads the key file at path, creating a new key pair when it
@@ -372,6 +378,11 @@ func (r *Ring) reload() error {
 	}
 	r.cur, r.prev = cur, prev
 	r.fileStamp = BodySHA256(data)
+	for kid := range r.confirmed {
+		if kid != cur.kid && (prev == nil || kid != prev.kid) {
+			delete(r.confirmed, kid)
+		}
+	}
 	return r.prune()
 }
 
@@ -391,11 +402,49 @@ func (r *Ring) Refresh() error {
 	return r.reload()
 }
 
+// Confirm records that the control plane accepted a heartbeat carrying
+// these kids (bridge_response_keys "stored" or "unchanged"), so it can
+// verify responses signed with them.
+func (r *Ring) Confirm(kids []string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.confirmed == nil {
+		r.confirmed = make(map[string]bool, 2)
+	}
+	for _, k := range kids {
+		r.confirmed[k] = true
+	}
+}
+
+// signer picks the key that signs (the caller holds r.mu): the current key
+// once the control plane confirmed it; until then the previous key, if it
+// is within its grace period and confirmed (so after "bridge key rotate"
+// the old key keeps signing until the new kid is confirmed); and the
+// current key when no key is confirmed at all (a first start, or the time
+// before the first heartbeat after a restart).
+func (r *Ring) signer() *entry {
+	if r.confirmed[r.cur.kid] {
+		return r.cur
+	}
+	if p := r.prev; p != nil && p.retiredAt != nil && r.now().Before(p.retiredAt.Add(r.grace)) && r.confirmed[p.kid] {
+		return p
+	}
+	return r.cur
+}
+
+// SigningKID returns the kid Sign uses now.
+func (r *Ring) SigningKID() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.signer().kid
+}
+
 // Sign returns the compact JWS for one response: the request token's jti,
-// the HTTP status and the exact body bytes. Only the current key signs.
+// the HTTP status and the exact body bytes, signed with the key signer
+// picks.
 func (r *Ring) Sign(jti string, status int, body []byte) (string, error) {
 	r.mu.Lock()
-	e := r.cur
+	e := r.signer()
 	r.mu.Unlock()
 	return sign(e.signer, Payload{JTI: jti, Status: status, BodySHA256: BodySHA256(body), IAT: r.now().Unix()})
 }

@@ -63,6 +63,34 @@ func reportResponseKeys(reg *status.Registry, ring *respkey.Ring) {
 		prevKID, prevNotAfter = keys[1].KID, keys[1].NotAfter
 	}
 	reg.BridgeResponseKey(keys[0].KID, keys[0].CreatedAt, prevKID, prevNotAfter)
+	reg.BridgeResponseSigningKey(ring.SigningKID())
+}
+
+// responseKeysHook returns the heartbeat's bridge_response_keys hook: an
+// accepted answer ("stored" or "unchanged") confirms the kids that
+// heartbeat sent, so the bridge signs with the newest confirmed key; any
+// other answer confirms nothing and the signing key stays as it is. A
+// rejection is logged when it starts, a change of signing key once (kids
+// are public). Called from the heartbeat goroutine only.
+func responseKeysHook(reg *status.Registry, ring *respkey.Ring) func(kids []string, result string) {
+	last := ""
+	return func(kids []string, result string) {
+		changed := result != last
+		last = result
+		if !heartbeat.KeysAccepted(result) {
+			if result == heartbeat.KeysResultRejected && changed {
+				slog.Warn("control plane rejected the bridge response-signing keys", "event", "agentd_bridge_response_keys_rejected")
+			}
+			return
+		}
+		before := ring.SigningKID()
+		ring.Confirm(kids)
+		after := ring.SigningKID()
+		reg.BridgeResponseSigningKey(after)
+		if after != before {
+			slog.Info("bridge responses are now signed with a key the control plane confirmed", "event", "agentd_bridge_response_key_confirmed", "kid", after)
+		}
+	}
 }
 
 // heartbeatResponseKeys converts the response-signing keys to the
@@ -169,7 +197,7 @@ func cmdBridge(args []string, out io.Writer) error {
 	for i, k := range respKeys {
 		label := "response-signing key, current"
 		if i > 0 {
-			label = "response-signing key, previous (published, no longer signs)"
+			label = "response-signing key, previous (published; signs until the new key is confirmed)"
 		}
 		fmt.Fprintf(out, "%s:\n", label)
 		fmt.Fprintf(out, "  kid:         %s\n", k.KID)

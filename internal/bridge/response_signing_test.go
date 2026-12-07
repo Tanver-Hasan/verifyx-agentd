@@ -127,7 +127,9 @@ func TestResponseTamperingDetected(t *testing.T) {
 }
 
 // After "bridge key rotate" and a refresh the new key signs; the previous
-// key stays published with not_after but no longer signs.
+// key stays published with not_after. Nothing is confirmed in this test,
+// so the current key signs (the confirmation rule is tested in respkey and
+// cmd/verifyx-agentd).
 func TestResponseKeyRotation(t *testing.T) {
 	h := newVerifyHarness(t, vhOptions{})
 	old := h.resp.Current()

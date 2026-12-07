@@ -780,11 +780,12 @@ func TestDirectoryPageShowsSignInStateWithoutAPasswordForm(t *testing.T) {
 	created := h.clock.now().Add(-72 * time.Hour)
 	h.reg.BridgeHPKEKey("kid-test-123", created, "", nil)
 	h.reg.BridgeResponseKey("rk-test-456", created, "", nil)
+	h.reg.BridgeResponseSigningKey("rk-prev-789")
 	h.reg.BridgeAuthentication("ok", 40*time.Millisecond)
 	h.reg.BridgeAuthentication("invalid_credentials", 40*time.Millisecond)
 	h.reg.BridgeAuthentication("invalid_credentials", 40*time.Millisecond)
 	want := map[string][]string{
-		"/keys":      {"kid-test-123", "<td>3 days</td>", "bridge key rotate", "rk-test-456", "Response-signing key", "bridge.response_key"},
+		"/keys":      {"kid-test-123", "<td>3 days</td>", "bridge key rotate", "rk-test-456", "Response-signing key", "bridge.response_key", "rk-prev-789 (the previous key, until VerifyX confirms this key"},
 		"/activity":  {`<p class="tile-value">3</p>`, "<code>invalid_credentials</code></th><td>Wrong password</td><td class=\"num\">2</td>", "Median</th><td>40ms"},
 		"/directory": {"directory verify --login", `<option value="userPrincipalName"`},
 		"/config":    {"userPrincipalName, sAMAccountName, mail", "max_failures 5, failure_window 15m0s"},

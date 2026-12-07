@@ -519,8 +519,14 @@ func (s *Server) handleKeysPage(w http.ResponseWriter, r *http.Request, sess *se
 			age = humanAge(s.now().Sub(*rk.CreatedAt))
 		}
 		rc.Rows = []row{{"Key id (kid)", rk.KID}, {"Algorithm", "ES256 (P-256)"}, {"Created", created}, {"Age", age}}
+		switch {
+		case rk.SigningKID == "" || rk.SigningKID == rk.KID:
+			rc.Rows = append(rc.Rows, row{"Signing with", "this key"})
+		default:
+			rc.Rows = append(rc.Rows, row{"Signing with", rk.SigningKID + " (the previous key, until VerifyX confirms this key in a heartbeat answer)"})
+		}
 		if rk.PreviousKID != "" {
-			rc.Rows = append(rc.Rows, row{"Previous key id (published, no longer signs)", rk.PreviousKID}, row{"Previous key published until", when(rk.PreviousNotAfter)})
+			rc.Rows = append(rc.Rows, row{"Previous key id (published)", rk.PreviousKID}, row{"Previous key published until", when(rk.PreviousNotAfter)})
 		} else {
 			rc.Rows = append(rc.Rows, row{"Previous key", "none in its grace period"})
 		}

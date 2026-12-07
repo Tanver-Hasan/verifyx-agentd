@@ -23,7 +23,7 @@
 {{range .Response.Rows}}<tr><th scope="row">{{.Key}}</th><td>{{.Value}}</td></tr>
 {{end}}</tbody>
 </table>
-<p class="muted">It rotates together with the password-encryption key (<code>verifyx-agentd bridge key rotate</code>); the previous key stays published for the same grace period but no longer signs. The key file is <code>bridge-response.key</code> beside the state file; it never leaves this host.</p>
+<p class="muted">It rotates together with the password-encryption key (<code>verifyx-agentd bridge key rotate</code>); the previous key stays published for the same grace period and keeps signing until VerifyX confirms the new key in a heartbeat answer. The key file is <code>bridge-response.key</code> beside the state file; it never leaves this host.</p>
 </section>
 <section class="card" aria-labelledby="{{.Signing.ID}}">
 <div class="card-head"><h2 id="{{.Signing.ID}}">{{.Signing.Name}}</h2><span class="badge {{stateClass .Signing.State}}"><span aria-hidden="true">{{stateSymbol .Signing.State}}</span> {{.Signing.Word}}</span></div>

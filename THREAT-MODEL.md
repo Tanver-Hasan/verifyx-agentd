@@ -253,7 +253,7 @@ If an attacker could make the Worker encrypt to a key the attacker holds, they w
 
 - The public key reaches VerifyX only in the agent's heartbeat, on the agent's own HTTPS connection to the control plane, authenticated by the agent credential, as `bridge_keys` (at most two entries: the current key and, during its grace period, the previous one). The bridge has no route that serves its key. (`internal/heartbeat/heartbeat.go`, `cmd/verifyx-agentd/main.go`)
 - The key id is the SHA-256 of the raw public key, so a kid cannot be paired with a different key without detection. (`internal/bridge/credkey/credkey.go`)
-- The response-signing public key travels the same way, as `bridge_response_keys` (at most two entries; a rotated-out key is published with `not_after` and never signs). Its kid is the RFC 7638 thumbprint of the key. (`internal/heartbeat/heartbeat.go`, `internal/bridge/respkey`)
+- The response-signing public key travels the same way, as `bridge_response_keys` (at most two entries; a rotated-out key is published with `not_after`. The bridge signs only with a key the control plane confirmed in a heartbeat answer (`bridge_response_keys`: `stored` or `unchanged`): after a rotation the old key keeps signing until the new kid is confirmed, so the Worker does not meet a kid it cannot know; only with no confirmed key at all (first start, before the first answer after a restart) does it sign with an unconfirmed current key, and the Worker re-fetches the keys on an unknown kid). Its kid is the RFC 7638 thumbprint of the key. (`internal/heartbeat/heartbeat.go`, `internal/bridge/respkey`)
 
 ### Gaps
 
