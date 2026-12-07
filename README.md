@@ -339,7 +339,7 @@ docker exec verifyx-agentd verifyx-agentd status
 
 For a directory, mount the bridge config, the bind password file and the CA file read-only, and pass `--bridge-config` with the path inside the container (or set `VERIFYX_BRIDGE_CONFIG`). The bridge listens on the container's own loopback address, which is where the transport in the same container delivers requests.
 
-`<version>` is a release version such as `0.1.0`. The enrollment code is shown once in the console. Enrollment codes start with `vxe_`; the agent sends one only to an `https://` control plane URL (plain `http://` is accepted only for a loopback address), stores the transport credential the control plane returns for it (never the code itself), and prints neither. A value copied from an older VerifyX console (without the `vxe_` prefix) is still accepted for one release.
+`<version>` is a release version such as `0.1.0`. The enrollment code is shown once in the console. Enrollment codes start with `vxe_`; the agent sends one only to an `https://` control plane URL (plain `http://` is accepted only for a loopback address), stores the transport credential the control plane returns for it (never the code itself), and prints neither. Any other value is refused before anything is sent: a raw transport token copied from an older VerifyX console is no longer accepted, and the old `--token` and `--token-file` flags are gone. Agents already enrolled that way keep running; only a new enrollment needs a `vxe_` code.
 
 **Enrollment is one-time.** The VerifyX control plane accepts a connector's enrollment code once. To enroll again (a new host, or a lost state volume), the tenant owner opens a re-enrollment window for the connector in the VerifyX console first. This is how the VerifyX service behaves; the agent does not enforce it.
 
@@ -413,6 +413,8 @@ Sends the enrollment code to the control plane (`POST <control plane>/connectors
 | `--code <code>` | none | The enrollment code on the command line. It is visible in the process list; prefer `--code-file`. Give exactly one of `--code` and `--code-file`. |
 | `--control-plane <url>` | `VERIFYX_CONTROL_PLANE` | The control plane's base URL. Required. Must be `https://` (`http://` only for a loopback address). |
 | `--state <path>` | see above | Where to write the state file. An existing file is replaced. |
+
+The code must start with `vxe_`: anything else, such as a raw transport token from an older console, is refused before any request with "Enrollment needs the one-time code from the console (vxe_…). Raw transport tokens are no longer accepted." and nothing is written.
 
 The control plane's refusals are shown as fixed messages: the code was not accepted (wrong, used, replaced, expired, or the connector revoked); the connector cannot be enrolled now (open a re-enrollment window first); too many attempts; or the control plane requires HTTPS.
 

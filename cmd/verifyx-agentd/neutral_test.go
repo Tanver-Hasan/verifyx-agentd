@@ -16,13 +16,17 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/bundle"
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/config"
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/doctor"
+	"github.com/Tanver-Hasan/verifyx-agentd/internal/enroll"
+	"github.com/Tanver-Hasan/verifyx-agentd/internal/localfile"
 	"github.com/Tanver-Hasan/verifyx-agentd/internal/status"
+	"github.com/Tanver-Hasan/verifyx-agentd/internal/supervisor"
 )
 
 // upstreamName matches the upstream project's and company's name in any
@@ -338,15 +342,75 @@ func TestEnrollStoresTheTransportTokenNotTheCode(t *testing.T) {
 	}
 }
 
-func TestEnrollLegacyValueIsStoredAsBefore(t *testing.T) {
-	st, _, out, logs, err := runEnroll(t, legacyEnroll, `{"connector_id":"conn_1","agent_token":"FAKE-AGENT-0001"}`)
-	if err != nil {
+// A raw transport token (what older consoles showed) is refused with the
+// fixed message before any request, and nothing is written.
+func TestEnrollRefusesARawTransportToken(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		_, _ = io.WriteString(w, `{"connector_id":"conn_1","agent_token":"FAKE-AGENT-0001","transport_token":"FAKE-TRANSPORT-0001"}`)
+	}))
+	t.Cleanup(srv.Close)
+	path := filepath.Join(t.TempDir(), "state.json")
+	var out bytes.Buffer
+	err := enrollAndSave(context.Background(), srv.URL, legacyEnroll, path, &out)
+	if !errors.Is(err, enroll.ErrNotEnrollmentCode) {
+		t.Fatalf("err = %v", err)
+	}
+	if err.Error() != "Enrollment needs the one-time code from the console (vxe_…). Raw transport tokens are no longer accepted." {
+		t.Fatalf("message = %q", err)
+	}
+	if calls.Load() != 0 {
+		t.Fatal("a request was sent for a raw transport token")
+	}
+	if _, statErr := os.Stat(path); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatal("a state file was written")
+	}
+	assertNoSecrets(t, out.String()+err.Error())
+	assertNeutral(t, "enroll error", err.Error())
+}
+
+// The removed --token and --token-file aliases are now unknown flags.
+func TestEnrollTokenFlagsAreGone(t *testing.T) {
+	for _, flagName := range []string{"-token", "--token", "-token-file", "--token-file"} {
+		var err error
+		stderr := captureStderr(t, func() {
+			err = cmdEnroll([]string{flagName, legacyEnroll, "--control-plane", "https://cp.example"})
+		})
+		if err == nil || !strings.Contains(err.Error(), "flag provided but not defined") {
+			t.Errorf("%s: err = %v", flagName, err)
+		}
+		if strings.Contains(stderr, legacyEnroll) {
+			t.Errorf("%s: the value was echoed", flagName)
+		}
+	}
+}
+
+// An agent enrolled by an older release with a raw transport token keeps
+// running: its state file (the format the old enroll wrote, the raw token
+// stored as the transport credential) loads and starts the supervisor
+// exactly as run does.
+func TestLegacyEnrolledStateStillLoadsForRun(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	legacyState := `{
+  "connector_id": "conn_legacy",
+  "tunnel_token": "` + legacyEnroll + `",
+  "agent_token": "FAKE-AGENT-0001",
+  "control_plane": "https://cp.example"
+}`
+	if err := localfile.WriteOwnerOnly(path, []byte(legacyState)); err != nil {
 		t.Fatal(err)
 	}
-	if st.TunnelToken != legacyEnroll {
-		t.Fatal("legacy value not stored as the transport credential")
+	st, err := config.Load(path)
+	if err != nil {
+		t.Fatalf("legacy state refused: %v", err)
 	}
-	assertNoSecrets(t, out+logs)
+	if st.TunnelToken != legacyEnroll || st.ConnectorID != "conn_legacy" || st.AgentToken != "FAKE-AGENT-0001" {
+		t.Fatalf("legacy state not read as written: connector %q", st.ConnectorID)
+	}
+	if _, err := supervisor.New(supervisor.Config{Transport: "verifyx-transport", TunnelToken: st.TunnelToken}); err != nil {
+		t.Fatalf("supervisor refused the legacy transport credential: %v", err)
+	}
 }
 
 func TestEnrollCodeWithoutTransportTokenWritesNothing(t *testing.T) {

@@ -14,7 +14,7 @@ import (
 
 const (
 	code   = "vxe_0123456789abcdef0123456789abcdef"
-	legacy = "eyJhIjoiRkFLRS1MRUdBQ1kifQ"
+	legacy = "eyJhIjoiRkFLRS1MRUdBQ1kifQ" // a raw transport token, as older consoles showed
 )
 
 type reply struct {
@@ -50,7 +50,7 @@ func server(t *testing.T, r reply) (*httptest.Server, *map[string]any, *atomic.I
 }
 
 const okWithTransport = `{"connector_id":"conn_1","agent_token":"FAKE-AGENT","routes_url":"r","heartbeat_url":"h","transport_token":"FAKE-TRANSPORT-CRED"}`
-const okLegacy = `{"connector_id":"conn_1","agent_token":"FAKE-AGENT","routes_url":"r","heartbeat_url":"h"}`
+const okNoTransport = `{"connector_id":"conn_1","agent_token":"FAKE-AGENT","routes_url":"r","heartbeat_url":"h"}`
 
 func noSecret(t *testing.T, err error) {
 	t.Helper()
@@ -73,27 +73,36 @@ func TestEnrollmentCodeIsSentAsEnrollmentCode(t *testing.T) {
 	if len(*got) != 1 || (*got)["enrollment_code"] != code {
 		t.Fatalf("request body = %v", *got)
 	}
-	if res.TransportCredential(code) != "FAKE-TRANSPORT-CRED" {
-		t.Fatalf("credential = %q", res.TransportCredential(code))
+	if res.TransportToken != "FAKE-TRANSPORT-CRED" {
+		t.Fatalf("credential = %q", res.TransportToken)
 	}
 }
 
-func TestLegacyValueIsSentAsTunnelToken(t *testing.T) {
-	srv, got, _ := server(t, reply{body: okLegacy})
-	res, err := Exchange(context.Background(), srv.URL, legacy)
-	if err != nil {
-		t.Fatal(err)
+// A raw transport token (or anything else without the vxe_ prefix) is
+// refused with the fixed message before any request is made, whatever the
+// control plane URL.
+func TestNonCodeValueIsRefusedBeforeAnyRequest(t *testing.T) {
+	srv, _, calls := server(t, reply{body: okWithTransport})
+	for _, entered := range []string{legacy, "VXE_0123456789abcdef0123456789abcdef", " vxe_0123", "vx_0123", "tunnel-token"} {
+		for _, u := range []string{srv.URL, "https://cp.example", "http://cp.example"} {
+			_, err := Exchange(context.Background(), u, entered)
+			if !errors.Is(err, ErrNotEnrollmentCode) {
+				t.Errorf("%q to %s: err = %v", entered, u, err)
+			}
+			noSecret(t, err)
+		}
 	}
-	if len(*got) != 1 || (*got)["tunnel_token"] != legacy {
-		t.Fatalf("request body = %v", *got)
+	if calls.Load() != 0 {
+		t.Fatalf("%d request(s) sent for a value that is not an enrollment code", calls.Load())
 	}
-	if res.TransportCredential(legacy) != legacy {
-		t.Fatalf("credential = %q", res.TransportCredential(legacy))
+	const want = "Enrollment needs the one-time code from the console (vxe_…). Raw transport tokens are no longer accepted."
+	if ErrNotEnrollmentCode.Error() != want {
+		t.Fatalf("message = %q", ErrNotEnrollmentCode)
 	}
 }
 
 func TestEnrollmentCodeWithoutTransportTokenFailsClosed(t *testing.T) {
-	srv, _, _ := server(t, reply{body: okLegacy})
+	srv, _, _ := server(t, reply{body: okNoTransport})
 	_, err := Exchange(context.Background(), srv.URL, code)
 	if !errors.Is(err, ErrNoTransportToken) {
 		t.Fatalf("err = %v", err)
@@ -102,15 +111,13 @@ func TestEnrollmentCodeWithoutTransportTokenFailsClosed(t *testing.T) {
 }
 
 func TestInvalidTransportTokenIsRefused(t *testing.T) {
-	for _, entered := range []string{code, legacy} {
-		for _, v := range []string{`""`, `"  "`, `null`, `42`, `{"a":1}`, `["x"]`, `true`} {
-			srv, _, _ := server(t, reply{body: `{"connector_id":"conn_1","agent_token":"FAKE-AGENT","transport_token":` + v + `}`})
-			_, err := Exchange(context.Background(), srv.URL, entered)
-			if !errors.Is(err, ErrInvalidTransportToken) {
-				t.Errorf("transport_token %s: err = %v", v, err)
-			}
-			noSecret(t, err)
+	for _, v := range []string{`""`, `"  "`, `null`, `42`, `{"a":1}`, `["x"]`, `true`} {
+		srv, _, _ := server(t, reply{body: `{"connector_id":"conn_1","agent_token":"FAKE-AGENT","transport_token":` + v + `}`})
+		_, err := Exchange(context.Background(), srv.URL, code)
+		if !errors.Is(err, ErrInvalidTransportToken) {
+			t.Errorf("transport_token %s: err = %v", v, err)
 		}
+		noSecret(t, err)
 	}
 }
 
@@ -142,14 +149,12 @@ func TestErrorAnswersMapToFixedMessages(t *testing.T) {
 		{reply{status: 429, body: `{}`, headers: map[string]string{"Retry-After": "30"}}, ErrRateLimited},
 	}
 	for _, tc := range cases {
-		for _, entered := range []string{code, legacy} {
-			srv, _, _ := server(t, tc.r)
-			_, err := Exchange(context.Background(), srv.URL, entered)
-			if !errors.Is(err, tc.want) {
-				t.Errorf("%d %s: err = %v, want %v", tc.r.status, tc.r.body, err, tc.want)
-			}
-			noSecret(t, err)
+		srv, _, _ := server(t, tc.r)
+		_, err := Exchange(context.Background(), srv.URL, code)
+		if !errors.Is(err, tc.want) {
+			t.Errorf("%d %s: err = %v, want %v", tc.r.status, tc.r.body, err, tc.want)
 		}
+		noSecret(t, err)
 	}
 	srv, _, _ := server(t, reply{status: 429, headers: map[string]string{"Retry-After": "30"}})
 	if _, err := Exchange(context.Background(), srv.URL, code); err == nil || !strings.Contains(err.Error(), "30 s") {
@@ -180,7 +185,7 @@ func TestRedirectsAreNotFollowed(t *testing.T) {
 func TestParseErrorsQuoteNothing(t *testing.T) {
 	for _, body := range []string{`not json FAKE-SECRET`, `{"connector_id":5,"agent_token":"FAKE-SECRET"}`, `{"agent_token":"FAKE-SECRET"}`} {
 		srv, _, _ := server(t, reply{body: body})
-		_, err := Exchange(context.Background(), srv.URL, legacy)
+		_, err := Exchange(context.Background(), srv.URL, code)
 		if err == nil {
 			t.Errorf("body %q accepted", body)
 		}
