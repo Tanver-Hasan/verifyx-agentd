@@ -32,6 +32,10 @@
 //	control_plane.last_error_kind     short code ("timeout", "connect_failed", "http_status", ...), "" after a success
 //	control_plane.health_report       what the control plane did with the last health report:
 //	                                  "stored" | "rejected" | "absent" | "unknown" (older control plane, or none yet)
+//	control_plane.agent_version       the control plane's judgement of this agent's version from the last
+//	                                  recorded heartbeat: {"state": "current" | "update_available" |
+//	                                  "unsupported" | "unknown", "minimum", "latest"} (versions "" when not
+//	                                  given). Advisory: it never changes overall.
 //	control_plane.clock_skew_seconds  local clock minus the control plane's, from the last successful
 //	                                  heartbeat's Date header (round-trip midpoint); null until measured
 //	control_plane.last_round_trip_ms  round-trip time of the last heartbeat that got an HTTP response; null before
@@ -234,16 +238,32 @@ type Agent struct {
 
 // ControlPlane is the heartbeat's view of the control plane.
 type ControlPlane struct {
-	LastAttemptAt       *time.Time  `json:"last_heartbeat_attempt_at"`
-	LastSuccessAt       *time.Time  `json:"last_heartbeat_success_at"`
-	LastHTTPStatus      int         `json:"last_http_status"`
-	ConsecutiveFailures int         `json:"consecutive_failures"`
-	LastErrorKind       string      `json:"last_error_kind"`
-	HealthReport        string      `json:"health_report"`
-	ClockSkewSeconds    *int64      `json:"clock_skew_seconds"`
-	LastRoundTripMS     *int64      `json:"last_round_trip_ms"`
-	RoundTrips          []RoundTrip `json:"round_trips"`
+	LastAttemptAt       *time.Time   `json:"last_heartbeat_attempt_at"`
+	LastSuccessAt       *time.Time   `json:"last_heartbeat_success_at"`
+	LastHTTPStatus      int          `json:"last_http_status"`
+	ConsecutiveFailures int          `json:"consecutive_failures"`
+	LastErrorKind       string       `json:"last_error_kind"`
+	HealthReport        string       `json:"health_report"`
+	AgentVersion        AgentVersion `json:"agent_version"`
+	ClockSkewSeconds    *int64       `json:"clock_skew_seconds"`
+	LastRoundTripMS     *int64       `json:"last_round_trip_ms"`
+	RoundTrips          []RoundTrip  `json:"round_trips"`
 }
+
+// AgentVersion is the control plane's judgement of this agent's version.
+type AgentVersion struct {
+	State   string `json:"state"`
+	Minimum string `json:"minimum"`
+	Latest  string `json:"latest"`
+}
+
+// Agent version states in control_plane.agent_version.state.
+const (
+	AgentVersionCurrent         = "current"
+	AgentVersionUpdateAvailable = "update_available"
+	AgentVersionUnsupported     = "unsupported"
+	AgentVersionUnknown         = "unknown"
+)
 
 // Routes is the route allow-list's state.
 type Routes struct {
@@ -464,7 +484,7 @@ func New(cfg Config) *Registry {
 			ControlPlaneHost: hostOnly(cfg.ControlPlane),
 			StatePath:        cfg.StatePath,
 		},
-		cp:         ControlPlane{HealthReport: HealthReportUnknown},
+		cp:         ControlPlane{HealthReport: HealthReportUnknown, AgentVersion: AgentVersion{State: AgentVersionUnknown}},
 		routes:     Routes{CountByKind: emptyKinds()},
 		routeProxy: RouteProxy{Requests: RouteProxyRequests{RefusedByReason: map[string]uint64{}}},
 		tunnel:     Tunnel{State: TunnelStarting},
@@ -509,6 +529,20 @@ func (r *Registry) HealthReportResult(result string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.cp.HealthReport = result
+}
+
+// AgentVersionStatus records the control plane's judgement of this agent's
+// version; an unexpected state is "unknown" and drops the versions. It
+// implements heartbeat.Reporter.
+func (r *Registry) AgentVersionStatus(state, minimum, latest string) {
+	switch state {
+	case AgentVersionCurrent, AgentVersionUpdateAvailable, AgentVersionUnsupported:
+	default:
+		state, minimum, latest = AgentVersionUnknown, "", ""
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.cp.AgentVersion = AgentVersion{State: state, Minimum: minimum, Latest: latest}
 }
 
 // ClockSkew records the measured skew (local minus control plane), rounded

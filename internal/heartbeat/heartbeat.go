@@ -25,9 +25,14 @@
 // is never shown to the customer. Renaming it needs the control plane to
 // accept the new name first.
 //
-// The response is 200 {"ok": true, "health": "stored" | "rejected" | "absent"}
-// (400 only for an invalid version). "rejected" means the heartbeat counted
-// and only the health report was dropped. An older control plane answers 200
+// The response is 200 {"ok": true, "health": "stored" | "rejected" | "absent",
+// "version_status": {"state", "minimum", "latest"}} (400 only for an invalid
+// version). "rejected" means the heartbeat counted and only the health report
+// was dropped. version_status judges the version this heartbeat sent against
+// the range the control plane supports: state "current" | "update_available"
+// | "unsupported" | "unknown", minimum and latest a version or null. It is
+// advisory (the control plane refuses nothing on version); a missing or
+// unexpected value is "unknown". An older control plane answers 200
 // with an empty or different body; that is reported as "unknown", not as an
 // error. The health report is advisory: the control plane must never grant
 // access based on it.
@@ -136,6 +141,23 @@ const (
 	ResultUnknown  = "unknown"
 )
 
+// Version states from the response's version_status.
+const (
+	VersionCurrent         = "current"
+	VersionUpdateAvailable = "update_available"
+	VersionUnsupported     = "unsupported"
+	VersionUnknown         = "unknown"
+)
+
+// VersionStatus is the response's version_status, sanitised: State is one of
+// the Version* constants, Minimum and Latest printable ASCII of at most 64
+// characters, "" when absent.
+type VersionStatus struct {
+	State   string
+	Minimum string
+	Latest  string
+}
+
 // rejectedWarnEvery rate-limits the agentd_health_rejected warning.
 const rejectedWarnEvery = 10 * time.Minute
 
@@ -156,6 +178,7 @@ type Sender struct {
 	now          func() time.Time
 
 	lastRejectedWarn time.Time
+	lastVersionState string
 }
 
 // Reporter receives the outcome of every heartbeat.
@@ -175,6 +198,10 @@ type Reporter interface {
 	// response (any status), reported before HeartbeatResult. A heartbeat
 	// without a response reports none.
 	HeartbeatRoundTrip(d time.Duration)
+	// AgentVersionStatus is the control plane's judgement of this agent's
+	// version (state one of the Version* constants; minimum and latest ""
+	// when absent), after every recorded heartbeat.
+	AgentVersionStatus(state, minimum, latest string)
 }
 
 func New(controlPlane, connectorID, agentToken, version string, interval time.Duration) *Sender {
@@ -254,7 +281,7 @@ func (s *Sender) send(ctx context.Context, payload Payload) {
 	if len(payload.BridgeKeys) > MaxBridgeKeys {
 		payload.BridgeKeys = payload.BridgeKeys[:MaxBridgeKeys]
 	}
-	status, errKind, result, skew, rtt := s.post(ctx, payload)
+	status, errKind, result, version, skew, rtt := s.post(ctx, payload)
 	if s.reporter == nil || ctx.Err() != nil {
 		return
 	}
@@ -266,22 +293,23 @@ func (s *Sender) send(ctx context.Context, payload Payload) {
 		return
 	}
 	s.reporter.HealthReportResult(result)
+	s.reporter.AgentVersionStatus(version.State, version.Minimum, version.Latest)
 	if skew != nil {
 		s.reporter.ClockSkew(*skew)
 	}
 }
 
-func (s *Sender) post(ctx context.Context, payload Payload) (status int, errKind, result string, skew *time.Duration, rtt time.Duration) {
+func (s *Sender) post(ctx context.Context, payload Payload) (status int, errKind, result string, version VersionStatus, skew *time.Duration, rtt time.Duration) {
 	body, err := json.Marshal(payload)
 	if err != nil {
 		slog.Error("heartbeat marshal failed", "event", "agentd_heartbeat_failed", "connector_id", s.connectorID, "error", err.Error())
-		return 0, "internal", "", nil, 0
+		return 0, "internal", "", VersionStatus{State: VersionUnknown}, nil, 0
 	}
 	url := fmt.Sprintf("%s/connectors/%s/heartbeat", trimSlash(s.controlPlane), s.connectorID)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
 		slog.Error("heartbeat request failed", "event", "agentd_heartbeat_failed", "connector_id", s.connectorID, "error", err.Error())
-		return 0, "internal", "", nil, 0
+		return 0, "internal", "", VersionStatus{State: VersionUnknown}, nil, 0
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+s.agentToken)
@@ -293,15 +321,16 @@ func (s *Sender) post(ctx context.Context, payload Payload) (status int, errKind
 		if ctx.Err() == nil {
 			slog.Warn("heartbeat failed", "event", "agentd_heartbeat_failed", "connector_id", s.connectorID, "error_kind", kind, "error", err.Error())
 		}
-		return 0, kind, "", nil, 0
+		return 0, kind, "", VersionStatus{State: VersionUnknown}, nil, 0
 	}
 	defer res.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(res.Body, maxResponseBytes+1))
 	if res.StatusCode != http.StatusOK {
 		slog.Warn("heartbeat rejected", "event", "agentd_heartbeat_rejected", "connector_id", s.connectorID, "status", res.StatusCode)
-		return res.StatusCode, "http_status", "", nil, received.Sub(sent)
+		return res.StatusCode, "http_status", "", VersionStatus{State: VersionUnknown}, nil, received.Sub(sent)
 	}
-	result = parseResult(raw)
+	result, version = parseResponse(raw)
+	s.logVersionChange(version)
 	if result == ResultRejected && (s.lastRejectedWarn.IsZero() || received.Sub(s.lastRejectedWarn) >= rejectedWarnEvery) {
 		s.lastRejectedWarn = received
 		slog.Warn("control plane rejected the health report", "event", "agentd_health_rejected", "connector_id", s.connectorID)
@@ -309,28 +338,63 @@ func (s *Sender) post(ctx context.Context, payload Payload) (status int, errKind
 	if d, ok := MeasureSkew(sent, received, res.Header.Get("Date")); ok {
 		skew = &d
 	}
-	return res.StatusCode, "", result, skew, received.Sub(sent)
+	return res.StatusCode, "", result, version, skew, received.Sub(sent)
 }
 
-// parseResult reads {"health": "..."} defensively: an oversized, empty,
-// non-JSON or differently shaped body (an older control plane) is
-// "unknown".
-func parseResult(raw []byte) string {
+// logVersionChange logs the control plane's version judgement once each time
+// it changes, not on every heartbeat.
+func (s *Sender) logVersionChange(v VersionStatus) {
+	if v.State == s.lastVersionState {
+		return
+	}
+	s.lastVersionState = v.State
+	switch v.State {
+	case VersionUnsupported:
+		slog.Warn("this agent version is no longer supported; upgrade verifyx-agentd", "event", "agentd_version_unsupported",
+			"connector_id", s.connectorID, "version", s.version, "minimum_version", v.Minimum)
+	case VersionUpdateAvailable:
+		slog.Info("a newer verifyx-agentd is available", "event", "agentd_update_available",
+			"connector_id", s.connectorID, "version", s.version, "latest_version", v.Latest)
+	}
+}
+
+// parseResponse reads {"health": "...", "version_status": {...}} defensively:
+// an oversized, empty, non-JSON or differently shaped body (an older control
+// plane) gives "unknown" for both.
+func parseResponse(raw []byte) (string, VersionStatus) {
+	unknown := VersionStatus{State: VersionUnknown}
 	if len(raw) == 0 || len(raw) > maxResponseBytes {
-		return ResultUnknown
+		return ResultUnknown, unknown
 	}
 	var doc struct {
-		Health any `json:"health"`
+		Health        any `json:"health"`
+		VersionStatus any `json:"version_status"`
 	}
 	if err := json.Unmarshal(raw, &doc); err != nil {
-		return ResultUnknown
+		return ResultUnknown, unknown
 	}
+	result := ResultUnknown
 	switch v, _ := doc.Health.(string); v {
 	case ResultStored, ResultRejected, ResultAbsent:
-		return v
-	default:
-		return ResultUnknown
+		result = v
 	}
+	return result, parseVersionStatus(doc.VersionStatus)
+}
+
+func parseVersionStatus(v any) VersionStatus {
+	obj, ok := v.(map[string]any)
+	if !ok {
+		return VersionStatus{State: VersionUnknown}
+	}
+	state, _ := obj["state"].(string)
+	switch state {
+	case VersionCurrent, VersionUpdateAvailable, VersionUnsupported:
+	default:
+		return VersionStatus{State: VersionUnknown}
+	}
+	minimum, _ := obj["minimum"].(string)
+	latest, _ := obj["latest"].(string)
+	return VersionStatus{State: state, Minimum: Printable(minimum, 64), Latest: Printable(latest, 64)}
 }
 
 // MeasureSkew estimates local clock minus server clock from an HTTP Date

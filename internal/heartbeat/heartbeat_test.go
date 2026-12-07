@@ -70,6 +70,13 @@ type recorder struct {
 	health  []string
 	skews   []time.Duration
 	rtts    []time.Duration
+	version []VersionStatus
+}
+
+func (r *recorder) AgentVersionStatus(state, minimum, latest string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.version = append(r.version, VersionStatus{state, minimum, latest})
 }
 
 func (r *recorder) HeartbeatRoundTrip(d time.Duration) {
@@ -413,5 +420,76 @@ func TestRoundTripReportedOnlyWithAResponse(t *testing.T) {
 	}
 	if len(rec.results) != 2 || rec.results[1].status != 0 {
 		t.Fatalf("results = %v", rec.results)
+	}
+}
+
+func TestVersionStatusFromResponse(t *testing.T) {
+	cases := []struct {
+		name  string
+		reply string
+		want  VersionStatus
+	}{
+		{"unsupported", `{"ok":true,"health":"stored","version_status":{"state":"unsupported","minimum":"1.5.0","latest":"1.6.0"}}`,
+			VersionStatus{VersionUnsupported, "1.5.0", "1.6.0"}},
+		{"update available, no minimum", `{"health":"stored","version_status":{"state":"update_available","minimum":null,"latest":"1.6.0"}}`,
+			VersionStatus{VersionUpdateAvailable, "", "1.6.0"}},
+		{"current", `{"health":"stored","version_status":{"state":"current","minimum":null,"latest":null}}`,
+			VersionStatus{VersionCurrent, "", ""}},
+		{"older control plane", `{"ok":true,"health":"stored"}`, VersionStatus{State: VersionUnknown}},
+		{"empty body", ``, VersionStatus{State: VersionUnknown}},
+		{"unknown state", `{"version_status":{"state":"deprecated","latest":"9.9.9"}}`, VersionStatus{State: VersionUnknown}},
+		{"wrong shape", `{"version_status":"current"}`, VersionStatus{State: VersionUnknown}},
+		{"control characters and length are sanitised", `{"version_status":{"state":"update_available","latest":"1.6.0\n` + strings.Repeat("x", 80) + `"}}`,
+			VersionStatus{VersionUpdateAvailable, "", Printable("1.6.0\n"+strings.Repeat("x", 80), 64)}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cp := newControlPlane(t)
+			cp.set(200, tc.reply, "")
+			s, rec := newSender(cp.srv.URL)
+			s.send(context.Background(), healthPayload())
+			if !slices.Equal(rec.version, []VersionStatus{tc.want}) {
+				t.Fatalf("version = %+v, want %+v", rec.version, tc.want)
+			}
+		})
+	}
+}
+
+func TestVersionStatusNotReportedAfterAFailedHeartbeat(t *testing.T) {
+	cp := newControlPlane(t)
+	cp.set(503, `{"version_status":{"state":"unsupported"}}`, "")
+	s, rec := newSender(cp.srv.URL)
+	s.send(context.Background(), healthPayload())
+	if len(rec.version) != 0 {
+		t.Fatalf("version reported after a failed heartbeat: %+v", rec.version)
+	}
+}
+
+func TestVersionChangeLoggedOnce(t *testing.T) {
+	logs := &lockedBuffer{}
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(logs, nil)))
+	defer slog.SetDefault(prev)
+
+	cp := newControlPlane(t)
+	cp.set(200, `{"health":"stored","version_status":{"state":"unsupported","minimum":"1.5.0","latest":null}}`, "")
+	s, _ := newSender(cp.srv.URL)
+	for range 3 {
+		s.send(context.Background(), healthPayload())
+	}
+	if n := strings.Count(logs.String(), `"event":"agentd_version_unsupported"`); n != 1 {
+		t.Fatalf("unsupported warnings over 3 heartbeats = %d: %s", n, logs.String())
+	}
+	if !strings.Contains(logs.String(), `"minimum_version":"1.5.0"`) || !strings.Contains(logs.String(), `"version":"1.4.0"`) {
+		t.Fatalf("warning lacks the versions: %s", logs.String())
+	}
+	cp.set(200, `{"health":"stored","version_status":{"state":"update_available","minimum":null,"latest":"1.6.0"}}`, "")
+	s.send(context.Background(), healthPayload())
+	s.send(context.Background(), healthPayload())
+	if n := strings.Count(logs.String(), `"event":"agentd_update_available"`); n != 1 {
+		t.Fatalf("update notices = %d", n)
+	}
+	if strings.Contains(logs.String(), "agt_test") {
+		t.Fatal("the agent token reached the log")
 	}
 }

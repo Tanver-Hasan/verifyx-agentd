@@ -254,6 +254,32 @@ func TestStatusTextShowsHealthReportAndSkew(t *testing.T) {
 	}
 }
 
+func TestStatusTextShowsAgentVersionJudgement(t *testing.T) {
+	for _, tc := range []struct{ state, minimum, latest, want string }{
+		{status.AgentVersionUnsupported, "1.5.0", "1.6.0", "agent version unsupported (minimum 1.5.0): upgrade verifyx-agentd"},
+		{status.AgentVersionUpdateAvailable, "", "1.6.0", "update available (1.6.0)"},
+	} {
+		reg := status.New(status.Config{})
+		reg.HeartbeatResult(200, "")
+		reg.AgentVersionStatus(tc.state, tc.minimum, tc.latest)
+		snap := reg.Snapshot()
+		var out bytes.Buffer
+		writeStatusText(&out, &snap, time.Now())
+		if !strings.Contains(out.String(), tc.want) {
+			t.Fatalf("%s: status text:\n%s", tc.state, out.String())
+		}
+	}
+	reg := status.New(status.Config{})
+	reg.HeartbeatResult(200, "")
+	reg.AgentVersionStatus(status.AgentVersionCurrent, "", "")
+	snap := reg.Snapshot()
+	var out bytes.Buffer
+	writeStatusText(&out, &snap, time.Now())
+	if strings.Contains(out.String(), "update available") || strings.Contains(out.String(), "unsupported") {
+		t.Fatalf("current version shown as behind:\n%s", out.String())
+	}
+}
+
 func TestStatusLiveExitCodes(t *testing.T) {
 	stateDir := t.TempDir()
 	statePath := filepath.Join(stateDir, "state.json")
