@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -241,5 +242,47 @@ func TestRotationGracePeriod(t *testing.T) {
 	raw, _ := os.ReadFile(path)
 	if strings.Contains(string(raw), "previous") {
 		t.Fatal("expired previous key still on disk")
+	}
+}
+
+// TestLoadOrCreateConcurrentFirstStarts: starts racing on a missing key file
+// all end up with the key the file holds, so no start publishes or opens
+// passwords with a key that is not on disk.
+func TestLoadOrCreateConcurrentFirstStarts(t *testing.T) {
+	for round := range 20 {
+		path := filepath.Join(t.TempDir(), FileName)
+		const n = 8
+		kids := make([]string, n)
+		errs := make([]error, n)
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for i := range n {
+			wg.Go(func() {
+				<-start
+				r, err := LoadOrCreate(path, Options{})
+				errs[i] = err
+				if err == nil {
+					kids[i] = r.Current().KID
+				}
+			})
+		}
+		close(start)
+		wg.Wait()
+		stored, err := Load(path, Options{})
+		if err != nil {
+			t.Fatalf("round %d: load: %v", round, err)
+		}
+		for i := range n {
+			if errs[i] != nil {
+				t.Fatalf("round %d: start %d: %v", round, i, errs[i])
+			}
+			if kids[i] != stored.Current().KID {
+				t.Fatalf("round %d: start %d kept a key the file does not hold", round, i)
+			}
+		}
+		entries, _ := os.ReadDir(filepath.Dir(path))
+		if len(entries) != 1 {
+			t.Fatalf("round %d: files left: %v", round, entries)
+		}
 	}
 }

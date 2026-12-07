@@ -104,11 +104,17 @@ func (o Options) fill() Options {
 var ErrNoKey = errors.New("credkey: no bridge key yet (it is created when the bridge first starts, or by \"bridge key rotate\")")
 
 // LoadOrCreate loads the key file at path, creating a new key pair when it
-// does not exist.
+// does not exist. The file is created exclusively (localfile.CreateOwnerOnly):
+// when another start creates it first, that key is loaded and used, so
+// concurrent first starts end up with the one key the file holds.
 func LoadOrCreate(path string, o Options) (*Ring, error) {
 	r, err := Load(path, o)
-	if errors.Is(err, ErrNoKey) {
-		return create(path, o.fill(), nil)
+	if !errors.Is(err, ErrNoKey) {
+		return r, err
+	}
+	r, err = create(path, o.fill(), nil, localfile.CreateOwnerOnly)
+	if errors.Is(err, fs.ErrExist) {
+		return Load(path, o)
 	}
 	return r, err
 }
@@ -138,7 +144,8 @@ func Rotate(path string, o Options) (*Ring, error) {
 		at := o.Now().UTC()
 		prev.retiredAt = &at
 	}
-	return create(path, o, prev)
+	// Rotation replaces the file on purpose.
+	return create(path, o, prev, localfile.WriteOwnerOnly)
 }
 
 // Stat reports whether the key file exists and is owner-only, without
@@ -163,7 +170,9 @@ func checkOwnerOnly(path string) error {
 	return nil
 }
 
-func create(path string, o Options, prev *entry) (*Ring, error) {
+// create makes a new current key and stores the ring with put
+// (localfile.CreateOwnerOnly or localfile.WriteOwnerOnly).
+func create(path string, o Options, prev *entry, put func(string, []byte) error) (*Ring, error) {
 	priv, err := kem().GenerateKey()
 	if err != nil {
 		return nil, err
@@ -173,7 +182,7 @@ func create(path string, o Options, prev *entry) (*Ring, error) {
 		return nil, err
 	}
 	r := &Ring{path: path, grace: o.Grace, now: o.Now, cur: cur, prev: prev}
-	if err := r.write(); err != nil {
+	if err := r.store(put); err != nil {
 		return nil, err
 	}
 	return r, nil
@@ -206,7 +215,10 @@ func decodeKey(s storedKey) (*entry, error) {
 	return newEntry(priv, s.CreatedAt, s.RetiredAt)
 }
 
-func (r *Ring) write() error {
+// write replaces the key file with the ring.
+func (r *Ring) write() error { return r.store(localfile.WriteOwnerOnly) }
+
+func (r *Ring) store(put func(string, []byte) error) error {
 	cur, err := encodeKey(r.cur)
 	if err != nil {
 		return err
@@ -224,7 +236,7 @@ func (r *Ring) write() error {
 		return err
 	}
 	defer clear(data)
-	if err := localfile.WriteOwnerOnly(r.path, data); err != nil {
+	if err := put(r.path, data); err != nil {
 		return err
 	}
 	r.fileStamp = stamp(data)
@@ -245,7 +257,7 @@ func (r *Ring) reload() error {
 	if err := checkOwnerOnly(r.path); err != nil {
 		return err
 	}
-	fh, err := os.Open(r.path)
+	fh, err := localfile.OpenRead(r.path)
 	if err != nil {
 		return fmt.Errorf("credkey: %w", err)
 	}
